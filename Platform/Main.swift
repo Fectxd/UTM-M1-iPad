@@ -89,7 +89,7 @@ class Main {
         #if os(iOS)
         startMemoryMonitor()
         // UTM fork: DXMT (in-process) reads this once; restart UTM after changing it
-        let meshMode = UserDefaults.standard.object(forKey: "MeshPipelineMode") as? Int ?? 2
+        let meshMode = UserDefaults.standard.object(forKey: "MeshPipelineMode") as? Int ?? 1
         setenv("UTM_MESH_MODE", String(meshMode), 1)
         #endif
         UTMApp.main()

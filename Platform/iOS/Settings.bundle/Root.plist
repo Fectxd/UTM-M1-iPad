@@ -181,12 +181,12 @@
 			<key>Key</key>
 			<string>MeshPipelineMode</string>
 			<key>DefaultValue</key>
-			<integer>2</integer>
+			<integer>1</integer>
 			<key>Titles</key>
 			<array>
 				<string>0 Skip tessellation + GS (safe)</string>
-				<string>1 Geometry shaders only</string>
-				<string>2 Tessellation factor 1 + GS (default)</string>
+				<string>1 Geometry shaders only (default)</string>
+				<string>2 Tessellation factor 1 + GS (may panic)</string>
 				<string>6 Tessellation factor 2 + GS (test)</string>
 				<string>7 Tessellation factor 3 + GS (test)</string>
 				<string>3 Tessellation factor 4 + GS (panics)</string>
