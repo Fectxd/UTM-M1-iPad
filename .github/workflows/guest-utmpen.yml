@@ -1,0 +1,25 @@
+name: Guest - UTM Pen bridge (Windows ARM64)
+on:
+  push:
+    branches: [ios-atomic]
+    paths: ['guest/utmpen/**', '.github/workflows/guest-utmpen.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: guest/utmpen
+      - name: Build utmpen.exe (ARM64)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64_arm64
+          cd guest\utmpen
+          cl /nologo /O2 /EHsc /W3 /DUNICODE /D_UNICODE /MT utmpen.cpp user32.lib /link /SUBSYSTEM:WINDOWS /OUT:utmpen.exe || exit /b 1
+          mkdir out
+          copy utmpen.exe out\ && copy install.bat out\ && copy uninstall.bat out\
+      - uses: actions/upload-artifact@v4
+        with:
+          name: utmpen-arm64
+          path: guest/utmpen/out

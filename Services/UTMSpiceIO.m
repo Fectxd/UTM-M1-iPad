@@ -268,6 +268,16 @@ NSString *const kUTMErrorDomain = @"com.utmapp.utm";
     self.dynamicResolutionSupported = NO;
 }
 
+// UTM fork: the Apple Pencil bridge port (com.utm.pen.0)
+static CSPort *gUTMPenPort;
+
+void UTMPenSendPacket(const void *bytes, size_t length) {
+    CSPort *port = gUTMPenPort;
+    if (port && port.isOpen) {
+        [port writeData:[NSData dataWithBytes:bytes length:length]];
+    }
+}
+
 - (void)spiceForwardedPortOpened:(CSConnection *)connection port:(CSPort *)port {
     dispatch_async(dispatch_get_main_queue(), ^{
         if ([port.name isEqualToString:@"org.qemu.monitor.qmp.0"]) {
@@ -281,6 +291,9 @@ NSString *const kUTMErrorDomain = @"com.utmapp.utm";
             UTMQemuPort *qemuPort = [[UTMQemuPort alloc] initFrom:port];
             [self.connectDelegate qemuInterface:self didCreateGuestAgentPort:qemuPort];
 #endif
+        }
+        if ([port.name isEqualToString:@"com.utm.pen.0"]) {
+            gUTMPenPort = port;
         }
         if ([port.name isEqualToString:@"com.utmapp.terminal.0"]) {
             self.primarySerial = port;
@@ -297,6 +310,9 @@ NSString *const kUTMErrorDomain = @"com.utmapp.utm";
         if ([port.name isEqualToString:@"org.qemu.monitor.qmp.0"]) {
         }
         if ([port.name isEqualToString:@"org.qemu.guest_agent.0"]) {
+        }
+        if (gUTMPenPort == port) {
+            gUTMPenPort = nil;
         }
         if ([port.name hasPrefix:@"com.utmapp.terminal."]) {
             [self.mutableSerials removeObject:port];

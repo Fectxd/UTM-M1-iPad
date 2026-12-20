@@ -1352,6 +1352,15 @@ import Virtualization // for getting network interfaces
             "id=org.qemu.guest_agent"
             f()
         }
+        #if os(iOS)
+        // UTM fork: Apple Pencil -> Windows Ink bridge (guest/utmpen)
+        if system.architecture.hasAgentSupport && system.target.hasAgentSupport && !isRemoteSpice {
+            f("-device")
+            f("virtserialport,chardev=utmpen,name=com.utm.pen.0")
+            f("-chardev")
+            f("spiceport,name=com.utm.pen.0,id=utmpen")
+        }
+        #endif
         if isSpiceAgentUsed {
             f("-device")
             f("virtserialport,chardev=vdagent,name=com.redhat.spice.0")

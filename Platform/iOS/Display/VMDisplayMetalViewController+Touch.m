@@ -29,6 +29,19 @@
 #import <objc/runtime.h>
 
 static const void *kNativeTouchSlotsKey = &kNativeTouchSlotsKey;
+extern void UTMPenSendPacket(const void *bytes, size_t length);
+
+#pragma pack(push, 1)
+typedef struct {
+    uint16_t magic;     // 0x5055
+    uint8_t flags;      // bit0 contact, bit1 in range, bit2 barrel, bit3 eraser
+    uint8_t version;    // 1
+    uint16_t x, y;      // 0..65535 across the guest display
+    uint16_t pressure;  // 0..1024
+    int16_t tiltX, tiltY;
+    uint16_t rotation;
+} UTMPenPacket;
+#pragma pack(pop)
 static const void *kNativeTouchTimerKey = &kNativeTouchTimerKey;
 static const void *kNativeTouchAnchorKey = &kNativeTouchAnchorKey;
 static CGPoint gNativeLastTapPoint;
@@ -948,6 +961,32 @@ static CGRect CGRectClipToBounds(CGRect rect1, CGRect rect2) {
     }
 }
 
+- (void)sendPencil:(UITouch *)touch ending:(BOOL)ending {
+    CGSize displaySize = self.vmDisplay.displaySize;
+    if (displaySize.width <= 0 || displaySize.height <= 0) {
+        return;
+    }
+    CGPoint pos = [touch locationInView:self.mtkView];
+    pos.x = CGPointToPixel(self.view, pos.x);
+    pos.y = CGPointToPixel(self.view, pos.y);
+    pos = [self clipCursorToDisplay:pos];
+    UTMPenPacket packet = {0};
+    packet.magic = 0x5055;
+    packet.version = 1;
+    packet.flags = ending ? 0 : 0x3;
+    packet.x = (uint16_t)MIN(65535.0, MAX(0.0, pos.x / displaySize.width * 65535.0));
+    packet.y = (uint16_t)MIN(65535.0, MAX(0.0, pos.y / displaySize.height * 65535.0));
+    CGFloat maxForce = touch.maximumPossibleForce > 0 ? touch.maximumPossibleForce : 1;
+    packet.pressure = ending ? 0 : (uint16_t)MIN(1024.0, MAX(1.0, touch.force / maxForce * 1024.0));
+    // altitude: pi/2 = upright; azimuth: direction the barrel points
+    CGFloat tilt = (M_PI_2 - touch.altitudeAngle) * 180.0 / M_PI;
+    CGFloat azimuth = [touch azimuthAngleInView:self.mtkView];
+    packet.tiltX = (int16_t)lround(tilt * cos(azimuth));
+    packet.tiltY = (int16_t)lround(tilt * sin(azimuth));
+    packet.rotation = 0;
+    UTMPenSendPacket(&packet, sizeof(packet));
+}
+
 /// Returns YES when the touches were consumed by the native touchscreen
 - (BOOL)handleNativeTouches:(NSSet<UITouch *> *)touches phase:(NSString *)phase {
     BOOL native = [self isNativeTouchscreen];
@@ -958,10 +997,20 @@ static CGRect CGRectClipToBounds(CGRect rect1, CGRect rect2) {
     if (!native) {
         return NO;
     }
-    // fingers and Apple Pencil only; trackpad/mouse keep driving the cursor
-    NSSet<UITouch *> *displayTouches = [[self displayTouches:touches] objectsPassingTest:^BOOL(UITouch *touch, BOOL *stop) {
-        return touch.type == UITouchTypeDirect || touch.type == UITouchTypePencil;
+    // Apple Pencil goes to the Windows Ink bridge (pressure + tilt)
+    NSSet<UITouch *> *pencilTouches = [[self displayTouches:touches] objectsPassingTest:^BOOL(UITouch *touch, BOOL *stop) {
+        return touch.type == UITouchTypePencil;
     }];
+    for (UITouch *touch in pencilTouches) {
+        [self sendPencil:touch ending:[phase isEqualToString:@"end"]];
+    }
+    // fingers go to the multi-touch screen; trackpad/mouse keep driving the cursor
+    NSSet<UITouch *> *displayTouches = [[self displayTouches:touches] objectsPassingTest:^BOOL(UITouch *touch, BOOL *stop) {
+        return touch.type == UITouchTypeDirect;
+    }];
+    if (displayTouches.count == 0 && pencilTouches.count > 0) {
+        return YES;
+    }
     if (displayTouches.count == 0) {
         return NO;
     }
