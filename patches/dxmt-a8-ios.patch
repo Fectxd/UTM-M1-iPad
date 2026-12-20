@@ -105,6 +105,51 @@ diff -ruN a/src/airconv/dxbc_signature.cpp b/src/airconv/dxbc_signature.cpp
              ctx.unorm_output_reg_mask & (1 << reg))
            ctx.epilogue >> pop_output_reg_fix_unorm(reg, mask, assigned_index);
          else
+diff -ruN a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+--- a/src/d3d11/d3d11_buffer.cpp	2026-12-20 18:22:49.502508540 +0800
++++ b/src/d3d11/d3d11_buffer.cpp	2026-12-20 18:22:53.833746771 +0800
+@@ -22,6 +22,30 @@
+ #include "dxmt_dynamic.hpp"
+ #include "dxmt_format.hpp"
+ #include "d3d11_resource.hpp"
++#include "log/log.hpp"
++
++#if defined(__APPLE__)
++#include <os/proc.h>
++#endif
++
++namespace {
++/* UTM fork: iOS kills the whole VM (jetsam) when UTM crosses its memory
++ * limit.  Refuse large new resources while headroom is low so only the D3D
++ * application sees E_OUTOFMEMORY, like a PC running out of VRAM + RAM. */
++bool UtmMemoryTooLow(uint64_t bytes) {
++#if defined(__APPLE__)
++  if (bytes < (16ull << 20))
++    return false;
++  size_t avail = os_proc_available_memory();
++  if (avail == 0) /* not a memory-limited process (macOS) */
++    return false;
++  return avail < bytes + (512ull << 20);
++#else
++  (void)bytes;
++  return false;
++#endif
++}
++} // namespace
+ 
+ #include <mutex>
+ #include <unordered_map>
+@@ -349,6 +373,10 @@
+     MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
+     ID3D11Buffer **ppBuffer
+ ) {
++  if (UtmMemoryTooLow(pDesc->ByteWidth)) {
++    WARN("utm: refusing a ", pDesc->ByteWidth >> 20, " MB buffer, iOS memory headroom too low");
++    return E_OUTOFMEMORY;
++  }
+   *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new D3D11Buffer(pDesc, pInitialData, pDevice)));
+   return S_OK;
+ }
 diff -ruN a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
 --- a/src/d3d11/d3d11_context_impl.cpp	2026-12-14 16:14:57.598283872 +0800
 +++ b/src/d3d11/d3d11_context_impl.cpp	2026-12-16 08:11:04.276128792 +0800
@@ -379,6 +424,62 @@ diff -ruN a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
             dual_source_blending == rhs.dual_source_blending &&
             disable_depth_output == rhs.disable_depth_output &&
             unorm_output_reg_mask == rhs.unorm_output_reg_mask &&
+diff -ruN a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+--- a/src/d3d11/d3d11_texture_device.cpp	2026-12-20 18:22:49.498508466 +0800
++++ b/src/d3d11/d3d11_texture_device.cpp	2026-12-20 18:22:49.537209002 +0800
+@@ -19,6 +19,31 @@
+ 
+ #include "com/com_pointer.hpp"
+ #include "d3d11_device.hpp"
++#include "dxmt_bc_emulation.hpp"
++#include <algorithm>
++
++#if defined(__APPLE__)
++#include <os/proc.h>
++#endif
++
++namespace {
++/* UTM fork: iOS kills the whole VM (jetsam) when UTM crosses its memory
++ * limit.  Refuse large new resources while headroom is low so only the D3D
++ * application sees E_OUTOFMEMORY, like a PC running out of VRAM + RAM. */
++bool UtmMemoryTooLow(uint64_t bytes) {
++#if defined(__APPLE__)
++  if (bytes < (16ull << 20))
++    return false;
++  size_t avail = os_proc_available_memory();
++  if (avail == 0) /* not a memory-limited process (macOS) */
++    return false;
++  return avail < bytes + (512ull << 20);
++#else
++  (void)bytes;
++  return false;
++#endif
++}
++} // namespace
+ #include "d3d11_enumerable.hpp"
+ #include "d3d11_view.hpp"
+ #include "dxmt_dynamic.hpp"
+@@ -418,6 +443,20 @@
+ 
+   auto shared_flag =
+       D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
++
++  if (!(finalDesc.MiscFlags & shared_flag)) {
++    uint64_t bpt = (format_desc.Flag & MTL_DXGI_FORMAT_EMULATED_BC)
++                       ? BCEmulatedTexelSize(format_desc.EmulatedBC)
++                       : (format_desc.BytesPerTexel ? format_desc.BytesPerTexel : 4);
++    uint64_t bytes = (uint64_t)info.width * info.height * std::max(1u, info.depth) *
++                     std::max(1u, info.array_length) * std::max(1u, (uint32_t)info.sample_count) * bpt;
++    if (info.mipmap_level_count > 1)
++      bytes = bytes * 4 / 3;
++    if (UtmMemoryTooLow(bytes)) {
++      WARN("utm: refusing a ", bytes >> 20, " MB texture, iOS memory headroom too low");
++      return E_OUTOFMEMORY;
++    }
++  }
+ #ifndef _WIN32
+   if (finalDesc.MiscFlags & shared_flag) {
+     /* Native: no D3DKMT/NT handles; share as a linear texture over
 diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b/src/dxmt/dxmt_bc_emulation.cpp
 --- a/src/dxmt/dxmt_bc_emulation.cpp	2026-12-16 21:59:48.567469754 +0800
 +++ b/src/dxmt/dxmt_bc_emulation.cpp	2026-12-16 21:59:48.592136844 +0800

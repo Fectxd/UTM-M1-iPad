@@ -125,6 +125,32 @@ static const NSInteger kResizeTimeoutSecs = 5;
 #endif
     [self setSystemGestureButtonsClaimed:YES];
     [self.vmDisplay addRenderer:self.renderer];
+    // UTM fork: stop drawing to the screen while locked or in the background.
+    // FrontBoard kills apps that keep drawing on the lock screen ("insecure
+    // drawing while in secure mode") and iOS rejects background GPU work.
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(utmPauseRendering:) name:UIApplicationProtectedDataWillBecomeUnavailable object:nil];
+    [center addObserver:self selector:@selector(utmPauseRendering:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [center addObserver:self selector:@selector(utmResumeRendering:) name:UIApplicationProtectedDataDidBecomeAvailable object:nil];
+    [center addObserver:self selector:@selector(utmResumeRendering:) name:UIApplicationWillEnterForegroundNotification object:nil];
+}
+
+- (void)utmPauseRendering:(NSNotification *)notification {
+    if (!self.mtkView.paused) {
+        self.mtkView.paused = YES;
+        UTMLog(@"DISPLAY: rendering paused (%@)", notification.name);
+    }
+}
+
+- (void)utmResumeRendering:(NSNotification *)notification {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (!app.isProtectedDataAvailable || app.applicationState == UIApplicationStateBackground) {
+        return; // still locked or still in the background
+    }
+    if (self.mtkView.paused) {
+        self.mtkView.paused = NO;
+        UTMLog(@"DISPLAY: rendering resumed (%@)", notification.name);
+    }
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -134,6 +160,10 @@ static const NSInteger kResizeTimeoutSecs = 5;
 #endif
     [self setSystemGestureButtonsClaimed:NO];
     [self.vmDisplay removeRenderer:self.renderer];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:UIApplicationProtectedDataWillBecomeUnavailable object:nil];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:UIApplicationProtectedDataDidBecomeAvailable object:nil];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:UIApplicationWillEnterForegroundNotification object:nil];
     [self removeObserver:self forKeyPath:@"vmDisplay.displaySize"];
 }
 
