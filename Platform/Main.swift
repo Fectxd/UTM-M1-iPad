@@ -164,6 +164,12 @@ private var memoryTimer: DispatchSourceTimer?
 private let memoryDevice = MTLCreateSystemDefaultDevice()
 
 private func logMemory() {
+    // UTM fork: RunningBoard re-applies a *fatal* 8192 MB "Hard Active" limit
+    // whenever the app changes state, silently undoing the non-fatal 1 TB
+    // limit Main sets at launch.  Re-assert it on every tick so crossing 8 GB
+    // is no longer an instant per-process jetsam kill (Virtual Mac avoids the
+    // same reset by running its VMM as a launchd daemon).
+    _ = jb_increase_memlimit()
     var info = task_vm_info_data_t()
     var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
     let kr = withUnsafeMutablePointer(to: &info) {
