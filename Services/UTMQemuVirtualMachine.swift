@@ -1267,6 +1267,8 @@ extension UTMQemuVirtualMachine {
             // queried every 30 s, or every second once iOS headroom drops
             // below 2 GB or iOS has sent a memory warning.
             var lastQuery: UInt64 = 0
+            var lastChange: UInt64 = 0
+            var lastDirection = 0
             while !Task.isCancelled {
                 let running = await MainActor.run { self.state == .started }
                 if !running {
@@ -1291,16 +1293,28 @@ extension UTMQemuVirtualMachine {
                         let emergency = hostAvailable < 1500 * mb
                         if available >= 0 {
                             var next = target
-                            if emergency && available > 384 * mb {
-                                // about to be killed: take memory back from Windows
-                                // even below the normal floor
-                                next = max(1024 * mb, target - min(available - 256 * mb, 512 * mb))
+                            // never squeeze Windows below what it is using now plus a
+                            // working margin: inflating into a starved guest just makes
+                            // it page and bounce the balloon straight back
+                            let used = max(0, target - available)
+                            let guestMinimum = used + (emergency ? 384 * mb : keepAvailable)
+                            if emergency && available > 640 * mb {
+                                next = max(1024 * mb, guestMinimum, target - min(available - 384 * mb, 512 * mb))
                             } else if available > keepAvailable + 256 * mb {
-                                next = max(floor, target - min(available - keepAvailable, 512 * mb))
+                                next = max(floor, guestMinimum, target - min(available - keepAvailable, 512 * mb))
                             } else if available < keepAvailable / 2 {
                                 next = min(total, target + 512 * mb)
                             }
+                            // debounce: a shrink right after a grow (or the other way)
+                            // waits 30 s, so the balloon cannot oscillate
+                            let nowTick = DispatchTime.now().uptimeNanoseconds
+                            let reversing = (next < target && lastDirection > 0) || (next > target && lastDirection < 0)
+                            if reversing && nowTick &- lastChange < 30_000_000_000 && next < target {
+                                next = target
+                            }
                             if next != target {
+                                lastDirection = next > target ? 1 : -1
+                                lastChange = nowTick
                                 target = next
                                 _ = await self.qmpResult(monitor, "balloon", ["value": target])
                                 logger.info("MEM: balloon auto target \(target / mb) MB (guest available \(available / mb) MB, host headroom \(hostAvailable / mb) MB\(emergency ? ", EMERGENCY" : ""))")
