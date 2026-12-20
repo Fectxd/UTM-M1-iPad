@@ -1269,6 +1269,7 @@ extension UTMQemuVirtualMachine {
             var lastQuery: UInt64 = 0
             var lastChange: UInt64 = 0
             var lastDirection = 0
+            var lastStatsUpdate: Int64 = -1
             while !Task.isCancelled {
                 let running = await MainActor.run { self.state == .started }
                 if !running {
@@ -1284,7 +1285,12 @@ extension UTMQemuVirtualMachine {
                 if urgent || nowNs &- lastQuery >= 30_000_000_000 {
                     lastQuery = nowNs
                     if let result = await self.qmpResult(monitor, "qom-get", ["path": "/machine/peripheral/utm-balloon", "property": "guest-stats"]),
-                       let stats = result["stats"] as? [String: Any] {
+                       let stats = result["stats"] as? [String: Any],
+                       let statsUpdate = (result["last-update"] as? NSNumber)?.int64Value,
+                       statsUpdate != lastStatsUpdate {
+                        // only act on fresh guest stats: stale numbers made the balloon
+                        // keep squeezing a guest that had already run out of memory
+                        lastStatsUpdate = statsUpdate
                         let availableStat = (stats["stat-available-memory"] as? NSNumber)?.int64Value ?? -1
                         let freeStat = (stats["stat-free-memory"] as? NSNumber)?.int64Value ?? -1
                         let available = availableStat >= 0 ? availableStat : freeStat
