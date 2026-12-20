@@ -88,6 +88,8 @@ class Main {
         #endif
         #if os(iOS)
         startMemoryMonitor()
+        // UTM fork: DXMT (in-process) reads this once; restart UTM after changing it
+        setenv("UTM_MESH_MODE", String(UserDefaults.standard.integer(forKey: "MeshPipelineMode")), 1)
         #endif
         UTMApp.main()
     }
