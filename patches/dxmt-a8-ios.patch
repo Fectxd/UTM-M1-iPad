@@ -107,8 +107,8 @@ diff -ruN a/src/airconv/dxbc_signature.cpp b/src/airconv/dxbc_signature.cpp
          else
 diff -ruN a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
 --- a/src/d3d11/d3d11_buffer.cpp	2026-12-20 18:22:49.502508540 +0800
-+++ b/src/d3d11/d3d11_buffer.cpp	2026-12-20 18:22:53.833746771 +0800
-@@ -22,6 +22,30 @@
++++ b/src/d3d11/d3d11_buffer.cpp	2026-12-20 21:22:22.649075907 +0800
+@@ -22,6 +22,42 @@
  #include "dxmt_dynamic.hpp"
  #include "dxmt_format.hpp"
  #include "d3d11_resource.hpp"
@@ -116,6 +116,7 @@ diff -ruN a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
 +
 +#if defined(__APPLE__)
 +#include <os/proc.h>
++#include <mach/mach.h>
 +#endif
 +
 +namespace {
@@ -126,9 +127,20 @@ diff -ruN a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
 +#if defined(__APPLE__)
 +  if (bytes < (16ull << 20))
 +    return false;
-+  size_t avail = os_proc_available_memory();
++  uint64_t avail = os_proc_available_memory();
 +  if (avail == 0) /* not a memory-limited process (macOS) */
 +    return false;
++  /* UTM lifts its per-process limit to 1 TB, so also bound by what the
++   * whole system can still hand out (free + inactive + purgeable +
++   * speculative pages); past that the iPad thrashes and freezes. */
++  vm_statistics64_data_t vm;
++  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
++  if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS) {
++    uint64_t sys = ((uint64_t)vm.free_count + vm.inactive_count + vm.purgeable_count + vm.speculative_count) *
++                   (uint64_t)vm_page_size;
++    if (sys < avail)
++      avail = sys;
++  }
 +  return avail < bytes + (512ull << 20);
 +#else
 +  (void)bytes;
@@ -139,7 +151,7 @@ diff -ruN a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
  
  #include <mutex>
  #include <unordered_map>
-@@ -349,6 +373,10 @@
+@@ -349,6 +385,10 @@
      MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
      ID3D11Buffer **ppBuffer
  ) {
@@ -498,8 +510,8 @@ diff -ruN a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
             unorm_output_reg_mask == rhs.unorm_output_reg_mask &&
 diff -ruN a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
 --- a/src/d3d11/d3d11_texture_device.cpp	2026-12-20 18:22:49.498508466 +0800
-+++ b/src/d3d11/d3d11_texture_device.cpp	2026-12-20 18:22:49.537209002 +0800
-@@ -19,6 +19,31 @@
++++ b/src/d3d11/d3d11_texture_device.cpp	2026-12-20 21:22:22.648619789 +0800
+@@ -19,6 +19,43 @@
  
  #include "com/com_pointer.hpp"
  #include "d3d11_device.hpp"
@@ -508,6 +520,7 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.
 +
 +#if defined(__APPLE__)
 +#include <os/proc.h>
++#include <mach/mach.h>
 +#endif
 +
 +namespace {
@@ -518,9 +531,20 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.
 +#if defined(__APPLE__)
 +  if (bytes < (16ull << 20))
 +    return false;
-+  size_t avail = os_proc_available_memory();
++  uint64_t avail = os_proc_available_memory();
 +  if (avail == 0) /* not a memory-limited process (macOS) */
 +    return false;
++  /* UTM lifts its per-process limit to 1 TB, so also bound by what the
++   * whole system can still hand out (free + inactive + purgeable +
++   * speculative pages); past that the iPad thrashes and freezes. */
++  vm_statistics64_data_t vm;
++  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
++  if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS) {
++    uint64_t sys = ((uint64_t)vm.free_count + vm.inactive_count + vm.purgeable_count + vm.speculative_count) *
++                   (uint64_t)vm_page_size;
++    if (sys < avail)
++      avail = sys;
++  }
 +  return avail < bytes + (512ull << 20);
 +#else
 +  (void)bytes;
@@ -531,7 +555,7 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.
  #include "d3d11_enumerable.hpp"
  #include "d3d11_view.hpp"
  #include "dxmt_dynamic.hpp"
-@@ -418,6 +443,20 @@
+@@ -418,6 +455,20 @@
  
    auto shared_flag =
        D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;

@@ -1278,7 +1278,7 @@ extension UTMQemuVirtualMachine {
                     continue
                 }
                 let nowNs = DispatchTime.now().uptimeNanoseconds
-                let headroomNow = Int64(os_proc_available_memory())
+                let headroomNow = utmEffectiveHeadroom()
                 let warned = nowNs &- UTMMemoryWarningWatch.lastWarning < 60_000_000_000
                 let urgent = headroomNow < 2000 * mb || warned
                 if urgent || nowNs &- lastQuery >= 30_000_000_000 {
@@ -1289,7 +1289,7 @@ extension UTMQemuVirtualMachine {
                         let freeStat = (stats["stat-free-memory"] as? NSNumber)?.int64Value ?? -1
                         let available = availableStat >= 0 ? availableStat : freeStat
                         // headroom iOS still grants UTM before jetsam kills it
-                        let hostAvailable = Int64(os_proc_available_memory())
+                        let hostAvailable = utmEffectiveHeadroom()
                         let emergency = hostAvailable < 1500 * mb
                         if available >= 0 {
                             var next = target
@@ -1343,7 +1343,7 @@ enum UTMMemoryWarningWatch {
         guard source == nil else { return }
         let mark = {
             lastWarning = DispatchTime.now().uptimeNanoseconds
-            logger.info("MEM: iOS memory warning, headroom \(os_proc_available_memory() / 1_048_576) MB")
+            logger.info("MEM: iOS memory warning, headroom \(utmEffectiveHeadroom() / 1_048_576) MB")
         }
         let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
         pressure.setEventHandler(handler: mark)
@@ -1351,5 +1351,27 @@ enum UTMMemoryWarningWatch {
         source = pressure
         observer = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { _ in mark() }
     }
+}
+#endif
+
+#if os(iOS)
+/// UTM fork: headroom before trouble.  The per-process limit is lifted to
+/// 1 TB, so os_proc_available_memory() alone no longer warns us; also bound it
+/// by what the whole system can still hand out (free + inactive + purgeable +
+/// speculative), past which the iPad thrashes and freezes.
+func utmEffectiveHeadroom() -> Int64 {
+    var headroom = Int64(os_proc_available_memory())
+    var stats = vm_statistics64_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+    let kr = withUnsafeMutablePointer(to: &stats) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+        }
+    }
+    if kr == KERN_SUCCESS {
+        let pages = UInt64(stats.free_count) + UInt64(stats.inactive_count) + UInt64(stats.purgeable_count) + UInt64(stats.speculative_count)
+        headroom = min(headroom, Int64(pages * UInt64(vm_page_size)))
+    }
+    return headroom
 }
 #endif

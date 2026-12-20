@@ -182,7 +182,7 @@ private func logMemory() {
     }
     let mb: (UInt64) -> UInt64 = { $0 / 1_048_576 }
     let metal = mb(UInt64(memoryDevice?.currentAllocatedSize ?? 0))
-    let avail = mb(UInt64(os_proc_available_memory()))
+    let avail = mb(UInt64(max(0, utmEffectiveHeadroom())))
     if kr != KERN_SUCCESS {
         logger.error("MEM: task_info failed kr=\(kr) count=\(count); metal \(metal) MB avail \(avail) MB")
         return
