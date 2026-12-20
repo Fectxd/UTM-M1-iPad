@@ -152,8 +152,8 @@ diff -ruN a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
  }
 diff -ruN a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
 --- a/src/d3d11/d3d11_context_impl.cpp	2026-12-14 16:14:57.598283872 +0800
-+++ b/src/d3d11/d3d11_context_impl.cpp	2026-12-20 18:46:29.220352770 +0800
-@@ -21,6 +21,22 @@
++++ b/src/d3d11/d3d11_context_impl.cpp	2026-12-20 20:36:17.778534751 +0800
+@@ -21,6 +21,24 @@
   */
  
  #include "Metal.hpp"
@@ -163,12 +163,14 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
 +/* UTM fork: experiment switch for the mesh-pipeline GPU-firmware panics on
 + * M1 / iPadOS 16 (set by UTM from Settings > UTM > Mesh Pipeline Test):
 + * 0 skip tessellation + GS (safe)  1 GS only        2 tess factor<=1 + GS
-+ * 3 tess factor<=4 + GS            4 tess<=8 + GS   5 tess<=8, skip GS */
++ * 3 tess factor<=4 + GS            4 tess<=8 + GS   5 tess<=8, skip GS
++ * 6 tess factor<=2 + GS            7 tess factor<=3 + GS
++ * Default 2: modes 0-2 are stable on M1/iPadOS 16.3, 3 (factor 4) panics. */
 +int UtmMeshMode() {
 +  static int mode = [] {
 +    const char *v = getenv("UTM_MESH_MODE");
-+    int m = v ? atoi(v) : 0;
-+    return (m < 0 || m > 5) ? 0 : m;
++    int m = v ? atoi(v) : 2;
++    return (m < 0 || m > 7) ? 2 : m;
 +  }();
 +  return mode;
 +}
@@ -176,7 +178,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
  #include "d3d11_annotation.hpp"
  #include "d3d11_context.hpp"
  #include "d3d11_device_child.hpp"
-@@ -1012,6 +1028,9 @@
+@@ -1012,6 +1030,9 @@
              dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels,
              dst_slice = DstSubresource / Dst.Texture2DDesc.MipLevels, SrcSubresource,
              format = format_desc.PixelFormat](ArgumentEncodingContext &enc) mutable {
@@ -186,7 +188,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
        TextureViewDescriptor src_desc;
        src_desc.format = format;
        src_desc.type = src->textureType();
-@@ -4721,7 +4740,13 @@
+@@ -4721,7 +4742,13 @@
  
      EmitOP([texture = pRenderTargetView->texture(), view = pRenderTargetView->viewId(),
            clear_color = std::move(clear_color), array_length = props.RenderTargetArrayLength](ArgumentEncodingContext &enc) mutable {
@@ -201,7 +203,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
      });
    }
  
-@@ -4861,11 +4886,18 @@
+@@ -4861,11 +4888,18 @@
              continue;
            }
            auto &color = info.colors[rtv.RenderTargetIndex];
@@ -222,7 +224,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
          };
  
          if (dsv.Texture.ptr()) {
-@@ -5154,7 +5186,23 @@
+@@ -5154,7 +5188,23 @@
    template <bool IndexedDraw>
    DrawCallStatus
    FinalizeCurrentRenderPipeline() {
@@ -246,7 +248,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
        return FinalizeTessellationRenderPipeline<IndexedDraw>();
      }
      if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
-@@ -5162,6 +5210,11 @@
+@@ -5162,6 +5212,11 @@
      auto GS = GetManagedShader<PipelineStage::Geometry>();
      if (GS) {
        if (GS->reflection().GeometryShader.GSPassThrough == ~0u) {
@@ -365,8 +367,8 @@ diff -ruN a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
  
 diff -ruN a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
 --- a/src/d3d11/d3d11_pipeline_ts.cpp	2026-12-14 16:14:56.658265038 +0800
-+++ b/src/d3d11/d3d11_pipeline_ts.cpp	2026-12-20 18:46:29.221094704 +0800
-@@ -17,6 +17,22 @@
++++ b/src/d3d11/d3d11_pipeline_ts.cpp	2026-12-20 20:36:17.782746567 +0800
+@@ -17,6 +17,24 @@
   */
  
  #include "Metal.hpp"
@@ -376,12 +378,14 @@ diff -ruN a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
 +/* UTM fork: experiment switch for the mesh-pipeline GPU-firmware panics on
 + * M1 / iPadOS 16 (set by UTM from Settings > UTM > Mesh Pipeline Test):
 + * 0 skip tessellation + GS (safe)  1 GS only        2 tess factor<=1 + GS
-+ * 3 tess factor<=4 + GS            4 tess<=8 + GS   5 tess<=8, skip GS */
++ * 3 tess factor<=4 + GS            4 tess<=8 + GS   5 tess<=8, skip GS
++ * 6 tess factor<=2 + GS            7 tess factor<=3 + GS
++ * Default 2: modes 0-2 are stable on M1/iPadOS 16.3, 3 (factor 4) panics. */
 +int UtmMeshMode() {
 +  static int mode = [] {
 +    const char *v = getenv("UTM_MESH_MODE");
-+    int m = v ? atoi(v) : 0;
-+    return (m < 0 || m > 5) ? 0 : m;
++    int m = v ? atoi(v) : 2;
++    return (m < 0 || m > 7) ? 2 : m;
 +  }();
 +  return mode;
 +}
@@ -389,18 +393,18 @@ diff -ruN a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
  #include "airconv_public.h"
  #include "d3d11_device.hpp"
  #include "d3d11_pipeline.hpp"
-@@ -59,7 +75,9 @@
+@@ -59,7 +77,9 @@
  
      if (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9)) {
        // indeed this value might be too conservative
 -      max_potential_factor = std::min(8u, max_potential_factor);
 +      const int mode = UtmMeshMode();
-+      const uint32_t clamp = mode == 2 ? 1u : mode == 3 ? 4u : 8u;
++      const uint32_t clamp = mode == 2 ? 1u : mode == 6 ? 2u : mode == 7 ? 3u : mode == 3 ? 4u : 8u;
 +      max_potential_factor = std::min(clamp, max_potential_factor);
      }
      if ((float)max_potential_factor < hull_reflection.Tessellator.MaxFactor) {
        WARN("maxtessfactor(", hull_reflection.Tessellator.MaxFactor,
-@@ -81,7 +99,8 @@
+@@ -81,7 +101,8 @@
            pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
            depth_stencil_format == WMTPixelFormatInvalid,
            unorm_output_reg_mask, uint_output_reg_mask,
@@ -410,7 +414,7 @@ diff -ruN a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
        ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
        ps_uint_output_registers = pDesc->PixelShader->reflection().PSUintOutputRegisterMask;
        ps_sint_output_registers = pDesc->PixelShader->reflection().PSSintOutputRegisterMask;
-@@ -166,6 +185,7 @@
+@@ -166,6 +187,7 @@
        pBlendState->SetupMetalPipelineDescriptor(
            (WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
      }
