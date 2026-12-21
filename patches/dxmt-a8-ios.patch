@@ -1,4 +1,4 @@
-diff -ruN a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+diff -ruN a/src/airconv/airconv_public.h b2/src/airconv/airconv_public.h
 --- a/src/airconv/airconv_public.h	2026-12-14 16:14:48.414099854 +0800
 +++ b/src/airconv/airconv_public.h	2026-12-15 16:23:02.638272406 +0800
 @@ -257,6 +257,9 @@
@@ -11,7 +11,7 @@ diff -ruN a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
  };
  
  struct SM50_IA_INPUT_ELEMENT {
-diff -ruN a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+diff -ruN a/src/airconv/dxbc_converter.cpp b2/src/airconv/dxbc_converter.cpp
 --- a/src/airconv/dxbc_converter.cpp	2026-12-14 16:14:49.322118048 +0800
 +++ b/src/airconv/dxbc_converter.cpp	2026-12-15 16:23:02.638441518 +0800
 @@ -253,6 +253,7 @@
@@ -38,7 +38,7 @@ diff -ruN a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
      for (auto &p : pShaderInternal->signature_handlers) {
        p(sig_ctx);
      }
-diff -ruN a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+diff -ruN a/src/airconv/dxbc_converter.hpp b2/src/airconv/dxbc_converter.hpp
 --- a/src/airconv/dxbc_converter.hpp	2026-12-14 16:14:48.818107949 +0800
 +++ b/src/airconv/dxbc_converter.hpp	2026-12-15 16:23:02.638589087 +0800
 @@ -275,6 +275,9 @@
@@ -68,7 +68,7 @@ diff -ruN a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
  };
  
  struct MeshOutputContext {
-diff -ruN a/src/airconv/dxbc_converter_basicblock.cpp b/src/airconv/dxbc_converter_basicblock.cpp
+diff -ruN a/src/airconv/dxbc_converter_basicblock.cpp b2/src/airconv/dxbc_converter_basicblock.cpp
 --- a/src/airconv/dxbc_converter_basicblock.cpp	2026-12-14 16:14:50.234136321 +0800
 +++ b/src/airconv/dxbc_converter_basicblock.cpp	2026-12-15 16:23:02.638695023 +0800
 @@ -320,6 +320,19 @@
@@ -91,7 +91,7 @@ diff -ruN a/src/airconv/dxbc_converter_basicblock.cpp b/src/airconv/dxbc_convert
  std::function<IRValue(pvalue)> pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
    return [=](pvalue ret) {
      return make_irvalue_bind([=](context ctx) -> IRValue {
-diff -ruN a/src/airconv/dxbc_signature.cpp b/src/airconv/dxbc_signature.cpp
+diff -ruN a/src/airconv/dxbc_signature.cpp b2/src/airconv/dxbc_signature.cpp
 --- a/src/airconv/dxbc_signature.cpp	2026-12-14 16:14:49.822128066 +0800
 +++ b/src/airconv/dxbc_signature.cpp	2026-12-15 16:23:02.638813200 +0800
 @@ -637,6 +637,10 @@
@@ -105,9 +105,9 @@ diff -ruN a/src/airconv/dxbc_signature.cpp b/src/airconv/dxbc_signature.cpp
              ctx.unorm_output_reg_mask & (1 << reg))
            ctx.epilogue >> pop_output_reg_fix_unorm(reg, mask, assigned_index);
          else
-diff -ruN a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+diff -ruN a/src/d3d11/d3d11_buffer.cpp b2/src/d3d11/d3d11_buffer.cpp
 --- a/src/d3d11/d3d11_buffer.cpp	2026-12-20 18:22:49.502508540 +0800
-+++ b/src/d3d11/d3d11_buffer.cpp	2026-12-20 21:22:22.649075907 +0800
++++ b/src/d3d11/d3d11_buffer.cpp	2026-12-21 08:45:35.627055168 +0800
 @@ -22,6 +22,42 @@
  #include "dxmt_dynamic.hpp"
  #include "dxmt_format.hpp"
@@ -141,7 +141,7 @@ diff -ruN a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
 +    if (sys < avail)
 +      avail = sys;
 +  }
-+  return avail < bytes + (512ull << 20);
++  return avail < bytes + (1536ull << 20);
 +#else
 +  (void)bytes;
 +  return false;
@@ -162,7 +162,7 @@ diff -ruN a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
    *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new D3D11Buffer(pDesc, pInitialData, pDevice)));
    return S_OK;
  }
-diff -ruN a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
 --- a/src/d3d11/d3d11_context_impl.cpp	2026-12-14 16:14:57.598283872 +0800
 +++ b/src/d3d11/d3d11_context_impl.cpp	2026-12-20 20:49:22.276208014 +0800
 @@ -21,6 +21,26 @@
@@ -274,7 +274,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
          return FinalizeGeometryRenderPipeline<IndexedDraw>();
        }
      }
-diff -ruN a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+diff -ruN a/src/d3d11/d3d11_device.cpp b2/src/d3d11/d3d11_device.cpp
 --- a/src/d3d11/d3d11_device.cpp	2026-12-14 23:04:47.927105991 +0800
 +++ b/src/d3d11/d3d11_device.cpp	2026-12-15 16:23:02.639314482 +0800
 @@ -840,6 +840,9 @@
@@ -287,7 +287,7 @@ diff -ruN a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
      if (GetMTLDevice().supportsTextureSampleCount(SampleCount)) {
        *pNumQualityLevels = 1; // always 1: in metal there is no concept of
                                // Quality Level (so is it in vulkan iirc)
-diff -ruN a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+diff -ruN a/src/d3d11/d3d11_pipeline.cpp b2/src/d3d11/d3d11_pipeline.cpp
 --- a/src/d3d11/d3d11_pipeline.cpp	2026-12-14 16:14:55.038232578 +0800
 +++ b/src/d3d11/d3d11_pipeline.cpp	2026-12-16 11:29:05.066309658 +0800
 @@ -43,7 +43,8 @@
@@ -308,7 +308,7 @@ diff -ruN a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
  
      info.input_primitive_topology = topology_class;
      info.raster_sample_count = SampleCount;
-diff -ruN a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+diff -ruN a/src/d3d11/d3d11_pipeline.hpp b2/src/d3d11/d3d11_pipeline.hpp
 --- a/src/d3d11/d3d11_pipeline.hpp	2026-12-14 16:14:52.178175273 +0800
 +++ b/src/d3d11/d3d11_pipeline.hpp	2026-12-15 16:23:02.639546348 +0800
 @@ -142,6 +142,46 @@
@@ -358,7 +358,7 @@ diff -ruN a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
  /* D3D11 leaves color writes undefined when the shader output and RTV
   * component types mismatch; Metal instead fails pipeline creation.
   * Drop only writes a mismatch can actually reach: float-declared
-diff -ruN a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+diff -ruN a/src/d3d11/d3d11_pipeline_gs.cpp b2/src/d3d11/d3d11_pipeline_gs.cpp
 --- a/src/d3d11/d3d11_pipeline_gs.cpp	2026-12-14 16:14:56.054252936 +0800
 +++ b/src/d3d11/d3d11_pipeline_gs.cpp	2026-12-16 11:29:05.067288143 +0800
 @@ -61,7 +61,8 @@
@@ -379,7 +379,7 @@ diff -ruN a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
  
      info.raster_sample_count = SampleCount;
  
-diff -ruN a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+diff -ruN a/src/d3d11/d3d11_pipeline_ts.cpp b2/src/d3d11/d3d11_pipeline_ts.cpp
 --- a/src/d3d11/d3d11_pipeline_ts.cpp	2026-12-14 16:14:56.658265038 +0800
 +++ b/src/d3d11/d3d11_pipeline_ts.cpp	2026-12-20 20:49:22.277085715 +0800
 @@ -17,6 +17,26 @@
@@ -438,7 +438,7 @@ diff -ruN a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
  
      info.raster_sample_count = SampleCount;
      // so far it's a fixed constant
-diff -ruN a/src/d3d11/d3d11_resource_helper.cpp b/src/d3d11/d3d11_resource_helper.cpp
+diff -ruN a/src/d3d11/d3d11_resource_helper.cpp b2/src/d3d11/d3d11_resource_helper.cpp
 --- a/src/d3d11/d3d11_resource_helper.cpp	2026-12-14 16:14:58.258297097 +0800
 +++ b/src/d3d11/d3d11_resource_helper.cpp	2026-12-16 11:29:05.067968078 +0800
 @@ -360,12 +360,21 @@
@@ -475,7 +475,7 @@ diff -ruN a/src/d3d11/d3d11_resource_helper.cpp b/src/d3d11/d3d11_resource_helpe
          if (!pDevice->GetMTLDevice().supportsTextureSampleCount(SampleCount)) {
            ERR("CreateMTLTextureDescriptorInternal: sample count ", SampleCount,
                " is not supported.");
-diff -ruN a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+diff -ruN a/src/d3d11/d3d11_shader.cpp b2/src/d3d11/d3d11_shader.cpp
 --- a/src/d3d11/d3d11_shader.cpp	2026-12-14 16:14:51.270157079 +0800
 +++ b/src/d3d11/d3d11_shader.cpp	2026-12-15 16:23:02.639945476 +0800
 @@ -172,6 +172,7 @@
@@ -494,7 +494,7 @@ diff -ruN a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
  
      sm50_bitcode_t compile_result = nullptr;
      sm50_error_t sm50_err = nullptr;
-diff -ruN a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
+diff -ruN a/src/d3d11/d3d11_shader.hpp b2/src/d3d11/d3d11_shader.hpp
 --- a/src/d3d11/d3d11_shader.hpp	2026-12-14 16:14:50.638144416 +0800
 +++ b/src/d3d11/d3d11_shader.hpp	2026-12-15 16:23:02.640048267 +0800
 @@ -106,8 +106,10 @@
@@ -508,9 +508,9 @@ diff -ruN a/src/d3d11/d3d11_shader.hpp b/src/d3d11/d3d11_shader.hpp
             dual_source_blending == rhs.dual_source_blending &&
             disable_depth_output == rhs.disable_depth_output &&
             unorm_output_reg_mask == rhs.unorm_output_reg_mask &&
-diff -ruN a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device.cpp
 --- a/src/d3d11/d3d11_texture_device.cpp	2026-12-20 18:22:49.498508466 +0800
-+++ b/src/d3d11/d3d11_texture_device.cpp	2026-12-20 21:22:22.648619789 +0800
++++ b/src/d3d11/d3d11_texture_device.cpp	2026-12-21 08:45:35.627735122 +0800
 @@ -19,6 +19,43 @@
  
  #include "com/com_pointer.hpp"
@@ -545,7 +545,7 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.
 +    if (sys < avail)
 +      avail = sys;
 +  }
-+  return avail < bytes + (512ull << 20);
++  return avail < bytes + (1536ull << 20);
 +#else
 +  (void)bytes;
 +  return false;
@@ -576,7 +576,7 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.
  #ifndef _WIN32
    if (finalDesc.MiscFlags & shared_flag) {
      /* Native: no D3DKMT/NT handles; share as a linear texture over
-diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b/src/dxmt/dxmt_bc_emulation.cpp
+diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b2/src/dxmt/dxmt_bc_emulation.cpp
 --- a/src/dxmt/dxmt_bc_emulation.cpp	2026-12-16 21:59:48.567469754 +0800
 +++ b/src/dxmt/dxmt_bc_emulation.cpp	2026-12-16 21:59:48.592136844 +0800
 @@ -3,6 +3,8 @@
@@ -605,7 +605,7 @@ diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b/src/dxmt/dxmt_bc_emulation.cpp
  
    for (uint32_t by = 0; by * 4 < height; by++) {
      const uint8_t *src_row = reinterpret_cast<const uint8_t *>(src) + by * src_bytes_per_row;
-diff -ruN a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+diff -ruN a/src/dxmt/dxmt_buffer.cpp b2/src/dxmt/dxmt_buffer.cpp
 --- a/src/dxmt/dxmt_buffer.cpp	2026-12-16 17:57:23.432540153 +0800
 +++ b/src/dxmt/dxmt_buffer.cpp	2026-12-16 17:57:23.456570790 +0800
 @@ -133,7 +133,9 @@
@@ -619,7 +619,7 @@ diff -ruN a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
        }
      }
      info.usage = usage;
-diff -ruN a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
+diff -ruN a/src/dxmt/dxmt_command.cpp b2/src/dxmt/dxmt_command.cpp
 --- a/src/dxmt/dxmt_command.cpp	2026-12-14 18:34:19.266516093 +0800
 +++ b/src/dxmt/dxmt_command.cpp	2026-12-15 16:23:02.640048267 +0800
 @@ -144,6 +144,13 @@
@@ -650,7 +650,7 @@ diff -ruN a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
    setcolor.bytes.set(temp);
    setcolor.length = sizeof(color);
    setcolor.index = kCustomBufferArgumentIndex0;
-diff -ruN a/src/dxmt/dxmt_command.hpp b/src/dxmt/dxmt_command.hpp
+diff -ruN a/src/dxmt/dxmt_command.hpp b2/src/dxmt/dxmt_command.hpp
 --- a/src/dxmt/dxmt_command.hpp	2026-12-14 18:34:19.270516174 +0800
 +++ b/src/dxmt/dxmt_command.hpp	2026-12-15 16:23:02.640262377 +0800
 @@ -227,6 +227,7 @@
@@ -661,7 +661,7 @@ diff -ruN a/src/dxmt/dxmt_command.hpp b/src/dxmt/dxmt_command.hpp
  };
  
  class DepthStencilBlitContext {
-diff -ruN a/src/dxmt/dxmt_format.cpp b/src/dxmt/dxmt_format.cpp
+diff -ruN a/src/dxmt/dxmt_format.cpp b2/src/dxmt/dxmt_format.cpp
 --- a/src/dxmt/dxmt_format.cpp	2026-12-14 23:04:57.527294624 +0800
 +++ b/src/dxmt/dxmt_format.cpp	2026-12-15 16:23:02.640356565 +0800
 @@ -39,7 +39,11 @@
