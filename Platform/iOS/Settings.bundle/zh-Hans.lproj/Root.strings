@@ -202,5 +202,3 @@
 "Version" = "版本";
 
 /* UTM fork */
-"Compact BC textures (BC1 16-bit, BC6H 32-bit)" = "BC 纹理紧凑存放（BC1 用 16 位，BC6H 用 32 位）";
-"BC to ASTC (BC1/2/3/7 at 1 byte per texel, test)" = "BC 转 ASTC（BC1/2/3/7 每像素 1 字节，测试）";

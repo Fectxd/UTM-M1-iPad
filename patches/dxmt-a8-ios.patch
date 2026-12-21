@@ -722,7 +722,7 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device
      Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), 32, flags);
 diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b2/src/dxmt/dxmt_bc_emulation.cpp
 --- a/src/dxmt/dxmt_bc_emulation.cpp	2026-12-16 21:59:48.567469754 +0800
-+++ b/src/dxmt/dxmt_bc_emulation.cpp	2026-12-21 20:20:13.412470534 +0800
++++ b/src/dxmt/dxmt_bc_emulation.cpp	2026-12-21 23:26:03.395498384 +0800
 @@ -3,14 +3,73 @@
  #include "bcdec/bcdec.h"
  
@@ -755,7 +755,7 @@ diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b2/src/dxmt/dxmt_bc_emulation.cpp
 +UtmBCAstcEnabled() {
 +  static const bool enabled = [] {
 +    const char *env = getenv("UTM_BC_ASTC");
-+    bool on = env && env[0] == '1';
++    bool on = !env || env[0] != '0'; /* default on */
 +    WARN("utm-bc: BC -> ASTC transcoding ", on ? "enabled" : "disabled");
 +    return on;
 +  }();
@@ -923,7 +923,7 @@ diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b2/src/dxmt/dxmt_bc_emulation.cpp
  }
 diff -ruN a/src/dxmt/dxmt_bc_emulation.hpp b2/src/dxmt/dxmt_bc_emulation.hpp
 --- a/src/dxmt/dxmt_bc_emulation.hpp	2026-12-21 16:43:20.242045879 +0800
-+++ b/src/dxmt/dxmt_bc_emulation.hpp	2026-12-21 20:20:13.411997914 +0800
++++ b/src/dxmt/dxmt_bc_emulation.hpp	2026-12-21 23:26:03.395777165 +0800
 @@ -18,6 +18,23 @@
   *   BC6H             -> RGBA16Float                  8 B/texel
   */
@@ -936,7 +936,7 @@ diff -ruN a/src/dxmt/dxmt_bc_emulation.hpp b2/src/dxmt/dxmt_bc_emulation.hpp
 +bool UtmBCCompactEnabled();
 +
 +/* UTM fork: flag OR-ed into EmulatedBC when the texture is stored as
-+ * ASTC 4x4 (BC1/2/3/7 transcoded on upload).  Off unless UTM_BC_ASTC=1. */
++ * ASTC 4x4 (BC1/2/3/7 transcoded on upload).  On unless UTM_BC_ASTC=0. */
 +constexpr uint32_t kUtmAstcBC = 0x4000;
 +bool UtmBCAstcEnabled();
 +
