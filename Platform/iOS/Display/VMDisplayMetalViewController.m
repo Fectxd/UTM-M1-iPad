@@ -131,25 +131,6 @@ static void *UTMRenderNeedsUpdateContext = &UTMRenderNeedsUpdateContext;
 #endif
 }
 
-- (void)observeValueForKeyPath:(NSString *)keyPath
-                      ofObject:(id)object
-                        change:(NSDictionary<NSKeyValueChangeKey,id> *)change
-                       context:(void *)context {
-    if (context != UTMRenderNeedsUpdateContext) {
-        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
-        return;
-    }
-    if ([change[NSKeyValueChangeNewKey] boolValue] && !self.utmRenderingSuspended) {
-        if (NSThread.isMainThread) {
-            [self.mtkView setNeedsDisplay];
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self.mtkView setNeedsDisplay];
-            });
-        }
-    }
-}
-
 /// Ask for one redraw of the current frame (resize, resume, ...).
 - (void)utmRequestRedraw {
     if (self.utmRenderingSuspended) {
@@ -524,6 +505,19 @@ static void *UTMRenderNeedsUpdateContext = &UTMRenderNeedsUpdateContext;
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context {
+    if (context == UTMRenderNeedsUpdateContext) {
+        // UTM fork (power): on-demand redraw, see viewDidLoad
+        if ([change[NSKeyValueChangeNewKey] boolValue] && !self.utmRenderingSuspended) {
+            if (NSThread.isMainThread) {
+                [self.mtkView setNeedsDisplay];
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self.mtkView setNeedsDisplay];
+                });
+            }
+        }
+        return;
+    }
     if ([keyPath isEqualToString:@"vmDisplay.displaySize"]) {
         UTMLog(@"DISPLAY: vmDisplay.displaySize changed");
         if (self.cancelResize) {
