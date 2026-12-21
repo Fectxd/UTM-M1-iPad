@@ -87,6 +87,7 @@ class Main {
         }
         #endif
         #if os(iOS)
+        utmObserveAppStateForMemlimit()
         startMemoryMonitor()
         // UTM fork diagnostic (temporary): Word shadow test, DXMT reads it once
         let a8Solid = UserDefaults.standard.bool(forKey: "DebugA8Solid")
@@ -164,6 +165,48 @@ import Metal
 /// internal   = anonymous memory (guest RAM, QEMU, DXMT CPU copies)
 /// avail      = os_proc_available_memory(): headroom before the kill
 private var memoryTimer: DispatchSourceTimer?
+
+/// UTM fork: RunningBoard can re-apply the fatal 8192 MB limit at any state
+/// change; a guest touching all of its RAM at boot (5 GB guest: UTM goes from
+/// 5.4 to 8.1 GB within ~30 s) then gets killed before the 10 s tick.  So:
+/// log the limit, re-assert immediately on app state changes, and run a 1 s
+/// guard while the footprint is above 6 GB.
+@discardableResult
+private func utmReassertMemlimit(reason: String) -> Int32 {
+    var fatal = false
+    let before = jb_get_memlimit_mb(&fatal)
+    if before >= 0 && (fatal || before < 1024 * 1024) {
+        _ = jb_increase_memlimit()
+        logger.info("MEM: limit was \(before) MB\(fatal ? " (fatal)" : ""), re-asserted (\(reason))")
+    }
+    return jb_get_memlimit_mb(nil)
+}
+
+private var limitGuardTimer: DispatchSourceTimer?
+private func utmUpdateLimitGuard(footprintMB: UInt64) {
+    if footprintMB > 6000 && limitGuardTimer == nil {
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        timer.setEventHandler { utmReassertMemlimit(reason: "guard") }
+        timer.resume()
+        limitGuardTimer = timer
+    } else if footprintMB < 5500, let timer = limitGuardTimer {
+        timer.cancel()
+        limitGuardTimer = nil
+    }
+}
+
+private func utmObserveAppStateForMemlimit() {
+    let names: [Notification.Name] = [
+        UIApplication.didBecomeActiveNotification, UIApplication.willResignActiveNotification,
+        UIApplication.didEnterBackgroundNotification, UIApplication.willEnterForegroundNotification,
+    ]
+    for name in names {
+        NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+            utmReassertMemlimit(reason: name.rawValue)
+        }
+    }
+}
 private let memoryDevice = MTLCreateSystemDefaultDevice()
 
 private func logMemory() {
@@ -172,7 +215,7 @@ private func logMemory() {
     // limit Main sets at launch.  Re-assert it on every tick so crossing 8 GB
     // is no longer an instant per-process jetsam kill (Virtual Mac avoids the
     // same reset by running its VMM as a launchd daemon).
-    _ = jb_increase_memlimit()
+    let limit = utmReassertMemlimit(reason: "tick")
     var info = task_vm_info_data_t()
     var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
     let kr = withUnsafeMutablePointer(to: &info) {
@@ -187,7 +230,8 @@ private func logMemory() {
         logger.error("MEM: task_info failed kr=\(kr) count=\(count); metal \(metal) MB avail \(avail) MB")
         return
     }
-    logger.info("MEM: footprint \(mb(info.phys_footprint)) MB peak \(mb(UInt64(bitPattern: info.ledger_phys_footprint_peak))) | graphics \(mb(UInt64(bitPattern: info.ledger_tag_graphics_footprint))) | metal \(metal) | internal \(mb(info.internal)) | compressed \(mb(info.compressed)) | avail \(avail) MB")
+    utmUpdateLimitGuard(footprintMB: mb(info.phys_footprint))
+    logger.info("MEM: limit \(limit) MB | footprint \(mb(info.phys_footprint)) MB peak \(mb(UInt64(bitPattern: info.ledger_phys_footprint_peak))) | graphics \(mb(UInt64(bitPattern: info.ledger_tag_graphics_footprint))) | metal \(metal) | internal \(mb(info.internal)) | compressed \(mb(info.compressed)) | avail \(avail) MB")
 }
 
 /// Walk the address space and sum resident+compressed pages by VM user tag

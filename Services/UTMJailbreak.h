@@ -27,6 +27,7 @@ bool jb_has_container(void);
 bool jb_has_cs_disabled(void);
 bool jb_enable_ptrace_hack(void);
 bool jb_increase_memlimit(void);
+int32_t jb_get_memlimit_mb(bool *fatal);
 bool jb_spawn_ptrace_child(int argc, char **argv);
 
 #endif /* UTMJailbreak_h */
