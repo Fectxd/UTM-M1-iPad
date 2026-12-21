@@ -1270,18 +1270,33 @@ extension UTMQemuVirtualMachine {
             var lastChange: UInt64 = 0
             var lastDirection = 0
             var lastStatsUpdate: Int64 = -1
-            // UTM fork: polling tiers depend on how much the guest can still
-            // take.  What matters is the distance to jetsam: the guest can grow
-            // by at most its configured RAM, so a small guest (2-3 GB) can
-            // hardly reach the danger line while a 5 GB guest on an 8 GB iPad
-            // can.  Tiers: "low" = emergency line + 512 MB (1 s below it),
-            // "high" = low + configured guest RAM / 4 (3 s below it, else 5 s).
-            // 8 GB iPad: 2 GB guest -> 2.0 / 2.5 GB, 5 GB guest -> 2.0 / 3.25 GB.
-            // A guest using under 40 % of physical RAM never needs the 3 s tier.
-            let physical = Int64(ProcessInfo.processInfo.physicalMemory)
+            // UTM fork: adaptive polling.  The quiet tier is defined by the
+            // headroom this device + guest size + idle Windows normally leaves
+            // ("baseline", learned at run time): within 512 MB of it -> 5 s.
+            // Below that -> 3 s (something is eating memory, e.g. a game
+            // loading).  Below the danger line (emergency + 512 MB) or after an
+            // iOS memory warning -> 1 s.  The baseline rises at once and decays
+            // towards the current headroom over ~10 minutes, so it follows a
+            // lasting change (other apps opened, guest ballooned down).
             let lowWater = 1500 * mb + 512 * mb
-            let smallGuest = total * 10 < physical * 4
-            let highWater = smallGuest ? lowWater : lowWater + total / 4
+            let quietMargin = 512 * mb
+            var baseline: Int64 = 0
+            var lastBaselineNs = DispatchTime.now().uptimeNanoseconds
+            func updateBaseline(_ headroom: Int64, warned: Bool) {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let dt = Double(now &- lastBaselineNs) / 1e9
+                lastBaselineNs = now
+                if warned { return }
+                if headroom > baseline {
+                    baseline = headroom
+                } else {
+                    let k = min(1.0, dt / 600.0)
+                    baseline -= Int64(Double(baseline - headroom) * k)
+                }
+            }
+            func isQuiet(_ headroom: Int64) -> Bool {
+                headroom >= lowWater && headroom >= baseline - quietMargin
+            }
             while !Task.isCancelled {
                 let running = await MainActor.run { self.state == .started }
                 if !running {
@@ -1293,10 +1308,11 @@ extension UTMQemuVirtualMachine {
                 let nowNs = DispatchTime.now().uptimeNanoseconds
                 let headroomNow = utmEffectiveHeadroom()
                 let warned = nowNs &- UTMMemoryWarningWatch.lastWarning < 60_000_000_000
+                updateBaseline(headroomNow, warned: warned)
                 let urgent = headroomNow < lowWater || warned
                 // UTM fork (power): with plenty of headroom ask the guest only
                 // every 60 s; tighten when low
-                let relaxed = headroomNow > highWater && !warned
+                let relaxed = isQuiet(headroomNow) && !warned
                 let queryInterval: UInt64 = relaxed ? 60_000_000_000 : 30_000_000_000
                 if urgent || nowNs &- lastQuery >= queryInterval {
                     lastQuery = nowNs
@@ -1344,12 +1360,12 @@ extension UTMQemuVirtualMachine {
                         }
                     }
                 }
-                // three tiers (see lowWater / highWater): 5 s, 3 s, and 1 s
+                // three tiers (see baseline above): 5 s, 3 s, and 1 s
                 // below the low water mark or after a memory warning
                 let idleHeadroom = utmEffectiveHeadroom()
                 let recentWarning = DispatchTime.now().uptimeNanoseconds &- UTMMemoryWarningWatch.lastWarning < 60_000_000_000
                 let tick: UInt64 = recentWarning || idleHeadroom < lowWater ? 1_000_000_000
-                    : (idleHeadroom < highWater ? 3_000_000_000 : 5_000_000_000)
+                    : (isQuiet(idleHeadroom) ? 5_000_000_000 : 3_000_000_000)
                 try? await Task.sleep(nanoseconds: tick)
             }
         }
