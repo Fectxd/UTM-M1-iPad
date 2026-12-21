@@ -59,7 +59,10 @@ public extension VMDisplayViewController {
             UIPress.pressResponderOverride = self
         }
         #if !os(visionOS) && WITH_LOCATION_BACKGROUND
-        if runInBackground {
+        // UTM fork: LocationKeepAlive (default on) lets users who keep UTM alive
+        // another way (e.g. a jailbreak tweak) turn the location trick off.
+        let locationKeepAlive = UserDefaults.standard.object(forKey: "LocationKeepAlive") as? Bool ?? true
+        if runInBackground && locationKeepAlive {
             logger.info("Start location tracking to enable running in background")
             UTMLocationManager.sharedInstance().startUpdatingLocation()
         }

@@ -200,3 +200,6 @@
 
 /* (No Comment) */
 "Version" = "版本";
+
+/* UTM fork */
+"Keep alive with background location (turn off if another tool keeps UTM alive)" = "用后台定位保活（已用其他工具保活时可关闭）";
