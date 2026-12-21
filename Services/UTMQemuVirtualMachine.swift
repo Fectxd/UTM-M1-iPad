@@ -1332,9 +1332,14 @@ extension UTMQemuVirtualMachine {
                         }
                     }
                 }
+                // three tiers: > 4 GB iOS headroom 5 s, 2..4 GB 3 s, below 2 GB
+                // or after a memory warning 1 s.  Large guests (4-5 GB) sit in
+                // the middle tier most of the time.
                 let idleHeadroom = utmEffectiveHeadroom()
-                let calm = idleHeadroom > 4000 * mb && DispatchTime.now().uptimeNanoseconds &- UTMMemoryWarningWatch.lastWarning >= 60_000_000_000
-                try? await Task.sleep(nanoseconds: calm ? 5_000_000_000 : 1_000_000_000)
+                let recentWarning = DispatchTime.now().uptimeNanoseconds &- UTMMemoryWarningWatch.lastWarning < 60_000_000_000
+                let tick: UInt64 = recentWarning || idleHeadroom < 2000 * mb ? 1_000_000_000
+                    : (idleHeadroom < 4000 * mb ? 3_000_000_000 : 5_000_000_000)
+                try? await Task.sleep(nanoseconds: tick)
             }
         }
     }
