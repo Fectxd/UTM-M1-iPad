@@ -1270,14 +1270,18 @@ extension UTMQemuVirtualMachine {
             var lastChange: UInt64 = 0
             var lastDirection = 0
             var lastStatsUpdate: Int64 = -1
-            // UTM fork: polling tiers scale with the device and the guest.  What
-            // matters is the distance to jetsam, not an absolute number: with a
-            // 5 GB guest on an 8 GB iPad, 2.5-3 GB of headroom is the normal,
-            // safe steady state.  Tiers: "low" = emergency line + 512 MB,
-            // "high" = low + 1/8 of physical RAM (8 GB iPad: 2.0 / 3.0 GB).
+            // UTM fork: polling tiers depend on how much the guest can still
+            // take.  What matters is the distance to jetsam: the guest can grow
+            // by at most its configured RAM, so a small guest (2-3 GB) can
+            // hardly reach the danger line while a 5 GB guest on an 8 GB iPad
+            // can.  Tiers: "low" = emergency line + 512 MB (1 s below it),
+            // "high" = low + configured guest RAM / 4 (3 s below it, else 5 s).
+            // 8 GB iPad: 2 GB guest -> 2.0 / 2.5 GB, 5 GB guest -> 2.0 / 3.25 GB.
+            // A guest using under 40 % of physical RAM never needs the 3 s tier.
             let physical = Int64(ProcessInfo.processInfo.physicalMemory)
             let lowWater = 1500 * mb + 512 * mb
-            let highWater = lowWater + physical / 8
+            let smallGuest = total * 10 < physical * 4
+            let highWater = smallGuest ? lowWater : lowWater + total / 4
             while !Task.isCancelled {
                 let running = await MainActor.run { self.state == .started }
                 if !running {
