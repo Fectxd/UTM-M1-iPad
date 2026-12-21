@@ -1261,7 +1261,7 @@ extension UTMQemuVirtualMachine {
             let floor = max(total / 2, 1536 * mb)
             let keepAvailable = 512 * mb
             var target = total
-            _ = await self.qmpResult(monitor, "qom-set", ["path": "/machine/peripheral/utm-balloon", "property": "guest-stats-polling-interval", "value": 5])
+            _ = await self.qmpResult(monitor, "qom-set", ["path": "/machine/peripheral/utm-balloon", "property": "guest-stats-polling-interval", "value": 10])
             try? await Task.sleep(nanoseconds: 60_000_000_000)
             // Cheap local check every second (one syscall); the guest is only
             // queried every 30 s, or every second once iOS headroom drops
@@ -1282,7 +1282,11 @@ extension UTMQemuVirtualMachine {
                 let headroomNow = utmEffectiveHeadroom()
                 let warned = nowNs &- UTMMemoryWarningWatch.lastWarning < 60_000_000_000
                 let urgent = headroomNow < 2000 * mb || warned
-                if urgent || nowNs &- lastQuery >= 30_000_000_000 {
+                // UTM fork (power): with plenty of headroom ask the guest only
+                // every 60 s and check locally every 5 s; tighten when low
+                let relaxed = headroomNow > 4000 * mb && !warned
+                let queryInterval: UInt64 = relaxed ? 60_000_000_000 : 30_000_000_000
+                if urgent || nowNs &- lastQuery >= queryInterval {
                     lastQuery = nowNs
                     if let result = await self.qmpResult(monitor, "qom-get", ["path": "/machine/peripheral/utm-balloon", "property": "guest-stats"]),
                        let stats = result["stats"] as? [String: Any],
@@ -1328,7 +1332,9 @@ extension UTMQemuVirtualMachine {
                         }
                     }
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                let idleHeadroom = utmEffectiveHeadroom()
+                let calm = idleHeadroom > 4000 * mb && DispatchTime.now().uptimeNanoseconds &- UTMMemoryWarningWatch.lastWarning >= 60_000_000_000
+                try? await Task.sleep(nanoseconds: calm ? 5_000_000_000 : 1_000_000_000)
             }
         }
     }

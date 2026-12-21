@@ -88,6 +88,9 @@ class Main {
         #endif
         #if os(iOS)
         startMemoryMonitor()
+        // UTM fork diagnostic (temporary): Word shadow test, DXMT reads it once
+        let a8Solid = UserDefaults.standard.bool(forKey: "DebugA8Solid")
+        setenv("UTM_A8_SOLID", a8Solid ? "1" : "0", 1)
         #endif
         UTMApp.main()
     }
@@ -223,11 +226,14 @@ private func logRegions() {
 
 private func startMemoryMonitor() {
     let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-    timer.schedule(deadline: .now() + 10, repeating: 10)
+    // UTM fork (power): 10 s is needed to keep re-asserting the memory limit;
+    // allow the system to coalesce the wake-up, and walk the VM regions only
+    // every 5 minutes (it touches every mapping).
+    timer.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(3))
     timer.setEventHandler {
         logMemory()
         regionTick += 1
-        if regionTick % 3 == 0 {
+        if regionTick % 30 == 0 {
             logRegions()
         }
     }
