@@ -32,22 +32,6 @@
 			<key>Type</key>
 			<string>PSToggleSwitchSpecifier</string>
 			<key>Title</key>
-			<string>Keep alive with background location (turn off if another tool keeps UTM alive)</string>
-			<key>Key</key>
-			<string>LocationKeepAlive</string>
-			<key>DefaultValue</key>
-			<true/>
-			<key>ExcludeTargets</key>
-			<array>
-				<string>iOS-Remote</string>
-			</array>
-			<key>Platform</key>
-			<string>iOS</string>
-		</dict>
-		<dict>
-			<key>Type</key>
-			<string>PSToggleSwitchSpecifier</string>
-			<key>Title</key>
 			<string>Auto save on background</string>
 			<key>Key</key>
 			<string>AutosaveBackground</string>
