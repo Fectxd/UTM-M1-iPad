@@ -169,7 +169,7 @@ diff -ruN a/src/d3d11/d3d11_buffer.cpp b2/src/d3d11/d3d11_buffer.cpp
  }
 diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
 --- a/src/d3d11/d3d11_context_impl.cpp	2026-12-14 16:14:57.598283872 +0800
-+++ b/src/d3d11/d3d11_context_impl.cpp	2026-12-22 00:11:18.083819670 +0800
++++ b/src/d3d11/d3d11_context_impl.cpp	2026-12-22 02:43:09.135646992 +0800
 @@ -20,7 +20,28 @@
   * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
   */
@@ -253,7 +253,19 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
        auto [src, src_sub_offset] = enc.access(staging->buffer(), 0, staging->length, ResourceAccess::Read);
        auto [upload, upload_offset] = enc.queue().AllocateStagingBuffer((uint64_t)bytes_per_image * size.depth, 16);
        const uint8_t *src_cpu = reinterpret_cast<const uint8_t *>(src->mappedMemory(0)) + src_sub_offset;
-@@ -4474,9 +4515,10 @@
+@@ -4471,12 +4512,22 @@
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+     if (auto dst = GetTexture(cmd.pDst)) {
++      if (dst->pixelFormat() == WMTPixelFormatA8Unorm && dst->width() <= 512) {
++        /* UTM fork diagnostics (utm-a8up): do small A8 textures (Direct2D
++         * masks / ramps, Word shadow bug) ever receive their contents? */
++        static std::atomic<unsigned> utm_a8up{0};
++        if (utm_a8up.fetch_add(1) < 64)
++          WARN("utm-a8up: ", dst->width(), "x", dst->height(), " mip=", cmd.Dst.MipLevel, " slice=", cmd.Dst.ArraySlice,
++               " size=", cmd.DstSize.width, "x", cmd.DstSize.height, " pitch=", SrcRowPitch,
++               " data=", pSrcData ? 1 : 0, " first=", pSrcData ? unsigned(*(const uint8_t *)pSrcData) : 0u);
++      }
        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
          /* pSrcData is BC blocks (SrcRowPitch = bytes per block row); the
           * Metal texture is uncompressed, so decompress on the way in */
@@ -267,7 +279,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
          uint32_t src_block_rows = (cmd.DstSize.height + 3) / 4;
          /* an app-provided pitch (UpdateSubresource) can be smaller than a
           * tight block row; never read past it */
-@@ -4721,7 +4763,13 @@
+@@ -4721,7 +4772,13 @@
  
      EmitOP([texture = pRenderTargetView->texture(), view = pRenderTargetView->viewId(),
            clear_color = std::move(clear_color), array_length = props.RenderTargetArrayLength](ArgumentEncodingContext &enc) mutable {
@@ -282,7 +294,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
      });
    }
  
-@@ -4861,11 +4909,18 @@
+@@ -4861,11 +4918,18 @@
              continue;
            }
            auto &color = info.colors[rtv.RenderTargetIndex];
@@ -303,7 +315,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
          };
  
          if (dsv.Texture.ptr()) {
-@@ -5154,7 +5209,23 @@
+@@ -5154,7 +5218,23 @@
    template <bool IndexedDraw>
    DrawCallStatus
    FinalizeCurrentRenderPipeline() {
@@ -327,7 +339,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
        return FinalizeTessellationRenderPipeline<IndexedDraw>();
      }
      if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
-@@ -5162,6 +5233,11 @@
+@@ -5162,6 +5242,11 @@
      auto GS = GetManagedShader<PipelineStage::Geometry>();
      if (GS) {
        if (GS->reflection().GeometryShader.GSPassThrough == ~0u) {

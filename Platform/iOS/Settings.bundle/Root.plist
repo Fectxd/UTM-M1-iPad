@@ -32,16 +32,6 @@
 			<key>Type</key>
 			<string>PSToggleSwitchSpecifier</string>
 			<key>Title</key>
-			<string>Debug: Word shadow test (A8 solid)</string>
-			<key>Key</key>
-			<string>DebugA8Solid</string>
-			<key>DefaultValue</key>
-			<false/>
-		</dict>
-		<dict>
-			<key>Type</key>
-			<string>PSToggleSwitchSpecifier</string>
-			<key>Title</key>
 			<string>Auto save on background</string>
 			<key>Key</key>
 			<string>AutosaveBackground</string>

@@ -89,9 +89,6 @@ class Main {
         #if os(iOS)
         utmObserveAppStateForMemlimit()
         startMemoryMonitor()
-        // UTM fork diagnostic (temporary): Word shadow test, DXMT reads it once
-        let a8Solid = UserDefaults.standard.bool(forKey: "DebugA8Solid")
-        setenv("UTM_A8_SOLID", a8Solid ? "1" : "0", 1)
         #endif
         UTMApp.main()
     }
