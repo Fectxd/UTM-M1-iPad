@@ -170,6 +170,10 @@ static void *UTMRenderNeedsUpdateContext = &UTMRenderNeedsUpdateContext;
     [center addObserver:self selector:@selector(utmPauseRendering:) name:UIApplicationDidEnterBackgroundNotification object:nil];
     [center addObserver:self selector:@selector(utmResumeRendering:) name:UIApplicationProtectedDataDidBecomeAvailable object:nil];
     [center addObserver:self selector:@selector(utmResumeRendering:) name:UIApplicationWillEnterForegroundNotification object:nil];
+    // UIApplicationWillEnterForeground arrives while applicationState is still
+    // Background, so resume check fails there; DidBecomeActive is the reliable
+    // point to resume (otherwise the view stayed suspended after returning).
+    [center addObserver:self selector:@selector(utmResumeRendering:) name:UIApplicationDidBecomeActiveNotification object:nil];
 }
 
 - (void)utmPauseRendering:(NSNotification *)notification {
