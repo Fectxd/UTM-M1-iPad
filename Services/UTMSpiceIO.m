@@ -25,6 +25,7 @@
 // exit() append a backtrace plus the loaded image addresses to
 // Documents/utm-crash.log (visible in the Files app).
 #include <execinfo.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>
@@ -74,8 +75,70 @@ static void UTMCrashDump(const char *reason, int sig) {
     close(fd);
 }
 
+#include <sys/ucontext.h>
+
+/// Image name (basename) and offset for an address, by nearest load address.
+static void UTMCrashWriteAddr(int fd, uintptr_t addr) {
+    UTMCrashWrite(fd, "  0x");
+    UTMCrashWriteNum(fd, addr, 16);
+    uint32_t count = _dyld_image_count();
+    uintptr_t bestBase = 0;
+    const char *bestName = NULL;
+    for (uint32_t i = 0; i < count; i++) {
+        uintptr_t base = (uintptr_t)_dyld_get_image_header(i);
+        if (base <= addr && base > bestBase) {
+            bestBase = base;
+            bestName = _dyld_get_image_name(i);
+        }
+    }
+    if (bestName && addr - bestBase < 0x10000000) {
+        const char *slash = strrchr(bestName, '/');
+        UTMCrashWrite(fd, " ");
+        UTMCrashWrite(fd, slash ? slash + 1 : bestName);
+        UTMCrashWrite(fd, " +0x");
+        UTMCrashWriteNum(fd, addr - bestBase, 16);
+    }
+    UTMCrashWrite(fd, "\n");
+}
+
+/// The faulting thread's own frames, from the signal context (the handler
+/// runs on the alternate stack, so backtrace() cannot see them).
+static void UTMCrashDumpContext(siginfo_t *info, void *context) {
+    if (!gUTMCrashPath[0] || !context) { return; }
+    int fd = open(gUTMCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) { return; }
+    ucontext_t *uc = (ucontext_t *)context;
+    UTMCrashWrite(fd, "-- fault address 0x");
+    UTMCrashWriteNum(fd, info ? (uintptr_t)info->si_addr : 0, 16);
+    char thread[64] = {0};
+    pthread_getname_np(pthread_self(), thread, sizeof(thread));
+    UTMCrashWrite(fd, ", thread '");
+    UTMCrashWrite(fd, thread);
+    UTMCrashWrite(fd, "' --\n");
+#if defined(__arm64__)
+    uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+    uintptr_t lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+    uintptr_t fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+    UTMCrashWrite(fd, "pc:\n");
+    UTMCrashWriteAddr(fd, pc);
+    UTMCrashWrite(fd, "lr:\n");
+    UTMCrashWriteAddr(fd, lr);
+    UTMCrashWrite(fd, "frames:\n");
+    for (int i = 0; i < 64 && fp && (fp & 7) == 0; i++) {
+        uintptr_t *frame = (uintptr_t *)fp;
+        uintptr_t next = frame[0], ret = frame[1];
+        if (!ret) { break; }
+        UTMCrashWriteAddr(fd, ret);
+        if (next <= fp) { break; }
+        fp = next;
+    }
+#endif
+    close(fd);
+}
+
 static void UTMCrashSignalHandler(int sig, siginfo_t *info, void *context) {
     UTMCrashDump("signal", sig);
+    UTMCrashDumpContext(info, context);
     if (sig > 0 && sig < 32) {
         struct sigaction *old = &gUTMOldActions[sig];
         if ((old->sa_flags & SA_SIGINFO) && old->sa_sigaction) {
