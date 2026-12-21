@@ -310,8 +310,15 @@ diff -ruN a/src/d3d11/d3d11_pipeline.cpp b2/src/d3d11/d3d11_pipeline.cpp
      info.raster_sample_count = SampleCount;
 diff -ruN a/src/d3d11/d3d11_pipeline.hpp b2/src/d3d11/d3d11_pipeline.hpp
 --- a/src/d3d11/d3d11_pipeline.hpp	2026-12-14 16:14:52.178175273 +0800
-+++ b/src/d3d11/d3d11_pipeline.hpp	2026-12-15 16:23:02.639546348 +0800
-@@ -142,6 +142,46 @@
++++ b/src/d3d11/d3d11_pipeline.hpp	2026-12-21 09:10:48.106456139 +0800
+@@ -139,9 +139,70 @@
+ } // namespace std
+ 
+ #include "dxmt_format.hpp"
++#include "log/log.hpp"
++#include <mutex>
++#include <set>
++#include <tuple>
  
  namespace dxmt {
  
@@ -344,6 +351,23 @@ diff -ruN a/src/d3d11/d3d11_pipeline.hpp b2/src/d3d11/d3d11_pipeline.hpp
 +    color.rgb_blend_operation = color.alpha_blend_operation;
 +    color.src_rgb_blend_factor = to_red(color.src_alpha_blend_factor);
 +    color.dst_rgb_blend_factor = to_red(color.dst_alpha_blend_factor);
++    {
++      // utm-a8: log each distinct A8 render-target pipeline configuration once
++      static std::mutex utm_a8_mutex;
++      static std::set<std::tuple<unsigned, unsigned, unsigned, unsigned, unsigned, unsigned>> utm_a8_seen;
++      auto key = std::make_tuple(
++          unsigned(i), unsigned(color.write_mask), unsigned(color.blending_enabled), unsigned(color.alpha_blend_operation),
++          unsigned(color.src_alpha_blend_factor), unsigned(color.dst_alpha_blend_factor)
++      );
++      std::lock_guard<std::mutex> lock(utm_a8_mutex);
++      if (utm_a8_seen.size() < 64 && utm_a8_seen.insert(key).second) {
++        WARN(
++            "utm-a8: RT", i, " -> R8 write_mask=", unsigned(color.write_mask), " blend=", unsigned(color.blending_enabled),
++            " op=", unsigned(color.alpha_blend_operation), " src=", unsigned(color.src_alpha_blend_factor),
++            " dst=", unsigned(color.dst_alpha_blend_factor), " nrt=", num_rtvs
++        );
++      }
++    }
 +  }
 +}
 +
@@ -360,7 +384,16 @@ diff -ruN a/src/d3d11/d3d11_pipeline.hpp b2/src/d3d11/d3d11_pipeline.hpp
   * Drop only writes a mismatch can actually reach: float-declared
 diff -ruN a/src/d3d11/d3d11_pipeline_gs.cpp b2/src/d3d11/d3d11_pipeline_gs.cpp
 --- a/src/d3d11/d3d11_pipeline_gs.cpp	2026-12-14 16:14:56.054252936 +0800
-+++ b/src/d3d11/d3d11_pipeline_gs.cpp	2026-12-16 11:29:05.067288143 +0800
++++ b/src/d3d11/d3d11_pipeline_gs.cpp	2026-12-21 09:10:52.143111003 +0800
+@@ -33,7 +33,7 @@
+         depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
+         pBlendState(pDesc->BlendState),
+         RasterizationEnabled(pDesc->RasterizationEnabled),
+-        SampleCount(pDesc->SampleCount) {
++        SampleCount(pDesc->SampleCount), GSStripTopology_(pDesc->GSStripTopology) {
+     if (pDesc->RasterizationEnabled && !pDesc->PixelShader)
+       num_rtvs = 0;
+     uint32_t unorm_output_reg_mask = 0;
 @@ -61,7 +61,8 @@
            pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
            depth_stencil_format == WMTPixelFormatInvalid,
@@ -371,7 +404,7 @@ diff -ruN a/src/d3d11/d3d11_pipeline_gs.cpp b2/src/d3d11/d3d11_pipeline_gs.cpp
        ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
        ps_uint_output_registers = pDesc->PixelShader->reflection().PSUintOutputRegisterMask;
        ps_sint_output_registers = pDesc->PixelShader->reflection().PSSintOutputRegisterMask;
-@@ -139,6 +140,7 @@
+@@ -139,11 +140,23 @@
      if (pBlendState) {
        pBlendState->SetupMetalPipelineDescriptor((WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
      }
@@ -379,6 +412,30 @@ diff -ruN a/src/d3d11/d3d11_pipeline_gs.cpp b2/src/d3d11/d3d11_pipeline_gs.cpp
  
      info.raster_sample_count = SampleCount;
  
+     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+ 
++    {
++      static std::atomic<unsigned> utm_gs_logged{0};
++      if (utm_gs_logged.fetch_add(1) < 200) {
++        WARN(
++            "utm-gs: mesh PSO ", state_mesh_ == nullptr ? "FAILED" : "ok", " strip_topology=", unsigned(GSStripTopology_),
++            " ps=", PixelShader ? 1 : 0, " nrt=", num_rtvs, " rt0=", num_rtvs ? unsigned(rtv_formats[0]) : 0u,
++            " depth=", unsigned(depth_stencil_format), " samples=", SampleCount, " raster=", RasterizationEnabled ? 1 : 0
++        );
++      }
++    }
++
+     if (state_mesh_ == nullptr) {
+       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
+       /* Same undefined-behavior escape hatch as the ordinary graphics
+@@ -191,6 +204,7 @@
+   WMT::Reference<WMT::RenderPipelineState> state_mesh_;
+   bool RasterizationEnabled;
+   UINT SampleCount;
++  bool GSStripTopology_;
+ 
+   CompiledShader *VertexShader;
+   CompiledShader *PixelShader;
 diff -ruN a/src/d3d11/d3d11_pipeline_ts.cpp b2/src/d3d11/d3d11_pipeline_ts.cpp
 --- a/src/d3d11/d3d11_pipeline_ts.cpp	2026-12-14 16:14:56.658265038 +0800
 +++ b/src/d3d11/d3d11_pipeline_ts.cpp	2026-12-20 20:49:22.277085715 +0800
