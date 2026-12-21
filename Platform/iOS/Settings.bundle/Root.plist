@@ -207,6 +207,16 @@
 		</dict>
 		<dict>
 			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+			<key>Title</key>
+			<string>Compact BC textures (BC1 16-bit, BC6H 32-bit)</string>
+			<key>Key</key>
+			<string>BCCompactStorage</string>
+			<key>DefaultValue</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>Type</key>
 			<string>PSMultiValueSpecifier</string>
 			<key>Title</key>
 			<string>DirectX Driver</string>

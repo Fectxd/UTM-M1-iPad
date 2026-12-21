@@ -1,5 +1,5 @@
 diff -ruN base/src/dxmt/dxmt_buffer.cpp new/src/dxmt/dxmt_buffer.cpp
---- a/src/dxmt/dxmt_buffer.cpp	2026-12-21 08:50:02.407396930 +0800
+--- a/src/dxmt/dxmt_buffer.cpp	2026-12-21 16:45:57.581022562 +0800
 +++ b/src/dxmt/dxmt_buffer.cpp	2026-12-21 08:50:02.438526662 +0800
 @@ -42,6 +42,8 @@
  #endif
@@ -25,7 +25,7 @@ diff -ruN base/src/dxmt/dxmt_buffer.cpp new/src/dxmt/dxmt_buffer.cpp
      placed_buffer = nullptr;
 diff -ruN base/src/dxmt/dxmt_texture.cpp new/src/dxmt/dxmt_texture.cpp
 --- a/src/dxmt/dxmt_texture.cpp	2026-12-21 08:50:02.403396859 +0800
-+++ b/src/dxmt/dxmt_texture.cpp	2026-12-21 08:50:24.080247641 +0800
++++ b/src/dxmt/dxmt_texture.cpp	2026-12-21 16:43:34.353576251 +0800
 @@ -22,6 +22,46 @@
  #include <atomic>
  #include <cassert>
@@ -122,3 +122,34 @@ diff -ruN base/src/dxmt/dxmt_texture.cpp new/src/dxmt/dxmt_texture.cpp
  #ifdef __i386__
    wsi::aligned_free(mappedMemory);
  #endif
+@@ -109,8 +177,29 @@
+   allocation->version_ = version_;
+ }
+ 
++/* UTM fork: compact BC storage (B5G5R5A1 / RG11B10Float) is only used for
++ * fully typed textures.  A typed view of a typeless BC texture can still ask
++ * for the compact format while the texture holds RGBA8 / RGBA16F (or the
++ * other way round); those texel sizes differ, so use the texture's own format. */
++static bool
++UtmBCViewSizeMismatch(WMTPixelFormat view, WMTPixelFormat tex) {
++  auto is32 = [](WMTPixelFormat f) { return f == WMTPixelFormatRGBA8Unorm || f == WMTPixelFormatRGBA8Unorm_sRGB; };
++  if (view == WMTPixelFormatBGR5A1Unorm && is32(tex))
++    return true;
++  if (tex == WMTPixelFormatBGR5A1Unorm && is32(view))
++    return true;
++  if (view == WMTPixelFormatRG11B10Float && tex == WMTPixelFormatRGBA16Float)
++    return true;
++  if (tex == WMTPixelFormatRG11B10Float && view == WMTPixelFormatRGBA16Float)
++    return true;
++  return false;
++}
++
+ TextureViewKey
+-Texture::createView(TextureViewDescriptor const &descriptor) {
++Texture::createView(TextureViewDescriptor const &descriptor_in) {
++  TextureViewDescriptor descriptor = descriptor_in;
++  if (descriptor.format != info_.pixel_format && UtmBCViewSizeMismatch(descriptor.format, info_.pixel_format))
++    descriptor.format = info_.pixel_format;
+   std::unique_lock<dxmt::shared_mutex> lock(mutex_);
+   unsigned i = 0;
+   for (; i < version_; i++) {

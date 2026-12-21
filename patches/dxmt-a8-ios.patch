@@ -567,9 +567,12 @@ diff -ruN a/src/d3d11/d3d11_shader.hpp b2/src/d3d11/d3d11_shader.hpp
             unorm_output_reg_mask == rhs.unorm_output_reg_mask &&
 diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device.cpp
 --- a/src/d3d11/d3d11_texture_device.cpp	2026-12-20 18:22:49.498508466 +0800
-+++ b/src/d3d11/d3d11_texture_device.cpp	2026-12-21 08:45:35.627735122 +0800
-@@ -19,6 +19,43 @@
++++ b/src/d3d11/d3d11_texture_device.cpp	2026-12-21 16:43:52.474429007 +0800
+@@ -17,8 +17,46 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
  
++#include <atomic>
  #include "com/com_pointer.hpp"
  #include "d3d11_device.hpp"
 +#include "dxmt_bc_emulation.hpp"
@@ -612,7 +615,29 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device
  #include "d3d11_enumerable.hpp"
  #include "d3d11_view.hpp"
  #include "dxmt_dynamic.hpp"
-@@ -418,6 +455,20 @@
+@@ -397,6 +435,21 @@
+   MTL_DXGI_FORMAT_DESC format_desc;
+   MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
+ 
++  {
++    /* UTM fork diagnostics (utm-tex): small single-channel textures, the
++     * kind Direct2D uses for masks and gradient ramps (Word shadow bug) */
++    static std::atomic<unsigned> utm_tex_logged{0};
++    if ((info.pixel_format == WMTPixelFormatA8Unorm || info.pixel_format == WMTPixelFormatR8Unorm) &&
++        utm_tex_logged.fetch_add(1) < 96) {
++      WARN(
++          "utm-tex: dxgi=", unsigned(finalDesc.Format), " mtl=", unsigned(info.pixel_format), " ", info.width, "x",
++          info.height, " mips=", unsigned(info.mipmap_level_count), " bind=", unsigned(finalDesc.BindFlags),
++          " usage=", unsigned(finalDesc.Usage), " cpu=", unsigned(finalDesc.CPUAccessFlags),
++          " init=", pInitialData ? 1 : 0
++      );
++    }
++  }
++
+   auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
+ 
+   auto initialize = [&](Rc<TextureAllocation> &&allocation) {
+@@ -418,6 +471,20 @@
  
    auto shared_flag =
        D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
@@ -635,8 +660,8 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device
      /* Native: no D3DKMT/NT handles; share as a linear texture over
 diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b2/src/dxmt/dxmt_bc_emulation.cpp
 --- a/src/dxmt/dxmt_bc_emulation.cpp	2026-12-16 21:59:48.567469754 +0800
-+++ b/src/dxmt/dxmt_bc_emulation.cpp	2026-12-16 21:59:48.592136844 +0800
-@@ -3,6 +3,8 @@
++++ b/src/dxmt/dxmt_bc_emulation.cpp	2026-12-21 16:43:01.546154696 +0800
+@@ -3,14 +3,43 @@
  #include "bcdec/bcdec.h"
  
  #include "dxmt_bc_emulation.hpp"
@@ -645,8 +670,89 @@ diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b2/src/dxmt/dxmt_bc_emulation.cpp
  
  #include <algorithm>
  #include <cstring>
-@@ -102,6 +104,16 @@
-   uint32_t texel_size = BCEmulatedTexelSize(bc_format);
++#include <cstdlib>
+ 
+ namespace dxmt {
+ 
++/* UTM fork: compact storage.  BC1 (UNORM, not typeless) is stored as
++ * B5G5R5A1 (2 B/texel instead of 4) and BC6H UF16 as RG11B10Float (4 instead
++ * of 8).  Such formats carry kUtmCompactBC in EmulatedBC. */
++bool
++UtmBCCompactEnabled() {
++  static const bool enabled = [] {
++    const char *env = getenv("UTM_BC_COMPACT");
++    bool on = !env || env[0] != '0';
++    WARN("utm-bc: compact BC storage ", on ? "enabled" : "disabled");
++    return on;
++  }();
++  return enabled;
++}
++
++static inline WMTPixelFormat
++BCBase(WMTPixelFormat bc_format) {
++  return (WMTPixelFormat)((uint32_t)bc_format & ~kUtmCompactBC);
++}
++
++static inline bool
++BCIsCompact(WMTPixelFormat bc_format) {
++  return ((uint32_t)bc_format & kUtmCompactBC) != 0;
++}
++
+ uint32_t
+ BCEmulatedTexelSize(WMTPixelFormat bc_format) {
++  if (BCIsCompact(bc_format))
++    return BCBase(bc_format) == WMTPixelFormatBC1_RGBA ? 2 : 4;
+   switch (bc_format) {
+   case WMTPixelFormatBC4_RUnorm:
+   case WMTPixelFormatBC4_RSnorm:
+@@ -28,7 +57,7 @@
+ 
+ uint32_t
+ BCBlockSize(WMTPixelFormat bc_format) {
+-  switch (bc_format) {
++  switch (BCBase(bc_format)) {
+   case WMTPixelFormatBC1_RGBA:
+   case WMTPixelFormatBC1_RGBA_sRGB:
+   case WMTPixelFormatBC4_RUnorm:
+@@ -94,14 +123,51 @@
+   }
+ }
+ 
++static inline uint16_t
++PackB5G5R5A1(const uint8_t *rgba) {
++  uint32_t r = (rgba[0] * 31u + 127u) / 255u;
++  uint32_t g = (rgba[1] * 31u + 127u) / 255u;
++  uint32_t b = (rgba[2] * 31u + 127u) / 255u;
++  uint32_t a = rgba[3] >= 128 ? 1u : 0u;
++  return (uint16_t)(b | (g << 5) | (r << 10) | (a << 15));
++}
++
++static inline uint32_t
++HalfToUnsignedBits(uint16_t h, unsigned drop) {
++  if (h & 0x8000)
++    return 0; /* negative -> 0 (unsigned small floats) */
++  return (uint32_t)(h >> drop);
++}
++
++static inline uint32_t
++PackRG11B10(const uint16_t *rgba_half) {
++  uint32_t r = HalfToUnsignedBits(rgba_half[0], 4) & 0x7FF;
++  uint32_t g = HalfToUnsignedBits(rgba_half[1], 4) & 0x7FF;
++  uint32_t b = HalfToUnsignedBits(rgba_half[2], 5) & 0x3FF;
++  return r | (g << 11) | (b << 22);
++}
++
+ void
+ DecompressBC(
+-    WMTPixelFormat bc_format, const void *src, size_t src_bytes_per_row, size_t src_bytes_per_row_valid,
++    WMTPixelFormat bc_format_in, const void *src, size_t src_bytes_per_row, size_t src_bytes_per_row_valid,
+     void *dst, size_t dst_bytes_per_row, uint32_t width, uint32_t height
+ ) {
+-  uint32_t texel_size = BCEmulatedTexelSize(bc_format);
++  const bool compact = BCIsCompact(bc_format_in);
++  const WMTPixelFormat bc_format = BCBase(bc_format_in);
++  uint32_t texel_size = BCEmulatedTexelSize(bc_format_in);  /* bytes written per texel */
++  uint32_t full_size = BCEmulatedTexelSize(bc_format);      /* bytes the decoder produces */
    uint32_t block_size = BCBlockSize(bc_format);
    uint8_t texels[4 * 4 * 8]; /* one block at the largest texel size */
 +  {
@@ -662,6 +768,58 @@ diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b2/src/dxmt/dxmt_bc_emulation.cpp
  
    for (uint32_t by = 0; by * 4 < height; by++) {
      const uint8_t *src_row = reinterpret_cast<const uint8_t *>(src) + by * src_bytes_per_row;
+@@ -116,14 +182,30 @@
+           std::memset(dst_block + r * dst_bytes_per_row, 0, cols * texel_size);
+         continue;
+       }
+-      if (rows == 4 && cols == 4) {
++      if (!compact && rows == 4 && cols == 4) {
+         /* interior block: decode straight into the destination */
+         DecodeBlock(bc_format, src_row + bx * block_size, dst_block, dst_bytes_per_row);
+         continue;
+       }
+-      DecodeBlock(bc_format, src_row + bx * block_size, texels, 4 * texel_size);
+-      for (uint32_t r = 0; r < rows; r++)
+-        std::memcpy(dst_block + r * dst_bytes_per_row, texels + r * 4 * texel_size, cols * texel_size);
++      DecodeBlock(bc_format, src_row + bx * block_size, texels, 4 * full_size);
++      if (!compact) {
++        for (uint32_t r = 0; r < rows; r++)
++          std::memcpy(dst_block + r * dst_bytes_per_row, texels + r * 4 * full_size, cols * texel_size);
++        continue;
++      }
++      for (uint32_t r = 0; r < rows; r++) {
++        uint8_t *out = dst_block + r * dst_bytes_per_row;
++        for (uint32_t c = 0; c < cols; c++) {
++          const uint8_t *in = texels + (r * 4 + c) * full_size;
++          if (texel_size == 2) {
++            uint16_t v = PackB5G5R5A1(in);
++            std::memcpy(out + c * 2, &v, 2);
++          } else {
++            uint32_t v = PackRG11B10(reinterpret_cast<const uint16_t *>(in));
++            std::memcpy(out + c * 4, &v, 4);
++          }
++        }
++      }
+     }
+   }
+ }
+diff -ruN a/src/dxmt/dxmt_bc_emulation.hpp b2/src/dxmt/dxmt_bc_emulation.hpp
+--- a/src/dxmt/dxmt_bc_emulation.hpp	2026-12-21 16:43:20.242045879 +0800
++++ b/src/dxmt/dxmt_bc_emulation.hpp	2026-12-21 16:43:20.280796897 +0800
+@@ -18,6 +18,13 @@
+  *   BC6H             -> RGBA16Float                  8 B/texel
+  */
+ 
++/* UTM fork: flag OR-ed into EmulatedBC when the texture uses compact
++ * storage (BC1 UNORM -> B5G5R5A1, BC6H UF16 -> RG11B10Float). */
++constexpr uint32_t kUtmCompactBC = 0x8000;
++
++/* Compact storage on unless UTM_BC_COMPACT=0. */
++bool UtmBCCompactEnabled();
++
+ /* Texel size in bytes of the format `bc_format` is emulated as. */
+ uint32_t BCEmulatedTexelSize(WMTPixelFormat bc_format);
+ 
 diff -ruN a/src/dxmt/dxmt_buffer.cpp b2/src/dxmt/dxmt_buffer.cpp
 --- a/src/dxmt/dxmt_buffer.cpp	2026-12-16 17:57:23.432540153 +0800
 +++ b/src/dxmt/dxmt_buffer.cpp	2026-12-16 17:57:23.456570790 +0800
@@ -720,8 +878,15 @@ diff -ruN a/src/dxmt/dxmt_command.hpp b2/src/dxmt/dxmt_command.hpp
  class DepthStencilBlitContext {
 diff -ruN a/src/dxmt/dxmt_format.cpp b2/src/dxmt/dxmt_format.cpp
 --- a/src/dxmt/dxmt_format.cpp	2026-12-14 23:04:57.527294624 +0800
-+++ b/src/dxmt/dxmt_format.cpp	2026-12-15 16:23:02.640356565 +0800
-@@ -39,7 +39,11 @@
++++ b/src/dxmt/dxmt_format.cpp	2026-12-21 16:43:20.281529641 +0800
+@@ -1,5 +1,6 @@
+ #include "ftl.hpp"
+ #include "dxmt_format.hpp"
++#include "dxmt_bc_emulation.hpp"
+ #include "log/log.hpp"
+ #include "util_env.hpp"
+ #include "util_error.hpp"
+@@ -39,7 +40,11 @@
  FormatCapabilityInspector::Inspect(WMT::Device device) {
    if (device.supportsFamily(WMTGPUFamilyApple7)) {
      // Apple 7: M1
@@ -734,3 +899,36 @@ diff -ruN a/src/dxmt/dxmt_format.cpp b2/src/dxmt/dxmt_format.cpp
      APPEND_CAP(WMTPixelFormatR8Unorm, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
      APPEND_CAP(WMTPixelFormatR8Unorm_sRGB, ALL_CAP)
      APPEND_CAP(WMTPixelFormatR8Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
+@@ -1099,8 +1104,17 @@
+     }
+     description.EmulatedBC = description.PixelFormat;
+     description.Flag |= MTL_DXGI_FORMAT_EMULATED_BC;
++    const bool utm_compact = UtmBCCompactEnabled() && !(description.Flag & MTL_DXGI_FORMAT_TYPELESS);
+     switch (description.EmulatedBC) {
+     case WMTPixelFormatBC1_RGBA:
++      if (utm_compact) {
++        /* UTM fork: 1-bit alpha fits B5G5R5A1, half the memory of RGBA8 */
++        description.PixelFormat = WMTPixelFormatBGR5A1Unorm;
++        description.EmulatedBC = (WMTPixelFormat)((uint32_t)WMTPixelFormatBC1_RGBA | kUtmCompactBC);
++        break;
++      }
++      description.PixelFormat = WMTPixelFormatRGBA8Unorm;
++      break;
+     case WMTPixelFormatBC2_RGBA:
+     case WMTPixelFormatBC3_RGBA:
+     case WMTPixelFormatBC7_RGBAUnorm:
+@@ -1125,6 +1139,14 @@
+       description.PixelFormat = WMTPixelFormatRG8Snorm;
+       break;
+     case WMTPixelFormatBC6H_RGBUfloat:
++      if (utm_compact) {
++        /* UTM fork: unsigned HDR without alpha fits RG11B10Float */
++        description.PixelFormat = WMTPixelFormatRG11B10Float;
++        description.EmulatedBC = (WMTPixelFormat)((uint32_t)WMTPixelFormatBC6H_RGBUfloat | kUtmCompactBC);
++        break;
++      }
++      description.PixelFormat = WMTPixelFormatRGBA16Float;
++      break;
+     case WMTPixelFormatBC6H_RGBFloat:
+       description.PixelFormat = WMTPixelFormatRGBA16Float;
+       break;

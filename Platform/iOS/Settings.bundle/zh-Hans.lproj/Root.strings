@@ -200,3 +200,6 @@
 
 /* (No Comment) */
 "Version" = "版本";
+
+/* UTM fork */
+"Compact BC textures (BC1 16-bit, BC6H 32-bit)" = "BC 纹理紧凑存放（BC1 用 16 位，BC6H 用 32 位）";
