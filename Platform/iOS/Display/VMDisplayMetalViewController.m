@@ -32,6 +32,8 @@
 static const NSInteger kResizeDebounceSecs = 1;
 static const NSInteger kResizeTimeoutSecs = 5;
 
+static void *UTMRenderNeedsUpdateContext = &UTMRenderNeedsUpdateContext;
+
 @interface VMDisplayMetalViewController ()
 
 @property (nonatomic, nullable) id debounceResize;
@@ -45,6 +47,8 @@ static const NSInteger kResizeTimeoutSecs = 5;
 #endif
 @property (nonatomic) BOOL isDeckLayoutPending;
 
+/// UTM fork: no drawing while locked / in the background
+@property (nonatomic) BOOL utmRenderingSuspended;
 @end
 
 @implementation VMDisplayMetalViewController
@@ -108,6 +112,16 @@ static const NSInteger kResizeTimeoutSecs = 5;
                        downscaler:self.delegate.qemuDisplayDownscaler];
     
     self.mtkView.delegate = self.renderer;
+    // UTM fork (power): draw only when the renderer has a new frame instead of
+    // waking up on every display refresh.  CSMetalRenderer raises
+    // renderNeedsUpdate (on the main queue) for every content, cursor and
+    // viewport change; turn that into an on-demand setNeedsDisplay.
+    self.mtkView.enableSetNeedsDisplay = YES;
+    self.mtkView.paused = YES;
+    [(NSObject *)self.renderer addObserver:self
+                                forKeyPath:@"renderNeedsUpdate"
+                                   options:NSKeyValueObservingOptionNew
+                                   context:UTMRenderNeedsUpdateContext];
     
     [self initTouch];
     [self initGamepad];
@@ -115,6 +129,48 @@ static const NSInteger kResizeTimeoutSecs = 5;
 #if !defined(TARGET_OS_VISION) || !TARGET_OS_VISION
     [self initPencilInteraction];
 #endif
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey,id> *)change
+                       context:(void *)context {
+    if (context != UTMRenderNeedsUpdateContext) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+    if ([change[NSKeyValueChangeNewKey] boolValue] && !self.utmRenderingSuspended) {
+        if (NSThread.isMainThread) {
+            [self.mtkView setNeedsDisplay];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.mtkView setNeedsDisplay];
+            });
+        }
+    }
+}
+
+/// Ask for one redraw of the current frame (resize, resume, ...).
+- (void)utmRequestRedraw {
+    if (self.utmRenderingSuspended) {
+        return;
+    }
+    [(NSObject *)self.renderer setValue:@YES forKey:@"renderNeedsUpdate"];
+    [self.mtkView setNeedsDisplay];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self utmRequestRedraw];
+}
+
+- (void)dealloc {
+    if (self.renderer) {
+        @try {
+            [(NSObject *)self.renderer removeObserver:self forKeyPath:@"renderNeedsUpdate" context:UTMRenderNeedsUpdateContext];
+        } @catch (NSException *e) {
+        }
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -136,8 +192,8 @@ static const NSInteger kResizeTimeoutSecs = 5;
 }
 
 - (void)utmPauseRendering:(NSNotification *)notification {
-    if (!self.mtkView.paused) {
-        self.mtkView.paused = YES;
+    if (!self.utmRenderingSuspended) {
+        self.utmRenderingSuspended = YES;
         UTMLog(@"DISPLAY: rendering paused (%@)", notification.name);
     }
 }
@@ -147,9 +203,10 @@ static const NSInteger kResizeTimeoutSecs = 5;
     if (!app.isProtectedDataAvailable || app.applicationState == UIApplicationStateBackground) {
         return; // still locked or still in the background
     }
-    if (self.mtkView.paused) {
-        self.mtkView.paused = NO;
+    if (self.utmRenderingSuspended) {
+        self.utmRenderingSuspended = NO;
         UTMLog(@"DISPLAY: rendering resumed (%@)", notification.name);
+        [self utmRequestRedraw];
     }
 }
 
