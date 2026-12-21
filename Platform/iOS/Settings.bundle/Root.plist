@@ -217,6 +217,16 @@
 		</dict>
 		<dict>
 			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+			<key>Title</key>
+			<string>BC to ASTC (BC1/2/3/7 at 1 byte per texel, test)</string>
+			<key>Key</key>
+			<string>BCAstcTranscode</string>
+			<key>DefaultValue</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>Type</key>
 			<string>PSMultiValueSpecifier</string>
 			<key>Title</key>
 			<string>DirectX Driver</string>

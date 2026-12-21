@@ -93,6 +93,8 @@ class Main {
         setenv("UTM_MESH_MODE", String(meshMode), 1)
         let bcCompact = UserDefaults.standard.object(forKey: "BCCompactStorage") as? Bool ?? true
         setenv("UTM_BC_COMPACT", bcCompact ? "1" : "0", 1)
+        let bcAstc = UserDefaults.standard.object(forKey: "BCAstcTranscode") as? Bool ?? false
+        setenv("UTM_BC_ASTC", bcAstc ? "1" : "0", 1)
         #endif
         UTMApp.main()
     }
