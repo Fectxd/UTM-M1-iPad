@@ -1270,6 +1270,14 @@ extension UTMQemuVirtualMachine {
             var lastChange: UInt64 = 0
             var lastDirection = 0
             var lastStatsUpdate: Int64 = -1
+            // UTM fork: polling tiers scale with the device and the guest.  What
+            // matters is the distance to jetsam, not an absolute number: with a
+            // 5 GB guest on an 8 GB iPad, 2.5-3 GB of headroom is the normal,
+            // safe steady state.  Tiers: "low" = emergency line + 512 MB,
+            // "high" = low + 1/8 of physical RAM (8 GB iPad: 2.0 / 3.0 GB).
+            let physical = Int64(ProcessInfo.processInfo.physicalMemory)
+            let lowWater = 1500 * mb + 512 * mb
+            let highWater = lowWater + physical / 8
             while !Task.isCancelled {
                 let running = await MainActor.run { self.state == .started }
                 if !running {
@@ -1281,10 +1289,10 @@ extension UTMQemuVirtualMachine {
                 let nowNs = DispatchTime.now().uptimeNanoseconds
                 let headroomNow = utmEffectiveHeadroom()
                 let warned = nowNs &- UTMMemoryWarningWatch.lastWarning < 60_000_000_000
-                let urgent = headroomNow < 2000 * mb || warned
+                let urgent = headroomNow < lowWater || warned
                 // UTM fork (power): with plenty of headroom ask the guest only
-                // every 60 s and check locally every 5 s; tighten when low
-                let relaxed = headroomNow > 4000 * mb && !warned
+                // every 60 s; tighten when low
+                let relaxed = headroomNow > highWater && !warned
                 let queryInterval: UInt64 = relaxed ? 60_000_000_000 : 30_000_000_000
                 if urgent || nowNs &- lastQuery >= queryInterval {
                     lastQuery = nowNs
@@ -1332,13 +1340,12 @@ extension UTMQemuVirtualMachine {
                         }
                     }
                 }
-                // three tiers: > 4 GB iOS headroom 5 s, 2..4 GB 3 s, below 2 GB
-                // or after a memory warning 1 s.  Large guests (4-5 GB) sit in
-                // the middle tier most of the time.
+                // three tiers (see lowWater / highWater): 5 s, 3 s, and 1 s
+                // below the low water mark or after a memory warning
                 let idleHeadroom = utmEffectiveHeadroom()
                 let recentWarning = DispatchTime.now().uptimeNanoseconds &- UTMMemoryWarningWatch.lastWarning < 60_000_000_000
-                let tick: UInt64 = recentWarning || idleHeadroom < 2000 * mb ? 1_000_000_000
-                    : (idleHeadroom < 4000 * mb ? 3_000_000_000 : 5_000_000_000)
+                let tick: UInt64 = recentWarning || idleHeadroom < lowWater ? 1_000_000_000
+                    : (idleHeadroom < highWater ? 3_000_000_000 : 5_000_000_000)
                 try? await Task.sleep(nanoseconds: tick)
             }
         }
