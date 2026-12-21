@@ -1,0 +1,124 @@
+diff -ruN base/src/dxmt/dxmt_buffer.cpp new/src/dxmt/dxmt_buffer.cpp
+--- a/src/dxmt/dxmt_buffer.cpp	2026-12-21 08:50:02.407396930 +0800
++++ b/src/dxmt/dxmt_buffer.cpp	2026-12-21 08:50:02.438526662 +0800
+@@ -42,6 +42,8 @@
+ #endif
+ }
+ 
++void UtmLiveBuffer(int64_t n, int64_t bytes);
++
+ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
+     info_(info),
+     flags_(flags) {
+@@ -61,10 +63,12 @@
+   obj_ = device.newBuffer(info_);
+   gpuAddress_ = info_.gpu_address;
+   mappedMemory_ = info_.memory.get_accessible_or_null();
++  UtmLiveBuffer(1, (int64_t)info_.length);
+ };
+ 
+ void
+ BufferAllocation::free() {
++  UtmLiveBuffer(-1, -(int64_t)info_.length);
+   if (placed_buffer) {
+     wsi::aligned_free(placed_buffer);
+     placed_buffer = nullptr;
+diff -ruN base/src/dxmt/dxmt_texture.cpp new/src/dxmt/dxmt_texture.cpp
+--- a/src/dxmt/dxmt_texture.cpp	2026-12-21 08:50:02.403396859 +0800
++++ b/src/dxmt/dxmt_texture.cpp	2026-12-21 08:50:24.080247641 +0800
+@@ -22,6 +22,46 @@
+ #include <atomic>
+ #include <cassert>
+ 
++// utm-live: diagnostic accounting of live Metal allocations made by DXMT
++#include <atomic>
++#include <chrono>
++#include <mutex>
++#include <unordered_map>
++#include "log/log.hpp"
++#include <algorithm>
++namespace dxmt {
++static std::atomic<int64_t> utm_tex_n{0}, utm_tex_b{0}, utm_buf_n{0}, utm_buf_b{0}, utm_view_n{0};
++static std::atomic<int64_t> utm_next_log{0};
++static std::mutex utm_tex_mutex;
++static std::unordered_map<const void *, int64_t> utm_tex_sizes;
++
++static void
++UtmLiveMaybeLog() {
++  int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++  int64_t next = utm_next_log.load();
++  if (now >= next && utm_next_log.compare_exchange_strong(next, now + 10)) {
++    WARN("utm-live: textures ", utm_tex_n.load(), " (~", utm_tex_b.load() >> 20, " MB) buffer-views ", utm_view_n.load(),
++         " | buffers ", utm_buf_n.load(), " (", utm_buf_b.load() >> 20, " MB)");
++  }
++}
++
++void
++UtmLiveBuffer(int64_t n, int64_t bytes) {
++  utm_buf_n += n;
++  utm_buf_b += bytes;
++  UtmLiveMaybeLog();
++}
++
++static int64_t
++UtmTextureBytes(const WMTTextureInfo &info) {
++  int64_t px = (int64_t)info.width * std::max(info.height, 1u) * std::max(info.depth, 1u) * std::max(info.array_length, 1u);
++  px *= std::max((uint32_t)info.sample_count, 1u);
++  if (info.mipmap_level_count > 1)
++    px = px * 4 / 3;
++  return px * 4; // approximate: 4 bytes per texel
++}
++} // namespace dxmt
++
+ namespace dxmt {
+ 
+ std::atomic_uint64_t global_texture_seq = {0};
+@@ -65,6 +105,12 @@
+     flags_(flags) {
+   auto info_copy = info;
+   obj_ = buffer_.newTexture(info_copy, offset, bytes_per_row);
++  utm_view_n++;
++  {
++    std::lock_guard<std::mutex> lock(utm_tex_mutex);
++    utm_tex_sizes[this] = -1;
++  }
++  UtmLiveMaybeLog();
+ 
+   gpuResourceID = info_copy.gpu_resource_id;
+   machPort = 0;
+@@ -83,6 +129,14 @@
+   mappedMemory = nullptr;
+   gpuResourceID = textureDescriptor.gpu_resource_id;
+   machPort = textureDescriptor.mach_port;
++  {
++    int64_t bytes = UtmTextureBytes(textureDescriptor);
++    std::lock_guard<std::mutex> lock(utm_tex_mutex);
++    utm_tex_sizes[this] = bytes;
++    utm_tex_n++;
++    utm_tex_b += bytes;
++  }
++  UtmLiveMaybeLog();
+   fenceTrackers.resize(
+       flags.test(TextureAllocationFlag::ShaderReadonly) ? 1 : descriptor->arrayLength() * descriptor->miplevelCount()
+   );
+@@ -90,6 +144,20 @@
+ 
+ void
+ TextureAllocation::free(){
++  {
++    std::lock_guard<std::mutex> lock(utm_tex_mutex);
++    auto it = utm_tex_sizes.find(this);
++    if (it != utm_tex_sizes.end()) {
++      if (it->second < 0) {
++        utm_view_n--;
++      } else {
++        utm_tex_n--;
++        utm_tex_b -= it->second;
++      }
++      utm_tex_sizes.erase(it);
++    }
++  }
++  UtmLiveMaybeLog();
+ #ifdef __i386__
+   wsi::aligned_free(mappedMemory);
+ #endif
