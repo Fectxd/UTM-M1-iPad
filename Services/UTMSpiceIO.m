@@ -18,6 +18,116 @@
 #import "UTMSpiceIO.h"
 #import "UTM-Swift.h"
 
+// ---------------------------------------------------------------------------
+// UTM fork: crash / exit breadcrumbs.
+// iPadOS often leaves no crash report for UTM (exit() from QEMU is a normal
+// exit, SIGKILL leaves only a jetsam record). Write our own: fatal signals and
+// exit() append a backtrace plus the loaded image addresses to
+// Documents/utm-crash.log (visible in the Files app).
+#include <execinfo.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <string.h>
+#include <unistd.h>
+#include <time.h>
+#include <mach-o/dyld.h>
+
+static char gUTMCrashPath[1024];
+static struct sigaction gUTMOldActions[32];
+static const int gUTMSignals[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS };
+
+static void UTMCrashWrite(int fd, const char *s) {
+    if (s) { write(fd, s, strlen(s)); }
+}
+
+static void UTMCrashWriteNum(int fd, unsigned long long v, int base) {
+    char buf[32]; int i = 31; buf[i] = 0;
+    if (v == 0) { buf[--i] = '0'; }
+    while (v && i > 0) { int d = (int)(v % base); buf[--i] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v /= base; }
+    UTMCrashWrite(fd, buf + i);
+}
+
+static void UTMCrashDump(const char *reason, int sig) {
+    if (!gUTMCrashPath[0]) { return; }
+    int fd = open(gUTMCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) { return; }
+    UTMCrashWrite(fd, "\n==== UTM ");
+    UTMCrashWrite(fd, reason);
+    if (sig) { UTMCrashWrite(fd, " "); UTMCrashWriteNum(fd, (unsigned)sig, 10); }
+    UTMCrashWrite(fd, " at unix time ");
+    UTMCrashWriteNum(fd, (unsigned long long)time(NULL), 10);
+    UTMCrashWrite(fd, " ====\n");
+    void *frames[96];
+    int n = backtrace(frames, 96);
+    backtrace_symbols_fd(frames, n, fd);
+    UTMCrashWrite(fd, "-- images --\n");
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || (!strstr(name, "UTM.app") && !strstr(name, "libsystem") && !strstr(name, "libdyld"))) { continue; }
+        UTMCrashWrite(fd, "0x");
+        UTMCrashWriteNum(fd, (unsigned long long)(uintptr_t)_dyld_get_image_header(i), 16);
+        UTMCrashWrite(fd, " ");
+        UTMCrashWrite(fd, name);
+        UTMCrashWrite(fd, "\n");
+    }
+    close(fd);
+}
+
+static void UTMCrashSignalHandler(int sig, siginfo_t *info, void *context) {
+    UTMCrashDump("signal", sig);
+    if (sig > 0 && sig < 32) {
+        struct sigaction *old = &gUTMOldActions[sig];
+        if ((old->sa_flags & SA_SIGINFO) && old->sa_sigaction) {
+            old->sa_sigaction(sig, info, context);
+            return;
+        }
+        if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN && old->sa_handler) {
+            old->sa_handler(sig);
+            return;
+        }
+        if (old->sa_handler == SIG_IGN) {
+            return;
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void UTMCrashAtExit(void) {
+    UTMCrashDump("exit() called", 0);
+}
+
+__attribute__((constructor)) static void UTMCrashInstall(void) {
+    @autoreleasepool {
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (!docs) { return; }
+        NSString *path = [docs stringByAppendingPathComponent:@"utm-crash.log"];
+        strlcpy(gUTMCrashPath, path.fileSystemRepresentation, sizeof(gUTMCrashPath));
+    }
+    static char altstack[64 * 1024];
+    stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack), .ss_flags = 0 };
+    sigaltstack(&ss, NULL);
+    for (size_t i = 0; i < sizeof(gUTMSignals) / sizeof(gUTMSignals[0]); i++) {
+        int sig = gUTMSignals[i];
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = UTMCrashSignalHandler;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        sigaction(sig, &sa, &gUTMOldActions[sig]);
+    }
+    atexit(UTMCrashAtExit);
+    int fd = open(gUTMCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        UTMCrashWrite(fd, "\n---- UTM process start at unix time ");
+        UTMCrashWriteNum(fd, (unsigned long long)time(NULL), 10);
+        UTMCrashWrite(fd, " ----\n");
+        close(fd);
+    }
+}
+// ---------------------------------------------------------------------------
+
 NSString *const kUTMErrorDomain = @"com.utmapp.utm";
 
 @interface UTMSpiceIO ()
