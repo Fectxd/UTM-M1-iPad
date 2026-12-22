@@ -168,19 +168,42 @@ private var memoryTimer: DispatchSourceTimer?
 /// 5.4 to 8.1 GB within ~30 s) then gets killed before the 10 s tick.  So:
 /// log the limit, re-assert immediately on app state changes, and run a 1 s
 /// guard while the footprint is above 6 GB.
+/// Once the UTMJetsam tweak is known to hold RunningBoard off (several app
+/// state changes in a row without the limit being reset), stop re-asserting.
+private var utmLimitHeldByTweak = false
+private var utmCleanStateChanges = 0
+
 @discardableResult
 private func utmReassertMemlimit(reason: String) -> Int32 {
+    if utmLimitHeldByTweak {
+        return jb_get_memlimit_mb(nil)
+    }
     var fatal = false
     let before = jb_get_memlimit_mb(&fatal)
-    if before >= 0 && (fatal || before < 1024 * 1024) {
+    let wasReset = before >= 0 && (fatal || before < 1024 * 1024)
+    if wasReset {
         _ = jb_increase_memlimit()
+        utmCleanStateChanges = 0
         logger.info("MEM: limit was \(before) MB\(fatal ? " (fatal)" : ""), re-asserted (\(reason))")
+    } else if reason.hasPrefix("UIApplication") {
+        // RunningBoard resets the limit on app state changes; three in a row
+        // that kept 1 TB mean the tweak is active
+        utmCleanStateChanges += 1
+        if utmCleanStateChanges >= 3 {
+            utmLimitHeldByTweak = true
+            limitGuardTimer?.cancel()
+            limitGuardTimer = nil
+            logger.info("MEM: limit stays at \(before) MB across app state changes (UTMJetsam active), re-assert disabled")
+        }
     }
     return jb_get_memlimit_mb(nil)
 }
 
 private var limitGuardTimer: DispatchSourceTimer?
 private func utmUpdateLimitGuard(footprintMB: UInt64) {
+    if utmLimitHeldByTweak {
+        return
+    }
     if footprintMB > 6000 && limitGuardTimer == nil {
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
         timer.schedule(deadline: .now() + 1, repeating: 1)
