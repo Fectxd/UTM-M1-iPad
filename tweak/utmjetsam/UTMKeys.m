@@ -12,10 +12,16 @@
 // (DISPATCH_SOURCE_TYPE_PROC) restores the shortcuts; nothing is polled.
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+
+@interface NSObject (UTMKeysPrivate)
+- (id)keyboardFocusTarget;
+@end
 #include <dlfcn.h>
 #include <notify.h>
 #include <os/log.h>
 #include <signal.h>
+#include <string.h>
+extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 
 static os_log_t gLog;
 static id gService;                 // BKSHIDEventDeliveryMIGService instance
@@ -23,6 +29,7 @@ static NSArray *gRegistrations;     // what SpringBoard last asked for
 static pid_t gCapturePid;           // UTM pid while capturing, else 0
 static void (*orig_setRegs)(id, SEL, NSArray *);
 static dispatch_source_t gExitWatch;
+static void setCapture(pid_t pid);
 
 static void apply(void) {
     if (!gService || !orig_setRegs) {
@@ -40,7 +47,6 @@ static void hooked_setRegs(id self, SEL _cmd, NSArray *regs) {
     orig_setRegs(self, _cmd, gCapturePid ? @[] : regs);
 }
 
-static void setCapture(pid_t pid);
 
 static void watchExit(pid_t pid) {
     if (gExitWatch) {
@@ -70,6 +76,43 @@ static void setCapture(pid_t pid) {
     });
 }
 
+/* Keyboard focus follows the foreground app, so SpringBoard's own focus
+ * policy changes tell us when UTM gains / loses the keyboard; no UTM-side
+ * support needed.  Read-only: the original setter always runs first. */
+static void (*orig_setPolicy)(id, SEL, id);
+
+static pid_t pidOfFocusTarget(id policy) {
+    id target = [policy respondsToSelector:@selector(keyboardFocusTarget)] ? [policy keyboardFocusTarget] : nil;
+    if (!target) {
+        return 0;
+    }
+    @try {
+        id pid = [target valueForKey:@"pid"];
+        if ([pid respondsToSelector:@selector(intValue)]) {
+            return (pid_t)[pid intValue];
+        }
+    } @catch (NSException *e) {
+    }
+    return 0;
+}
+
+static BOOL isUTM(pid_t pid) {
+    char path[4096];
+    return pid > 0 && proc_pidpath(pid, path, sizeof(path)) > 0 && strstr(path, "/UTM.app/") != NULL;
+}
+
+static void hooked_setPolicy(id self, SEL _cmd, id policy) {
+    orig_setPolicy(self, _cmd, policy);
+    pid_t pid = pidOfFocusTarget(policy);
+    static pid_t last = -1;
+    if (pid != last) {
+        last = pid;
+        id target = [policy respondsToSelector:@selector(keyboardFocusTarget)] ? [policy keyboardFocusTarget] : nil;
+        os_log(gLog, "UTMKeys: keyboard focus -> pid %d (%{public}@)", pid, [target description] ?: @"nil");
+    }
+    setCapture(isUTM(pid) ? pid : 0);
+}
+
 __attribute__((constructor)) static void utm_keys_init(void) {
     gLog = os_log_create("com.utm.keys", "tweak");
     Class cls = objc_getClass("BKSHIDEventDeliveryMIGService");
@@ -92,6 +135,11 @@ __attribute__((constructor)) static void utm_keys_init(void) {
         return;
     }
     hookMsg(cls, @selector(setKeyCommandsRegistrations:), (IMP)hooked_setRegs, (IMP *)&orig_setRegs);
+    Class focus = objc_getClass("SBWorkspaceKeyboardFocusController");
+    if (focus && class_getInstanceMethod(focus, @selector(_setKeyboardFocusPolicy:))) {
+        hookMsg(focus, @selector(_setKeyboardFocusPolicy:), (IMP)hooked_setPolicy, (IMP *)&orig_setPolicy);
+        os_log(gLog, "UTMKeys: following SpringBoard keyboard focus");
+    }
 
     int token = 0;
     notify_register_dispatch("com.utm.keys.capture", &token, dispatch_get_main_queue(), ^(int t) {
