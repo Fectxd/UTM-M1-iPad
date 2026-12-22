@@ -14,7 +14,10 @@ jobs:
       - name: Build dylib (arm64 + arm64e) and package
         run: |
           set -e
-          brew install ldid dpkg >/dev/null || true
+          mkdir -p "$HOME/bin"
+          curl -fL --retry 3 -o "$HOME/bin/ldid" "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_x86_64"
+          chmod +x "$HOME/bin/ldid"
+          export PATH="$HOME/bin:$PATH"
           cd tweak/utmjetsam
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           for a in arm64 arm64e; do
@@ -27,7 +30,12 @@ jobs:
           mkdir -p "$D" pkg/DEBIAN
           cp UTMJetsam.dylib UTMJetsam.plist "$D/"
           cp control pkg/DEBIAN/control
-          dpkg-deb -Zgzip -b pkg com.utm.jetsam_0.1.0_iphoneos-arm64.deb
+          # build the .deb by hand (ar + tar), no dpkg needed
+          echo "2.0" > debian-binary
+          (cd pkg/DEBIAN && COPYFILE_DISABLE=1 tar --format ustar -czf ../../control.tar.gz .)
+          (cd pkg && COPYFILE_DISABLE=1 tar --format ustar --exclude ./DEBIAN -czf ../data.tar.gz ./var)
+          rm -f com.utm.jetsam_0.1.0_iphoneos-arm64.deb
+          ar rc com.utm.jetsam_0.1.0_iphoneos-arm64.deb debian-binary control.tar.gz data.tar.gz
           mkdir -p out && cp *.deb out/
       - uses: actions/upload-artifact@v4
         with:

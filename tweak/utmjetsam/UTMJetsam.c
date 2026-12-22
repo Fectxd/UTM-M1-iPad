@@ -9,7 +9,6 @@
 // limit.  Every other process and every other command is passed through
 // untouched.
 #include <dlfcn.h>
-#include <libproc.h>
 #include <os/log.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -20,6 +19,9 @@
 #define MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT 6
 #define MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES 7
 #define UTM_LIMIT_MB (1024 * 1024)
+#define PROC_PIDPATHINFO_MAXSIZE 4096
+/* libproc.h is not in the iOS SDK; the function is in libsystem */
+extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 
 typedef struct {
     int32_t memlimit_active;
