@@ -28,6 +28,8 @@ static id gService;                 // BKSHIDEventDeliveryMIGService instance
 static NSArray *gRegistrations;     // what SpringBoard last asked for
 static pid_t gCapturePid;           // UTM pid while capturing, else 0
 static void (*orig_setRegs)(id, SEL, NSArray *);
+static void (*orig_setRules)(id, SEL, NSArray *);
+static NSArray *gRules;             // key command dispatching rules
 static dispatch_source_t gExitWatch;
 static void setCapture(pid_t pid);
 
@@ -37,11 +39,17 @@ static void apply(void) {
     }
     NSArray *regs = gCapturePid ? @[] : (gRegistrations ?: @[]);
     orig_setRegs(gService, @selector(setKeyCommandsRegistrations:), regs);
-    os_log(gLog, "UTMKeys: %{public}s (%lu registrations held)", gCapturePid ? "capturing for UTM" : "restored",
-           (unsigned long)gRegistrations.count);
+    if (orig_setRules && gRules) {
+        orig_setRules(gService, @selector(setKeyCommandsDispatchingRules:), gCapturePid ? @[] : gRules);
+    }
+    os_log(gLog, "UTMKeys: %{public}s (%lu registrations, %lu dispatching rules held)",
+           gCapturePid ? "capturing for UTM" : "restored", (unsigned long)gRegistrations.count,
+           (unsigned long)gRules.count);
 }
 
 static void hooked_setRegs(id self, SEL _cmd, NSArray *regs) {
+    os_log(gLog, "UTMKeys: SpringBoard set %lu key command registrations: %{public}@", (unsigned long)regs.count,
+           [regs description]);
     gService = self;
     gRegistrations = [regs copy];
     orig_setRegs(self, _cmd, gCapturePid ? @[] : regs);
@@ -63,6 +71,14 @@ static void watchExit(pid_t pid) {
         setCapture(0);
     });
     dispatch_resume(gExitWatch);
+}
+
+static void hooked_setRules(id self, SEL _cmd, NSArray *rules) {
+    gService = self;
+    gRules = [rules copy];
+    os_log(gLog, "UTMKeys: SpringBoard set %lu key command dispatching rules: %{public}@", (unsigned long)rules.count,
+           [rules description]);
+    orig_setRules(self, _cmd, gCapturePid ? @[] : rules);
 }
 
 static void setCapture(pid_t pid) {
@@ -135,6 +151,9 @@ __attribute__((constructor)) static void utm_keys_init(void) {
         return;
     }
     hookMsg(cls, @selector(setKeyCommandsRegistrations:), (IMP)hooked_setRegs, (IMP *)&orig_setRegs);
+    if (class_getInstanceMethod(cls, @selector(setKeyCommandsDispatchingRules:))) {
+        hookMsg(cls, @selector(setKeyCommandsDispatchingRules:), (IMP)hooked_setRules, (IMP *)&orig_setRules);
+    }
     Class focus = objc_getClass("SBWorkspaceKeyboardFocusController");
     if (focus && class_getInstanceMethod(focus, @selector(_setKeyboardFocusPolicy:))) {
         hookMsg(focus, @selector(_setKeyboardFocusPolicy:), (IMP)hooked_setPolicy, (IMP *)&orig_setPolicy);
