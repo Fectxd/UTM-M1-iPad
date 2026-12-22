@@ -353,8 +353,31 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
      }
 diff -ruN a/src/d3d11/d3d11_device.cpp b2/src/d3d11/d3d11_device.cpp
 --- a/src/d3d11/d3d11_device.cpp	2026-12-14 23:04:47.927105991 +0800
-+++ b/src/d3d11/d3d11_device.cpp	2026-12-15 16:23:02.639314482 +0800
-@@ -840,6 +840,9 @@
++++ b/src/d3d11/d3d11_device.cpp	2026-12-22 23:22:31.303542116 +0800
+@@ -44,6 +44,22 @@
+ class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory {
+ friend class MTLD3D11DXGIDevice;
+ public:
++  /* UTM fork: the command queue belongs to the container and outlives this
++   * object, but chunks still in flight hold raw pointers into
++   * pipeline_cache_ (FinalizeCurrentRenderPipeline captures the compiled
++   * pipeline).  Under Neptune devices come and go with every guest process,
++   * and freeing the cache before the encode thread is done crashed in
++   * dxmt-encode-thread.  Drop the contexts first (they commit), then wait for
++   * everything committed so far before the members are destroyed. */
++  ~MTLD3D11DeviceImpl() {
++    d3d10_.reset();
++    context_.reset();
++    auto &queue = device_.queue();
++    uint64_t last = queue.CurrentSeqId();
++    if (last > 1)
++      queue.WaitCPUFence(last - 1);
++  }
++
+   MTLD3D11DeviceImpl(
+       MTLDXGIObject<IMTLDXGIDevice> *container, IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL FeatureLevel,
+       UINT FeatureFlags, Device &device
+@@ -840,6 +856,9 @@
      // seems some pixel format doesn't support MSAA
      // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
  
