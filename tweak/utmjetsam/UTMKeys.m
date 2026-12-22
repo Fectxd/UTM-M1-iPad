@@ -8,7 +8,8 @@
 // This dylib (SpringBoard only) remembers the latest registrations and, while
 // UTM says it is capturing, hands backboardd an empty list instead.  UTM posts
 // the Darwin notification "com.utm.keys.capture" with its pid as state (0 =
-// release).  A 2 s watchdog restores the shortcuts if UTM dies while capturing.
+// release).  If UTM dies while capturing, a kernel process-exit event
+// (DISPATCH_SOURCE_TYPE_PROC) restores the shortcuts; nothing is polled.
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
@@ -21,7 +22,7 @@ static id gService;                 // BKSHIDEventDeliveryMIGService instance
 static NSArray *gRegistrations;     // what SpringBoard last asked for
 static pid_t gCapturePid;           // UTM pid while capturing, else 0
 static void (*orig_setRegs)(id, SEL, NSArray *);
-static dispatch_source_t gWatchdog;
+static dispatch_source_t gExitWatch;
 
 static void apply(void) {
     if (!gService || !orig_setRegs) {
@@ -39,12 +40,32 @@ static void hooked_setRegs(id self, SEL _cmd, NSArray *regs) {
     orig_setRegs(self, _cmd, gCapturePid ? @[] : regs);
 }
 
+static void setCapture(pid_t pid);
+
+static void watchExit(pid_t pid) {
+    if (gExitWatch) {
+        dispatch_source_cancel(gExitWatch);
+        gExitWatch = nil;
+    }
+    if (!pid) {
+        return;
+    }
+    gExitWatch = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT,
+                                        dispatch_get_main_queue());
+    dispatch_source_set_event_handler(gExitWatch, ^{
+        os_log(gLog, "UTMKeys: UTM pid %d exited while capturing", pid);
+        setCapture(0);
+    });
+    dispatch_resume(gExitWatch);
+}
+
 static void setCapture(pid_t pid) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (pid == gCapturePid) {
             return;
         }
         gCapturePid = pid;
+        watchExit(pid);
         apply();
     });
 }
@@ -78,14 +99,5 @@ __attribute__((constructor)) static void utm_keys_init(void) {
         notify_get_state(t, &state);
         setCapture((pid_t)state);
     });
-    // if UTM dies while capturing, give the shortcuts back
-    gWatchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(gWatchdog, DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC, NSEC_PER_SEC);
-    dispatch_source_set_event_handler(gWatchdog, ^{
-        if (gCapturePid && kill(gCapturePid, 0) != 0) {
-            setCapture(0);
-        }
-    });
-    dispatch_resume(gWatchdog);
     os_log(gLog, "UTMKeys: hooked setKeyCommandsRegistrations: in SpringBoard pid %d", getpid());
 }
