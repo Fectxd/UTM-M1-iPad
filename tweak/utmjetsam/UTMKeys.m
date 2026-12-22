@@ -30,8 +30,50 @@ static pid_t gCapturePid;           // UTM pid while capturing, else 0
 static void (*orig_setRegs)(id, SEL, NSArray *);
 static void (*orig_setRules)(id, SEL, NSArray *);
 static NSArray *gRules;             // key command dispatching rules
+static void (*orig_setDeferring)(id, SEL, NSArray *);
+static NSArray *gDeferring;         // HID event deferring rules (all of them)
 static dispatch_source_t gExitWatch;
 static void setCapture(pid_t pid);
+
+/* Full descriptions go to a file: oslog only shows the first line. */
+static void dumpState(NSString *what, NSArray *items) {
+    NSString *path = @"/var/mobile/Library/Logs/utm-keys-state.txt";
+    NSMutableString *out = [NSMutableString stringWithFormat:@"==== %@ (%lu) at %@\n", what,
+                                                             (unsigned long)items.count, [NSDate date]];
+    for (id item in items) {
+        [out appendFormat:@"%@\n", [item description]];
+    }
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) {
+        [out writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        return;
+    }
+    [fh seekToEndOfFile];
+    [fh writeData:[out dataUsingEncoding:NSUTF8StringEncoding]];
+    [fh closeFile];
+}
+
+/* While capturing, drop only the deferring rules that send keyboard events
+ * to SpringBoard's system key command overlay (where Cmd-Space / Cmd-Tab are
+ * recognised); everything else keeps routing keys normally. */
+static BOOL isOverlayRule(id rule) {
+    NSString *d = [rule description];
+    return [d rangeOfString:@"systemKeyCommandOverlay" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+           [d rangeOfString:@"KeyCommandOverlay" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+static NSArray *filteredDeferring(NSArray *rules) {
+    if (!gCapturePid) {
+        return rules;
+    }
+    NSMutableArray *kept = [NSMutableArray array];
+    for (id r in rules) {
+        if (!isOverlayRule(r)) {
+            [kept addObject:r];
+        }
+    }
+    return kept;
+}
 
 static void apply(void) {
     if (!gService || !orig_setRegs) {
@@ -39,6 +81,11 @@ static void apply(void) {
     }
     NSArray *regs = gCapturePid ? @[] : (gRegistrations ?: @[]);
     orig_setRegs(gService, @selector(setKeyCommandsRegistrations:), regs);
+    if (orig_setDeferring && gDeferring) {
+        NSArray *use = filteredDeferring(gDeferring);
+        orig_setDeferring(gService, @selector(setDeferringRules:), use);
+        os_log(gLog, "UTMKeys: deferring rules %lu -> %lu", (unsigned long)gDeferring.count, (unsigned long)use.count);
+    }
     if (orig_setRules && gRules) {
         orig_setRules(gService, @selector(setKeyCommandsDispatchingRules:), gCapturePid ? @[] : gRules);
     }
@@ -52,6 +99,7 @@ static void hooked_setRegs(id self, SEL _cmd, NSArray *regs) {
            [regs description]);
     gService = self;
     gRegistrations = [regs copy];
+    dumpState(@"key command registrations", regs);
     orig_setRegs(self, _cmd, gCapturePid ? @[] : regs);
 }
 
@@ -73,9 +121,21 @@ static void watchExit(pid_t pid) {
     dispatch_resume(gExitWatch);
 }
 
+static void hooked_setDeferring(id self, SEL _cmd, NSArray *rules) {
+    gService = self;
+    gDeferring = [rules copy];
+    dumpState(@"deferring rules", rules);
+    NSArray *use = filteredDeferring(rules);
+    if (use.count != rules.count) {
+        os_log(gLog, "UTMKeys: withheld %lu overlay deferring rule(s)", (unsigned long)(rules.count - use.count));
+    }
+    orig_setDeferring(self, _cmd, use);
+}
+
 static void hooked_setRules(id self, SEL _cmd, NSArray *rules) {
     gService = self;
     gRules = [rules copy];
+    dumpState(@"key command dispatching rules", rules);
     os_log(gLog, "UTMKeys: SpringBoard set %lu key command dispatching rules: %{public}@", (unsigned long)rules.count,
            [rules description]);
     orig_setRules(self, _cmd, gCapturePid ? @[] : rules);
@@ -151,6 +211,9 @@ __attribute__((constructor)) static void utm_keys_init(void) {
         return;
     }
     hookMsg(cls, @selector(setKeyCommandsRegistrations:), (IMP)hooked_setRegs, (IMP *)&orig_setRegs);
+    if (class_getInstanceMethod(cls, @selector(setDeferringRules:))) {
+        hookMsg(cls, @selector(setDeferringRules:), (IMP)hooked_setDeferring, (IMP *)&orig_setDeferring);
+    }
     if (class_getInstanceMethod(cls, @selector(setKeyCommandsDispatchingRules:))) {
         hookMsg(cls, @selector(setKeyCommandsDispatchingRules:), (IMP)hooked_setRules, (IMP *)&orig_setRules);
     }
