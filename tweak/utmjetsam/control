@@ -1,6 +1,6 @@
 Package: com.utm.jetsam
 Name: UTMJetsam
-Version: 0.1.0
+Version: 0.2.0
 Architecture: iphoneos-arm64
 Description: Keeps RunningBoard from applying a fatal jetsam memory limit to UTM (M1 iPad fork). Only affects processes inside UTM.app.
 Maintainer: UTM-M1-iPad
