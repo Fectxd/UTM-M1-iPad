@@ -685,7 +685,7 @@ diff -ruN a/src/d3d11/d3d11_texture.cpp b2/src/d3d11/d3d11_texture.cpp
  
 diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device.cpp
 --- a/src/d3d11/d3d11_texture_device.cpp	2026-12-20 18:22:49.498508466 +0800
-+++ b/src/d3d11/d3d11_texture_device.cpp	2026-12-21 20:20:13.441977118 +0800
++++ b/src/d3d11/d3d11_texture_device.cpp	2026-12-22 21:38:06.305324539 +0800
 @@ -17,8 +17,46 @@
   * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
   */
@@ -733,7 +733,46 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device
  #include "d3d11_enumerable.hpp"
  #include "d3d11_view.hpp"
  #include "dxmt_dynamic.hpp"
-@@ -397,6 +435,21 @@
+@@ -32,6 +70,21 @@
+ #endif
+ 
+ namespace dxmt {
++/* UTM fork diagnostics (utm-shm): live shm-backed shared textures (each owns
++ * an fd and a mapping); logged every 32 changes to find the shared-surface
++ * leak that ends in EMFILE after a few hours. */
++static std::atomic<int64_t> utm_shm_live{0}, utm_shm_created{0};
++static void utm_shm_live_changed(int d) {
++  int64_t now = utm_shm_live += d;
++  if (d > 0)
++    utm_shm_created++;
++  static std::atomic<unsigned> tick{0};
++  if ((tick.fetch_add(1) & 31) == 0)
++    WARN("utm-shm: live shared textures ", now, " (created ", utm_shm_created.load(), ")");
++}
++} // namespace dxmt
++
++namespace dxmt {
+ 
+ #pragma region DeviceTexture
+ 
+@@ -160,6 +213,7 @@
+   ) :
+       TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice),
+       shm_pod_(pod) {
++    utm_shm_live_changed(+1);
+         this->texture_ = std::move(u_texture);
+       }
+ #endif
+@@ -168,6 +222,8 @@
+ #ifndef _WIN32
+     if (shm_pod_.magic == DXN_SHARED_TEXTURE_MAGIC && shm_pod_.fd >= 0)
+       close(shm_pod_.fd);
++    if (shm_pod_.magic == DXN_SHARED_TEXTURE_MAGIC)
++      utm_shm_live_changed(-1);
+ #endif
+     if (local_kmt_) {
+       D3DKMT_DESTROYALLOCATION destroy = {};
+@@ -397,6 +453,21 @@
    MTL_DXGI_FORMAT_DESC format_desc;
    MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
  
@@ -755,7 +794,7 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device
    auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
  
    auto initialize = [&](Rc<TextureAllocation> &&allocation) {
-@@ -418,6 +471,20 @@
+@@ -418,6 +489,20 @@
  
    auto shared_flag =
        D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
@@ -776,7 +815,7 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device
  #ifndef _WIN32
    if (finalDesc.MiscFlags & shared_flag) {
      /* Native: no D3DKMT/NT handles; share as a linear texture over
-@@ -456,7 +523,7 @@
+@@ -456,7 +541,7 @@
  
      Flags<TextureAllocationFlag> flags;
      flags.set(TextureAllocationFlag::GpuPrivate);
@@ -785,7 +824,7 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device
        flags.set(TextureAllocationFlag::GpuReadonly);
      if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
        flags.set(TextureAllocationFlag::ShaderReadonly);
-@@ -514,7 +581,7 @@
+@@ -514,7 +599,7 @@
    flags.set(finalDesc.CPUAccessFlags ? TextureAllocationFlag::GpuManaged : TextureAllocationFlag::GpuPrivate);
    if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
      flags.set(TextureAllocationFlag::ShaderReadonly);

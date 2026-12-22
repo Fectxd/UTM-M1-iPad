@@ -87,6 +87,7 @@ class Main {
         }
         #endif
         #if os(iOS)
+        utmRaiseFileLimit()
         utmObserveAppStateForMemlimit()
         startMemoryMonitor()
         #endif
@@ -162,6 +163,35 @@ import Metal
 /// internal   = anonymous memory (guest RAM, QEMU, DXMT CPU copies)
 /// avail      = os_proc_available_memory(): headroom before the kill
 private var memoryTimer: DispatchSourceTimer?
+
+/// UTM fork: Neptune/DXMT keep one fd per shared surface; a long session
+/// ran out of descriptors (shm_open errno 24 -> QEMU exits).  Raise the soft
+/// limit to the hard limit and log how many are in use.
+private func utmRaiseFileLimit() {
+    var rl = rlimit()
+    if getrlimit(RLIMIT_NOFILE, &rl) == 0 {
+        let before = rl.rlim_cur
+        rl.rlim_cur = min(rl.rlim_max, rlim_t(OPEN_MAX))
+        if setrlimit(RLIMIT_NOFILE, &rl) != 0 {
+            rl.rlim_cur = min(rl.rlim_max, 4096)
+            _ = setrlimit(RLIMIT_NOFILE, &rl)
+        }
+        var now = rlimit()
+        _ = getrlimit(RLIMIT_NOFILE, &now)
+        logger.info("FD: limit \(before) -> \(now.rlim_cur) (hard \(rl.rlim_max))")
+    }
+}
+
+private func utmOpenFileCount() -> Int {
+    var rl = rlimit()
+    guard getrlimit(RLIMIT_NOFILE, &rl) == 0 else { return -1 }
+    let top = Int32(min(rl.rlim_cur, 65536))
+    var n = 0
+    for fd in 0..<top where fcntl(fd, F_GETFD) != -1 {
+        n += 1
+    }
+    return n
+}
 
 /// UTM fork: RunningBoard can re-apply the fatal 8192 MB limit at any state
 /// change; a guest touching all of its RAM at boot (5 GB guest: UTM goes from
@@ -251,7 +281,7 @@ private func logMemory() {
         return
     }
     utmUpdateLimitGuard(footprintMB: mb(info.phys_footprint))
-    logger.info("MEM: limit \(limit) MB | footprint \(mb(info.phys_footprint)) MB peak \(mb(UInt64(bitPattern: info.ledger_phys_footprint_peak))) | graphics \(mb(UInt64(bitPattern: info.ledger_tag_graphics_footprint))) | metal \(metal) | internal \(mb(info.internal)) | compressed \(mb(info.compressed)) | avail \(avail) MB")
+    logger.info("MEM: fds \(utmOpenFileCount()) | limit \(limit) MB | footprint \(mb(info.phys_footprint)) MB peak \(mb(UInt64(bitPattern: info.ledger_phys_footprint_peak))) | graphics \(mb(UInt64(bitPattern: info.ledger_tag_graphics_footprint))) | metal \(metal) | internal \(mb(info.internal)) | compressed \(mb(info.compressed)) | avail \(avail) MB")
 }
 
 /// Walk the address space and sum resident+compressed pages by VM user tag
