@@ -136,6 +136,63 @@ static void UTMCrashDumpContext(siginfo_t *info, void *context) {
     close(fd);
 }
 
+#include <mach/mach.h>
+
+/// UTM fork: dump every thread's pc/lr/frame chain to utm-crash.log.  Used
+/// when QEMU stops answering QMP (a hang, not a crash) to see where its main
+/// loop is stuck.
+void UTMDumpAllThreads(const char *reason) {
+    if (!gUTMCrashPath[0]) { return; }
+    int fd = open(gUTMCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) { return; }
+    UTMCrashWrite(fd, "\n==== UTM hang dump (");
+    UTMCrashWrite(fd, reason);
+    UTMCrashWrite(fd, ") at unix time ");
+    UTMCrashWriteNum(fd, (unsigned long long)time(NULL), 10);
+    UTMCrashWrite(fd, " ====\n");
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) { close(fd); return; }
+    thread_t me = mach_thread_self();
+    for (mach_msg_type_number_t t = 0; t < count; t++) {
+        thread_t th = threads[t];
+        if (th == me) { continue; }
+        char name[64] = {0};
+        pthread_t pt = pthread_from_mach_thread_np(th);
+        if (pt) { pthread_getname_np(pt, name, sizeof(name)); }
+        UTMCrashWrite(fd, "-- thread ");
+        UTMCrashWriteNum(fd, t, 10);
+        UTMCrashWrite(fd, " '");
+        UTMCrashWrite(fd, name);
+        UTMCrashWrite(fd, "' --\n");
+#if defined(__arm64__)
+        if (thread_suspend(th) != KERN_SUCCESS) { continue; }
+        arm_thread_state64_t st;
+        mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(th, ARM_THREAD_STATE64, (thread_state_t)&st, &sc) == KERN_SUCCESS) {
+            uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(st);
+            uintptr_t lr = (uintptr_t)arm_thread_state64_get_lr(st);
+            uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(st);
+            UTMCrashWriteAddr(fd, pc);
+            UTMCrashWriteAddr(fd, lr);
+            for (int i = 0; i < 24 && fp && (fp & 7) == 0; i++) {
+                uintptr_t *frame = (uintptr_t *)fp;
+                uintptr_t next = frame[0], ret = frame[1];
+                if (!ret) { break; }
+                UTMCrashWriteAddr(fd, ret & 0x0000000fffffffffULL);
+                if (next <= fp) { break; }
+                fp = next;
+            }
+        }
+        thread_resume(th);
+#endif
+    }
+    mach_port_deallocate(mach_task_self(), me);
+    for (mach_msg_type_number_t t = 0; t < count; t++) { mach_port_deallocate(mach_task_self(), threads[t]); }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
+    close(fd);
+}
+
 static void UTMCrashSignalHandler(int sig, siginfo_t *info, void *context) {
     UTMCrashDump("signal", sig);
     UTMCrashDumpContext(info, context);

@@ -1270,6 +1270,8 @@ extension UTMQemuVirtualMachine {
             var lastChange: UInt64 = 0
             var lastDirection = 0
             var lastStatsUpdate: Int64 = -1
+            var qmpFailures = 0
+            var hangDumped = false
             // UTM fork: adaptive polling.  The quiet tier is defined by the
             // headroom this device + guest size + idle Windows normally leaves
             // ("baseline", learned at run time): within 512 MB of it -> 5 s.
@@ -1316,7 +1318,20 @@ extension UTMQemuVirtualMachine {
                 let queryInterval: UInt64 = relaxed ? 60_000_000_000 : 30_000_000_000
                 if urgent || nowNs &- lastQuery >= queryInterval {
                     lastQuery = nowNs
-                    if let result = await self.qmpResult(monitor, "qom-get", ["path": "/machine/peripheral/utm-balloon", "property": "guest-stats"]),
+                    let statsResult = await self.qmpResult(monitor, "qom-get", ["path": "/machine/peripheral/utm-balloon", "property": "guest-stats"])
+                    // UTM fork: QMP not answering means QEMU's main loop is stuck
+                    // (the VM freezes); dump all thread stacks once for diagnosis
+                    if statsResult == nil {
+                        qmpFailures += 1
+                        if qmpFailures >= 2 && !hangDumped {
+                            hangDumped = true
+                            logger.error("QEMU is not answering QMP, writing thread stacks to utm-crash.log")
+                            UTMDumpAllThreads("QMP not answering")
+                        }
+                    } else {
+                        qmpFailures = 0
+                    }
+                    if let result = statsResult,
                        let stats = result["stats"] as? [String: Any],
                        let statsUpdate = (result["last-update"] as? NSNumber)?.int64Value,
                        statsUpdate != lastStatsUpdate {

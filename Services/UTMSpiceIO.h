@@ -69,4 +69,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+/// UTM fork: write all threads' stacks to Documents/utm-crash.log (hang diagnosis).
+void UTMDumpAllThreads(const char *reason);
+
 NS_ASSUME_NONNULL_END
