@@ -1,0 +1,91 @@
+// UTMKeys: while UTM is the foreground app, give it every hardware-keyboard
+// shortcut (Cmd-Space, Cmd-Tab, Cmd-H, Globe, ...) so the Windows key works
+// inside the VM.
+//
+// SpringBoard claims system shortcuts by registering key commands with
+// backboardd (BKSHIDEventDeliveryMIGService -setKeyCommandsRegistrations:);
+// registered chords are routed to SpringBoard instead of the focused app.
+// This dylib (SpringBoard only) remembers the latest registrations and, while
+// UTM says it is capturing, hands backboardd an empty list instead.  UTM posts
+// the Darwin notification "com.utm.keys.capture" with its pid as state (0 =
+// release).  A 2 s watchdog restores the shortcuts if UTM dies while capturing.
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#include <dlfcn.h>
+#include <notify.h>
+#include <os/log.h>
+#include <signal.h>
+
+static os_log_t gLog;
+static id gService;                 // BKSHIDEventDeliveryMIGService instance
+static NSArray *gRegistrations;     // what SpringBoard last asked for
+static pid_t gCapturePid;           // UTM pid while capturing, else 0
+static void (*orig_setRegs)(id, SEL, NSArray *);
+static dispatch_source_t gWatchdog;
+
+static void apply(void) {
+    if (!gService || !orig_setRegs) {
+        return;
+    }
+    NSArray *regs = gCapturePid ? @[] : (gRegistrations ?: @[]);
+    orig_setRegs(gService, @selector(setKeyCommandsRegistrations:), regs);
+    os_log(gLog, "UTMKeys: %{public}s (%lu registrations held)", gCapturePid ? "capturing for UTM" : "restored",
+           (unsigned long)gRegistrations.count);
+}
+
+static void hooked_setRegs(id self, SEL _cmd, NSArray *regs) {
+    gService = self;
+    gRegistrations = [regs copy];
+    orig_setRegs(self, _cmd, gCapturePid ? @[] : regs);
+}
+
+static void setCapture(pid_t pid) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (pid == gCapturePid) {
+            return;
+        }
+        gCapturePid = pid;
+        apply();
+    });
+}
+
+__attribute__((constructor)) static void utm_keys_init(void) {
+    gLog = os_log_create("com.utm.keys", "tweak");
+    Class cls = objc_getClass("BKSHIDEventDeliveryMIGService");
+    if (!cls) {
+        os_log_error(gLog, "UTMKeys: BKSHIDEventDeliveryMIGService not found");
+        return;
+    }
+    static const char *substrates[] = {
+        "/var/jb/usr/lib/libellekit.dylib", "/var/jb/usr/lib/libsubstrate.dylib", "/usr/lib/libsubstrate.dylib",
+    };
+    void (*hookMsg)(Class, SEL, IMP, IMP *) = NULL;
+    for (unsigned i = 0; i < 3 && !hookMsg; i++) {
+        void *h = dlopen(substrates[i], RTLD_NOW);
+        if (h) {
+            hookMsg = (void (*)(Class, SEL, IMP, IMP *))dlsym(h, "MSHookMessageEx");
+        }
+    }
+    if (!hookMsg) {
+        os_log_error(gLog, "UTMKeys: MSHookMessageEx not available");
+        return;
+    }
+    hookMsg(cls, @selector(setKeyCommandsRegistrations:), (IMP)hooked_setRegs, (IMP *)&orig_setRegs);
+
+    int token = 0;
+    notify_register_dispatch("com.utm.keys.capture", &token, dispatch_get_main_queue(), ^(int t) {
+        uint64_t state = 0;
+        notify_get_state(t, &state);
+        setCapture((pid_t)state);
+    });
+    // if UTM dies while capturing, give the shortcuts back
+    gWatchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(gWatchdog, DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC, NSEC_PER_SEC);
+    dispatch_source_set_event_handler(gWatchdog, ^{
+        if (gCapturePid && kill(gCapturePid, 0) != 0) {
+            setCapture(0);
+        }
+    });
+    dispatch_resume(gWatchdog);
+    os_log(gLog, "UTMKeys: hooked setKeyCommandsRegistrations: in SpringBoard pid %d", getpid());
+}

@@ -34,6 +34,19 @@ static const NSInteger kResizeTimeoutSecs = 5;
 
 static void *UTMRenderNeedsUpdateContext = &UTMRenderNeedsUpdateContext;
 
+#include <notify.h>
+/// UTM fork: ask the UTMKeys SpringBoard tweak (if installed) to route every
+/// hardware-keyboard shortcut to UTM while the VM display is in front.
+static void UTMKeysCapture(BOOL on) {
+    static int token = -1;
+    if (token < 0 && notify_register_check("com.utm.keys.capture", &token) != NOTIFY_STATUS_OK) {
+        token = -1;
+        return;
+    }
+    notify_set_state(token, on ? (uint64_t)getpid() : 0);
+    notify_post("com.utm.keys.capture");
+}
+
 @interface VMDisplayMetalViewController ()
 
 @property (nonatomic, nullable) id debounceResize;
@@ -162,6 +175,7 @@ static void *UTMRenderNeedsUpdateContext = &UTMRenderNeedsUpdateContext;
 #endif
     [self setSystemGestureButtonsClaimed:YES];
     [self.vmDisplay addRenderer:self.renderer];
+    UTMKeysCapture(YES);
     // UTM fork: stop drawing to the screen while locked or in the background.
     // FrontBoard kills apps that keep drawing on the lock screen ("insecure
     // drawing while in secure mode") and iOS rejects background GPU work.
@@ -174,6 +188,18 @@ static void *UTMRenderNeedsUpdateContext = &UTMRenderNeedsUpdateContext;
     // Background, so resume check fails there; DidBecomeActive is the reliable
     // point to resume (otherwise the view stayed suspended after returning).
     [center addObserver:self selector:@selector(utmResumeRendering:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [center addObserver:self selector:@selector(utmKeysRelease:) name:UIApplicationWillResignActiveNotification object:nil];
+    [center addObserver:self selector:@selector(utmKeysTake:) name:UIApplicationDidBecomeActiveNotification object:nil];
+}
+
+- (void)utmKeysTake:(NSNotification *)notification {
+    if (self.view.window) {
+        UTMKeysCapture(YES);
+    }
+}
+
+- (void)utmKeysRelease:(NSNotification *)notification {
+    UTMKeysCapture(NO);
 }
 
 - (void)utmPauseRendering:(NSNotification *)notification {
@@ -197,6 +223,7 @@ static void *UTMRenderNeedsUpdateContext = &UTMRenderNeedsUpdateContext;
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    UTMKeysCapture(NO);
 #if !TARGET_OS_VISION
     [self stopGCMouse];
 #endif

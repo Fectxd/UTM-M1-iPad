@@ -28,20 +28,20 @@ jobs:
           ldid -S UTMJetsam.dylib
           for a in arm64 arm64e; do
             xcrun -sdk iphoneos clang -arch $a -isysroot "$SDK" -miphoneos-version-min=15.0 -O2 -dynamiclib -fobjc-arc \
-              -framework Foundation -o UTMKeysProbe.$a.dylib UTMKeysProbe.m
+              -framework Foundation -o UTMKeys.$a.dylib UTMKeys.m
           done
-          lipo -create UTMKeysProbe.arm64.dylib UTMKeysProbe.arm64e.dylib -output UTMKeysProbe.dylib
-          ldid -S UTMKeysProbe.dylib
+          lipo -create UTMKeys.arm64.dylib UTMKeys.arm64e.dylib -output UTMKeys.dylib
+          ldid -S UTMKeys.dylib
           D=pkg/var/jb/Library/MobileSubstrate/DynamicLibraries
           mkdir -p "$D" pkg/DEBIAN
-          cp UTMJetsam.dylib UTMJetsam.plist UTMKeysProbe.dylib UTMKeysProbe.plist "$D/"
+          cp UTMJetsam.dylib UTMJetsam.plist UTMKeys.dylib UTMKeys.plist "$D/"
           cp control pkg/DEBIAN/control
           # build the .deb by hand (ar + tar), no dpkg needed
           echo "2.0" > debian-binary
           (cd pkg/DEBIAN && COPYFILE_DISABLE=1 tar --format ustar -czf ../../control.tar.gz .)
           (cd pkg && COPYFILE_DISABLE=1 tar --format ustar --exclude ./DEBIAN -czf ../data.tar.gz ./var)
-          rm -f com.utm.jetsam_0.2.0_iphoneos-arm64.deb
-          ar rc com.utm.jetsam_0.2.0_iphoneos-arm64.deb debian-binary control.tar.gz data.tar.gz
+          rm -f com.utm.jetsam_0.3.0_iphoneos-arm64.deb
+          ar rc com.utm.jetsam_0.3.0_iphoneos-arm64.deb debian-binary control.tar.gz data.tar.gz
           mkdir -p out && cp *.deb out/
       - uses: actions/upload-artifact@v4
         with:
