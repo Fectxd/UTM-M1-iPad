@@ -35,24 +35,6 @@ static NSArray *gDeferring;         // HID event deferring rules (all of them)
 static dispatch_source_t gExitWatch;
 static void setCapture(pid_t pid);
 
-/* Full descriptions go to a file: oslog only shows the first line. */
-static void dumpState(NSString *what, NSArray *items) {
-    NSString *path = @"/var/mobile/Library/Logs/utm-keys-state.txt";
-    NSMutableString *out = [NSMutableString stringWithFormat:@"==== %@ (%lu) at %@\n", what,
-                                                             (unsigned long)items.count, [NSDate date]];
-    for (id item in items) {
-        [out appendFormat:@"%@\n", [item description]];
-    }
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!fh) {
-        [out writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil];
-        return;
-    }
-    [fh seekToEndOfFile];
-    [fh writeData:[out dataUsingEncoding:NSUTF8StringEncoding]];
-    [fh closeFile];
-}
-
 /* While capturing, drop only the deferring rules that send keyboard events
  * to SpringBoard's system key command overlay (where Cmd-Space / Cmd-Tab are
  * recognised); everything else keeps routing keys normally. */
@@ -95,11 +77,8 @@ static void apply(void) {
 }
 
 static void hooked_setRegs(id self, SEL _cmd, NSArray *regs) {
-    os_log(gLog, "UTMKeys: SpringBoard set %lu key command registrations: %{public}@", (unsigned long)regs.count,
-           [regs description]);
     gService = self;
     gRegistrations = [regs copy];
-    dumpState(@"key command registrations", regs);
     orig_setRegs(self, _cmd, gCapturePid ? @[] : regs);
 }
 
@@ -124,7 +103,6 @@ static void watchExit(pid_t pid) {
 static void hooked_setDeferring(id self, SEL _cmd, NSArray *rules) {
     gService = self;
     gDeferring = [rules copy];
-    dumpState(@"deferring rules", rules);
     NSArray *use = filteredDeferring(rules);
     if (use.count != rules.count) {
         os_log(gLog, "UTMKeys: withheld %lu overlay deferring rule(s)", (unsigned long)(rules.count - use.count));
@@ -135,9 +113,6 @@ static void hooked_setDeferring(id self, SEL _cmd, NSArray *rules) {
 static void hooked_setRules(id self, SEL _cmd, NSArray *rules) {
     gService = self;
     gRules = [rules copy];
-    dumpState(@"key command dispatching rules", rules);
-    os_log(gLog, "UTMKeys: SpringBoard set %lu key command dispatching rules: %{public}@", (unsigned long)rules.count,
-           [rules description]);
     orig_setRules(self, _cmd, gCapturePid ? @[] : rules);
 }
 
