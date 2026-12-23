@@ -20,6 +20,10 @@
 #include <share.h>
 #include <wtsapi32.h>
 #include <userenv.h>
+#include <setupapi.h>
+#include <initguid.h>
+#include <batclass.h>
+#include <winioctl.h>
 
 #pragma pack(push, 1)
 struct PenPacket {
@@ -254,12 +258,122 @@ static HANDLE LaunchAgent(DWORD session) {
     return pi.hProcess;
 }
 
+// ---------------------------------------------------------------- battery
+// iPad battery -> Windows battery (simbatt test driver).  Blocking reads, no
+// polling: the thread sleeps in ReadFile until UTM sends a packet (on change).
+DEFINE_GUID(SIMBATT_DEVINTERFACE_GUID, 0xdad1f940, 0xcdd0, 0x461f, 0xb2, 0x3f, 0xc2, 0xc6, 0x63, 0xd6, 0xe9, 0xeb);
+#define SIMBATT_IOCTL(i) CTL_CODE(FILE_DEVICE_BATTERY, i, METHOD_BUFFERED, FILE_WRITE_DATA)
+#define IOCTL_SIMBATT_SET_STATUS SIMBATT_IOCTL(0x800)
+#define IOCTL_SIMBATT_SET_INFORMATION SIMBATT_IOCTL(0x804)
+
+#pragma pack(push, 1)
+struct BatteryPacket {
+    uint16_t magic;   // 'UB' = 0x4255
+    uint8_t version;
+    uint8_t state;    // 0 unknown, 1 on battery, 2 charging, 3 full
+    uint8_t level;    // 0..100, 255 unknown
+    uint8_t reserved[11];
+};
+#pragma pack(pop)
+static_assert(sizeof(BatteryPacket) == 16, "battery packet size");
+
+static HANDLE OpenSimBatt() {
+    HDEVINFO set = SetupDiGetClassDevsW(&SIMBATT_DEVINTERFACE_GUID, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    HANDLE h = INVALID_HANDLE_VALUE;
+    SP_DEVICE_INTERFACE_DATA ifd = {sizeof(ifd)};
+    if (SetupDiEnumDeviceInterfaces(set, nullptr, &SIMBATT_DEVINTERFACE_GUID, 0, &ifd)) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &ifd, nullptr, 0, &need, nullptr);
+        auto *detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)calloc(1, need);
+        if (detail) {
+            detail->cbSize = sizeof(*detail);
+            if (SetupDiGetDeviceInterfaceDetailW(set, &ifd, detail, need, nullptr, nullptr))
+                h = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, OPEN_EXISTING, 0, nullptr);
+            free(detail);
+        }
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return h;
+}
+
+static void ApplyBattery(HANDLE batt, const BatteryPacket &p) {
+    BATTERY_STATUS st = {};
+    st.Voltage = BATTERY_UNKNOWN_VOLTAGE;
+    st.Rate = BATTERY_UNKNOWN_RATE;
+    st.Capacity = p.level <= 100 ? p.level : BATTERY_UNKNOWN_CAPACITY;
+    switch (p.state) {
+    case 1: st.PowerState = BATTERY_DISCHARGING; break;
+    case 2: st.PowerState = BATTERY_POWER_ON_LINE | BATTERY_CHARGING; break;
+    case 3: st.PowerState = BATTERY_POWER_ON_LINE; break;
+    default: st.PowerState = BATTERY_POWER_ON_LINE; break;
+    }
+    DWORD got = 0;
+    if (!DeviceIoControl(batt, IOCTL_SIMBATT_SET_STATUS, &st, sizeof(st), nullptr, 0, &got, nullptr))
+        Log("battery: SET_STATUS failed: %lu", GetLastError());
+}
+
+static DWORD WINAPI BatteryThread(LPVOID) {
+    for (;;) {
+        HANDLE batt = OpenSimBatt();
+        if (batt == INVALID_HANDLE_VALUE) {
+            Sleep(30000); // driver not installed (yet): check rarely
+            continue;
+        }
+        BATTERY_INFORMATION info = {};
+        info.Capabilities = BATTERY_SYSTEM_BATTERY;
+        info.Technology = 1; // rechargeable
+        memcpy(info.Chemistry, "LION", 4);
+        info.DesignedCapacity = 100;
+        info.FullChargedCapacity = 100;
+        info.DefaultAlert1 = 7;
+        info.DefaultAlert2 = 4;
+        DWORD got = 0;
+        DeviceIoControl(batt, IOCTL_SIMBATT_SET_INFORMATION, &info, sizeof(info), nullptr, 0, &got, nullptr);
+
+        HANDLE port = CreateFileW(L"\\\\.\\Global\\com.utm.battery.0", GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                  OPEN_EXISTING, 0, nullptr);
+        if (port == INVALID_HANDLE_VALUE) {
+            CloseHandle(batt);
+            Sleep(10000);
+            continue;
+        }
+        Log("battery: port opened");
+        uint8_t ask = 'Q';
+        DWORD wrote = 0;
+        WriteFile(port, &ask, 1, &wrote, nullptr); // ask UTM for the current state
+        uint8_t buf[256];
+        size_t have = 0;
+        for (;;) {
+            DWORD n = 0;
+            if (!ReadFile(port, buf + have, (DWORD)(sizeof(buf) - have), &n, nullptr)) break;
+            if (n == 0) { Sleep(1000); continue; }
+            have += n;
+            size_t i = 0;
+            while (have - i >= sizeof(BatteryPacket)) {
+                BatteryPacket p;
+                memcpy(&p, buf + i, sizeof(p));
+                if (p.magic != 0x4255) { i++; continue; }
+                ApplyBattery(batt, p);
+                i += sizeof(p);
+            }
+            memmove(buf, buf + i, have - i);
+            have -= i;
+        }
+        CloseHandle(port);
+        CloseHandle(batt);
+        Sleep(5000);
+    }
+}
+
 static void WINAPI ServiceMain(DWORD, LPWSTR *) {
     gStatusHandle = RegisterServiceCtrlHandlerExW(kServiceName, ServiceCtrl, nullptr);
     if (!gStatusHandle) return;
     gStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetState(SERVICE_RUNNING);
     Log("service running");
+    CreateThread(nullptr, 0, BatteryThread, nullptr, 0, nullptr);
 
     HANDLE agent = nullptr;
     DWORD agentSession = 0xFFFFFFFF;

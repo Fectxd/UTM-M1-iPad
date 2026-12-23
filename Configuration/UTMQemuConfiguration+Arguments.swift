@@ -1359,6 +1359,11 @@ import Virtualization // for getting network interfaces
             f("virtserialport,chardev=utmpen,name=com.utm.pen.0")
             f("-chardev")
             f("spiceport,name=com.utm.pen.0,id=utmpen")
+            // UTM fork: iPad battery level / charging state for the guest
+            f("-device")
+            f("virtserialport,chardev=utmbatt,name=com.utm.battery.0")
+            f("-chardev")
+            f("spiceport,name=com.utm.battery.0,id=utmbatt")
         }
         #endif
         if isSpiceAgentUsed {

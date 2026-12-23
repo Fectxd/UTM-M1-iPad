@@ -1,4 +1,4 @@
-name: Guest - UTM Pen bridge (Windows ARM64)
+name: Guest - UTM Pen + Battery (Windows ARM64)
 on:
   push:
     branches: [ios-atomic]
@@ -11,15 +11,59 @@ jobs:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: guest/utmpen
+      - name: Fetch Microsoft driver samples (simbatt, devcon)
+        shell: cmd
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/microsoft/Windows-driver-samples.git wds || exit /b 1
+          cd wds && git sparse-checkout set simbatt setup/devcon || exit /b 1
       - name: Build utmpen.exe (ARM64)
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64_arm64
           cd guest\utmpen
-          cl /nologo /O2 /EHsc /W3 /DUNICODE /D_UNICODE /MT utmpen.cpp user32.lib advapi32.lib wtsapi32.lib userenv.lib /link /SUBSYSTEM:WINDOWS /OUT:utmpen.exe || exit /b 1
-          mkdir out
-          copy utmpen.exe out\ && copy install.bat out\ && copy uninstall.bat out\
+          cl /nologo /O2 /EHsc /W3 /DUNICODE /D_UNICODE /MT utmpen.cpp user32.lib advapi32.lib wtsapi32.lib userenv.lib setupapi.lib /link /SUBSYSTEM:WINDOWS /OUT:utmpen.exe || exit /b 1
+      - name: Build simbatt + devcon (ARM64)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat"
+          msbuild wds\simbatt\func\simbatt.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off /p:EnableInf2cat=false /p:RunApiValidator=false /p:ApiValidator_Enable=false > simbatt.log 2>&1
+          type simbatt.log | findstr /i /c:"error" /c:"Build succeeded"
+          msbuild wds\setup\devcon\devcon.vcxproj /p:Configuration=Release /p:Platform=ARM64 > devcon.log 2>&1
+          type devcon.log | findstr /i /c:"error" /c:"Build succeeded"
+          exit /b 0
+      - name: Package and test-sign
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'out'
+          New-Item -ItemType Directory -Force "$out/simbatt" | Out-Null
+          Copy-Item guest/utmpen/utmpen.exe, guest/utmpen/install.bat, guest/utmpen/uninstall.bat $out
+          $sys = Get-ChildItem -Recurse -Path wds/simbatt -Include simbatt.sys | Where-Object { $_.FullName -match 'ARM64' } | Select-Object -First 1
+          $inf = Get-ChildItem -Recurse -Path wds/simbatt -Include simbatt.inf | Where-Object { $_.FullName -match 'ARM64' } | Select-Object -First 1
+          if (-not $sys -or -not $inf) { Get-ChildItem -Recurse wds/simbatt | Select-Object FullName; throw 'simbatt not built' }
+          Copy-Item $sys.FullName, $inf.FullName "$out/simbatt"
+          $devcon = Get-ChildItem -Recurse -Path wds/setup/devcon -Include devcon.exe | Where-Object { $_.FullName -match 'ARM64' } | Select-Object -First 1
+          if (-not $devcon) { throw 'devcon not built' }
+          Copy-Item $devcon.FullName $out
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $ver = (Get-ChildItem $kits -Directory | Where-Object Name -like '10.*' | Sort-Object Name | Select-Object -Last 1).Name
+          $env:PATH = "$kits\$ver\x86;$kits\$ver\x64;$env:PATH"
+          inf2cat /uselocaltime /driver:"$out/simbatt" /os:Server10_ARM64
+          if ($LASTEXITCODE) { throw 'inf2cat failed' }
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=UTM simbatt test' -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddYears(5)
+          Export-Certificate -Cert $cert -FilePath "$out/simbatt/utm-simbatt-test.cer" | Out-Null
+          Get-ChildItem "$out/simbatt" -Include *.sys,*.cat -Recurse | ForEach-Object {
+            signtool sign /fd sha256 /sha1 $cert.Thumbprint $_.FullName
+            if ($LASTEXITCODE) { throw "signtool failed on $_" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: |
+            simbatt.log
+            devcon.log
       - uses: actions/upload-artifact@v4
         with:
           name: utmpen-arm64
-          path: guest/utmpen/out
+          path: out
