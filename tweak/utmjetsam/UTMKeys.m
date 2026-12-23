@@ -24,16 +24,33 @@
 extern int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 
 static os_log_t gLog;
-static id gService;                 // BKSHIDEventDeliveryMIGService instance
-static NSArray *gRegistrations;     // what SpringBoard last asked for
+/* SpringBoard may hold more than one BKSHIDEventDeliveryMIGService (its own
+ * and UIKit's); each sends its own registrations / rules to backboardd, so
+ * all of them must be withheld, not just the last one seen. */
+static NSMapTable<id, NSMutableDictionary *> *gServices; // weak service -> state
 static pid_t gCapturePid;           // UTM pid while capturing, else 0
 static void (*orig_setRegs)(id, SEL, NSArray *);
 static void (*orig_setRules)(id, SEL, NSArray *);
-static NSArray *gRules;             // key command dispatching rules
 static void (*orig_setDeferring)(id, SEL, NSArray *);
-static NSArray *gDeferring;         // HID event deferring rules (all of them)
 static dispatch_source_t gExitWatch;
 static void setCapture(pid_t pid);
+
+static NSObject *gLock;
+
+static NSMutableDictionary *stateFor(id service) {
+    @synchronized(gLock) {
+    if (!gServices) {
+        gServices = [NSMapTable weakToStrongObjectsMapTable];
+    }
+    NSMutableDictionary *st = [gServices objectForKey:service];
+    if (!st) {
+        st = [NSMutableDictionary dictionary];
+        [gServices setObject:st forKey:service];
+        os_log(gLog, "UTMKeys: tracking HID delivery service %p (%lu total)", service, (unsigned long)gServices.count);
+    }
+    return st;
+    }
+}
 
 /* While capturing, drop only the deferring rules that send keyboard events
  * to SpringBoard's system key command overlay (where Cmd-Space / Cmd-Tab are
@@ -58,27 +75,36 @@ static NSArray *filteredDeferring(NSArray *rules) {
 }
 
 static void apply(void) {
-    if (!gService || !orig_setRegs) {
-        return;
+    NSUInteger n = 0;
+    NSMutableArray *services = [NSMutableArray array], *states = [NSMutableArray array];
+    @synchronized(gLock) {
+        for (id service in gServices) {
+            [services addObject:service];
+            [states addObject:[[gServices objectForKey:service] copy]];
+        }
     }
-    NSArray *regs = gCapturePid ? @[] : (gRegistrations ?: @[]);
-    orig_setRegs(gService, @selector(setKeyCommandsRegistrations:), regs);
-    if (orig_setDeferring && gDeferring) {
-        NSArray *use = filteredDeferring(gDeferring);
-        orig_setDeferring(gService, @selector(setDeferringRules:), use);
-        os_log(gLog, "UTMKeys: deferring rules %lu -> %lu", (unsigned long)gDeferring.count, (unsigned long)use.count);
+    for (NSUInteger i = 0; i < services.count; i++) {
+        id service = services[i];
+        NSDictionary *st = states[i];
+        NSArray *regs = st[@"regs"], *rules = st[@"rules"], *deferring = st[@"deferring"];
+        if (regs && orig_setRegs) {
+            orig_setRegs(service, @selector(setKeyCommandsRegistrations:), gCapturePid ? @[] : regs);
+        }
+        if (deferring && orig_setDeferring) {
+            orig_setDeferring(service, @selector(setDeferringRules:), filteredDeferring(deferring));
+        }
+        if (rules && orig_setRules) {
+            orig_setRules(service, @selector(setKeyCommandsDispatchingRules:), gCapturePid ? @[] : rules);
+        }
+        n++;
     }
-    if (orig_setRules && gRules) {
-        orig_setRules(gService, @selector(setKeyCommandsDispatchingRules:), gCapturePid ? @[] : gRules);
-    }
-    os_log(gLog, "UTMKeys: %{public}s (%lu registrations, %lu dispatching rules held)",
-           gCapturePid ? "capturing for UTM" : "restored", (unsigned long)gRegistrations.count,
-           (unsigned long)gRules.count);
+    os_log(gLog, "UTMKeys: %{public}s on %lu service(s)", gCapturePid ? "capturing for UTM" : "restored",
+           (unsigned long)n);
 }
 
 static void hooked_setRegs(id self, SEL _cmd, NSArray *regs) {
-    gService = self;
-    gRegistrations = [regs copy];
+    NSMutableDictionary *st = stateFor(self);
+    @synchronized(gLock) { st[@"regs"] = [regs copy] ?: @[]; }
     orig_setRegs(self, _cmd, gCapturePid ? @[] : regs);
 }
 
@@ -126,8 +152,8 @@ static pid_t utmPidInRules(NSArray *rules) {
 }
 
 static void hooked_setDeferring(id self, SEL _cmd, NSArray *rules) {
-    gService = self;
-    gDeferring = [rules copy];
+    NSMutableDictionary *st = stateFor(self);
+    @synchronized(gLock) { st[@"deferring"] = [rules copy] ?: @[]; }
     pid_t utm = utmPidInRules(rules);
     if (utm > 0 && utm != gCapturePid) {
         /* only ever turns capture on: release stays with the focus policy
@@ -143,8 +169,8 @@ static void hooked_setDeferring(id self, SEL _cmd, NSArray *rules) {
 }
 
 static void hooked_setRules(id self, SEL _cmd, NSArray *rules) {
-    gService = self;
-    gRules = [rules copy];
+    NSMutableDictionary *st = stateFor(self);
+    @synchronized(gLock) { st[@"rules"] = [rules copy] ?: @[]; }
     orig_setRules(self, _cmd, gCapturePid ? @[] : rules);
 }
 
@@ -193,11 +219,15 @@ static void hooked_setPolicy(id self, SEL _cmd, id policy) {
         id target = [policy respondsToSelector:@selector(keyboardFocusTarget)] ? [policy keyboardFocusTarget] : nil;
         os_log(gLog, "UTMKeys: keyboard focus -> pid %d (%{public}@)", pid, [target description] ?: @"nil");
     }
+    if (pid <= 0) {
+        return; /* transient "no target" while focus moves: keep the state */
+    }
     setCapture(isUTM(pid) ? pid : 0);
 }
 
 __attribute__((constructor)) static void utm_keys_init(void) {
     gLog = os_log_create("com.utm.keys", "tweak");
+    gLock = [NSObject new];
     Class cls = objc_getClass("BKSHIDEventDeliveryMIGService");
     if (!cls) {
         os_log_error(gLog, "UTMKeys: BKSHIDEventDeliveryMIGService not found");
