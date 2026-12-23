@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -15,7 +15,7 @@ jobs:
         run: |
           set -e
           mkdir -p "$HOME/bin"
-          curl -fL --retry 3 -o "$HOME/bin/ldid" "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_x86_64"
+          curl -fL --retry 3 -o "$HOME/bin/ldid" "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_$(uname -m | sed s/aarch64/arm64/)"
           chmod +x "$HOME/bin/ldid"
           export PATH="$HOME/bin:$PATH"
           cd tweak/utmjetsam
