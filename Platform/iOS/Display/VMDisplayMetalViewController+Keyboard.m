@@ -179,6 +179,60 @@ static int hidToPs2(UIKeyboardHIDUsage hidCode) {
     return ps2Code;
 }
 
+#pragma mark - System shortcuts go to the guest
+
+/* UTM fork: Cmd-Space, Cmd-Tab, ... reach UTM (the Windows key arrives in the
+ * guest) but UIKit inside the app also recognises them as *system* shortcuts
+ * and hands them to SpringBoard (Spotlight opens).  Key commands with
+ * wantsPriorityOverSystemBehavior take precedence over that; their action
+ * forwards the non-modifier key, the modifier is already down in the guest
+ * through pressesBegan. */
+static const struct { const char *input; UIKeyModifierFlags flags; int ps2; } kUTMSystemShortcuts[] = {
+    {" ", UIKeyModifierCommand, 0x39},
+    {" ", UIKeyModifierCommand | UIKeyModifierShift, 0x39},
+    {" ", UIKeyModifierCommand | UIKeyModifierAlternate, 0x39},
+    {"\t", UIKeyModifierCommand, 0x0f},
+    {"\t", UIKeyModifierCommand | UIKeyModifierShift, 0x0f},
+    {"h", UIKeyModifierCommand, 0x23},
+    {"d", UIKeyModifierCommand | UIKeyModifierAlternate, 0x20},
+    {"3", UIKeyModifierCommand | UIKeyModifierShift, 0x04},
+    {"4", UIKeyModifierCommand | UIKeyModifierShift, 0x05},
+    {"5", UIKeyModifierCommand | UIKeyModifierShift, 0x06},
+};
+
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    static NSArray<UIKeyCommand *> *commands;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray *list = [NSMutableArray array];
+        for (size_t i = 0; i < sizeof(kUTMSystemShortcuts) / sizeof(kUTMSystemShortcuts[0]); i++) {
+            UIKeyCommand *cmd = [UIKeyCommand keyCommandWithInput:@(kUTMSystemShortcuts[i].input)
+                                                    modifierFlags:kUTMSystemShortcuts[i].flags
+                                                           action:@selector(utmSystemShortcut:)];
+            if (@available(iOS 15.0, *)) {
+                cmd.wantsPriorityOverSystemBehavior = YES;
+            }
+            [list addObject:cmd];
+        }
+        commands = list;
+    });
+    return commands;
+}
+
+- (void)utmSystemShortcut:(UIKeyCommand *)command {
+    for (size_t i = 0; i < sizeof(kUTMSystemShortcuts) / sizeof(kUTMSystemShortcuts[0]); i++) {
+        if ([command.input isEqualToString:@(kUTMSystemShortcuts[i].input)] &&
+            command.modifierFlags == kUTMSystemShortcuts[i].flags) {
+            int code = kUTMSystemShortcuts[i].ps2;
+            [self sendExtendedKey:kCSInputKeyPress code:code];
+            [self onDelay:0.03f action:^{
+                [self sendExtendedKey:kCSInputKeyRelease code:code];
+            }];
+            return;
+        }
+    }
+}
+
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     BOOL didHandleEvent = NO;
     for (UIPress *press in presses) {
