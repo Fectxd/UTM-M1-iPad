@@ -1,0 +1,46 @@
+--- a/src/neptune/npt_resource.c	2026-12-23 11:59:00.725943862 +0800
++++ b/src/neptune/npt_resource.c	2026-12-23 11:59:00.753081457 +0800
+@@ -24,8 +24,8 @@
+ #include "neptune-protocol/npt_protocol_host_dispatch_types.h"
+ #include "neptune-protocol/npt_protocol_host_id3d12resource.h"
+ 
+-void
+-npt_resource_update(struct npt_context *ctx, uint64_t context_id,
++static void
++npt_resource_update_impl(struct npt_context *ctx, uint64_t context_id,
+                     uint64_t resource_id, uint32_t subresource,
+                     uint32_t row_pitch, uint32_t depth_pitch,
+                     UNUSED uint32_t byte_size,
+@@ -664,3 +664,32 @@
+    npt_context_unpin_resource(ctx, shmem_res);
+    return hr;
+ }
++
++/* UTM fork: the guest's payload is byte_size bytes, but D3D's
++ * UpdateSubresource takes no size: the backend reads rows * row_pitch from
++ * it.  When the guest packs fewer bytes than that (block-compressed uploads,
++ * tight last rows) DXMT's BC path read past the end of the mapping and
++ * crashed (npt-ring thread, bcdec).  Hand the backend a zero-padded copy. */
++void
++npt_resource_update(struct npt_context *ctx, uint64_t context_id,
++                    uint64_t resource_id, uint32_t subresource,
++                    uint32_t row_pitch, uint32_t depth_pitch,
++                    uint32_t byte_size,
++                    bool has_box,
++                    uint32_t box_left, uint32_t box_top, uint32_t box_front,
++                    uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
++                    const void *payload)
++{
++   void *padded = NULL;
++   if (payload && byte_size) {
++      size_t pad = (size_t)row_pitch * 8 + 65536;
++      padded = calloc(1, (size_t)byte_size + pad);
++      if (padded) {
++         memcpy(padded, payload, byte_size);
++         payload = padded;
++      }
++   }
++   npt_resource_update_impl(ctx, context_id, resource_id, subresource, row_pitch, depth_pitch, byte_size,
++                            has_box, box_left, box_top, box_front, box_right, box_bottom, box_back, payload);
++   free(padded);
++}

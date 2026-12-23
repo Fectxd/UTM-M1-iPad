@@ -95,11 +95,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: qemu-frameworks
-          key: qemu-ios-arm64-${{ hashFiles('patches/qemu-*.patch', 'scripts/build_dependencies.sh') }}
+          key: qemu-ios-arm64-${{ hashFiles('patches/qemu-*.patch', 'patches/virgl-*.patch', 'scripts/build_dependencies.sh') }}
       - name: Use cached QEMU
         if: steps.qemu-cache.outputs.cache-hit == 'true'
         run: |
           rm -rf sysroot-ios-arm64/Frameworks/qemu-*.framework
+          if ls qemu-frameworks/virglrenderer*.framework >/dev/null 2>&1; then rm -rf sysroot-ios-arm64/Frameworks/virglrenderer*.framework; fi
           cp -R qemu-frameworks/* sysroot-ios-arm64/Frameworks/
       - name: Rebuild QEMU only (hvf 16K + virtio-gpu blob alignment)
         if: steps.qemu-cache.outputs.cache-hit != 'true'
@@ -120,12 +121,13 @@ jobs:
         run: |
           mkdir -p qemu-frameworks
           cp -R sysroot-ios-arm64/Frameworks/qemu-*.framework qemu-frameworks/
+          cp -R sysroot-ios-arm64/Frameworks/virglrenderer*.framework qemu-frameworks/ 2>/dev/null || true
       - name: Cache rebuilt QEMU
         if: steps.qemu-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: qemu-frameworks
-          key: qemu-ios-arm64-${{ hashFiles('patches/qemu-*.patch', 'scripts/build_dependencies.sh') }}
+          key: qemu-ios-arm64-${{ hashFiles('patches/qemu-*.patch', 'patches/virgl-*.patch', 'scripts/build_dependencies.sh') }}
       - name: Upload QEMU build log
         if: always()
         uses: actions/upload-artifact@v4

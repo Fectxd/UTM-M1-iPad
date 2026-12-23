@@ -1242,11 +1242,23 @@ if [ -n "$QEMU_ONLY" ]; then
     export PATH="$PREFIX/host/bin:$PATH"
     export PKG_CONFIG="$PREFIX/host/bin/pkg-config"
     export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+    # UTM fork: rebuild virglrenderer (Neptune) too when there are patches for it
+    if ls "$PATCHES_DIR"/virgl-*.patch >/dev/null 2>&1; then
+        clone $VIRGLRENDERER_REPO $VIRGLRENDERER_COMMIT
+        VIRGL_SRC_DIR="$BUILD_DIR/$(basename $VIRGLRENDERER_REPO .git)"
+        [ -d "$VIRGL_SRC_DIR" ] || VIRGL_SRC_DIR="$BUILD_DIR/$(basename $VIRGLRENDERER_REPO)"
+        for p in "$PATCHES_DIR"/virgl-*.patch; do
+            echo "${GREEN}Patching virglrenderer with $(basename $p)${NC}"
+            patch -d "$VIRGL_SRC_DIR" -p1 < "$p" || exit 1
+        done
+        rm -rf "$PREFIX/Frameworks/"virglrenderer*.framework
+        meson_darwin_build $VIRGLRENDERER_REPO -Dtests=false -Dcheck-gl-errors=false -Dvenus=true -Dneptune=true -Dvulkan-dload=false -Drender-server-mode="thread"
+    fi
     rm -rf "$PREFIX/Frameworks/"qemu-*.framework
     build $QEMU_DIR --cross-prefix="" $QEMU_PLATFORM_BUILD_FLAGS $QEMU_DEBUG_FLAGS
     OLDIFS=$IFS
     IFS=$'\n'
-    FILES=$(find "$SYSROOT_DIR/lib" -type f -maxdepth 1 -name "libqemu*.dylib")
+    FILES=$(find "$SYSROOT_DIR/lib" -type f -maxdepth 1 \( -name "libqemu*.dylib" -o -name "libvirglrenderer*.dylib" \))
     echo "${GREEN}Wrapping: $FILES${NC}"
     "$BASEDIR/fixup.sh" -p "$PLATFORM" -s "$PREFIX" -m "$SDKMINVER" $FILES
     IFS=$OLDIFS
