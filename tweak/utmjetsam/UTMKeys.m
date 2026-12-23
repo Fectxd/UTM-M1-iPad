@@ -100,9 +100,41 @@ static void watchExit(pid_t pid) {
     dispatch_resume(gExitWatch);
 }
 
+/* The deferring rules are rewritten on every keyboard focus change, whatever
+ * path caused it (tap into a Stage Manager window, app switcher, ...), and
+ * the rule for the focused scene names it.  Use that as a second, more
+ * reliable focus signal. */
+static pid_t utmPidInRules(NSArray *rules) {
+    for (id r in rules) {
+        NSString *d = [r description];
+        NSRange u = [d rangeOfString:@"com.utmapp.UTM"];
+        if (u.location == NSNotFound || isOverlayRule(r)) {
+            continue;
+        }
+        NSRange p = [d rangeOfString:@"pid=" options:NSBackwardsSearch range:NSMakeRange(0, u.location)];
+        if (p.location == NSNotFound) {
+            p = [d rangeOfString:@"pid="];
+        }
+        if (p.location != NSNotFound) {
+            pid_t pid = (pid_t)[[d substringFromIndex:NSMaxRange(p)] intValue];
+            if (pid > 0) {
+                return pid;
+            }
+        }
+    }
+    return 0;
+}
+
 static void hooked_setDeferring(id self, SEL _cmd, NSArray *rules) {
     gService = self;
     gDeferring = [rules copy];
+    pid_t utm = utmPidInRules(rules);
+    if (utm > 0 && utm != gCapturePid) {
+        /* only ever turns capture on: release stays with the focus policy
+         * hook and the process-exit watch */
+        os_log(gLog, "UTMKeys: deferring rules say UTM has focus (pid %d)", utm);
+        setCapture(utm);
+    }
     NSArray *use = filteredDeferring(rules);
     if (use.count != rules.count) {
         os_log(gLog, "UTMKeys: withheld %lu overlay deferring rule(s)", (unsigned long)(rules.count - use.count));
