@@ -1,0 +1,30 @@
+--- a/src/neptune/npt_context.c	2026-12-24 12:25:36.438514071 +0800
++++ b/src/neptune/npt_context.c	2026-12-24 12:25:36.464984446 +0800
+@@ -1292,10 +1292,26 @@
+    npt_async_create_fini(ctx);
+ 
+    /* Guests are expected to release every COM object before context
+-    * teardown.  Free any straggler entries to plug a guest leak. */
++    * teardown, but a guest process that exits (or crashes) without doing
++    * so leaves its registrations here.  UTM fork: drop the host references
++    * those registrations hold too -- freeing only the entries leaked every
++    * straggler (shared surfaces included: their fds and memory piled up
++    * until the guest could no longer open new windows). */
++   uint32_t straggler_objects = 0, straggler_refs = 0;
+    hash_table_foreach(ctx->object_table, entry) {
++      struct npt_object *e = entry->data;
++      if (e && e->host_ptr && !e->pending) {
++         for (uint32_t r = 0; r < (e->regs ? e->regs : 1); r++) {
++            npt_com_release(e->host_ptr);
++            straggler_refs++;
++         }
++         straggler_objects++;
++      }
+       free(entry->data);
+    }
++   if (straggler_objects)
++      npt_log("context %u: released %u straggler object(s) (%u ref(s)) the guest left behind",
++              ctx->ctx_id, straggler_objects, straggler_refs);
+    _mesa_hash_table_destroy(ctx->object_table, NULL);
+    hash_table_foreach(ctx->identity_table, entry) {
+       struct npt_identity *ident = entry->data;
