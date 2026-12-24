@@ -277,6 +277,76 @@ NSString *const kUTMErrorDomain = @"com.utmapp.utm";
 
 @end
 
+// UTM fork: iPad battery -> guest (com.utm.battery.0).  Event driven: one
+// 16-byte packet when the port opens and on every iOS battery level / state
+// notification, nothing in between.
+static CSPort *gUTMBatteryPort;
+
+#if TARGET_OS_IPHONE
+#pragma pack(push, 1)
+typedef struct {
+    uint16_t magic;   // 'UB' = 0x4255
+    uint8_t version;  // 1
+    uint8_t state;    // 0 unknown, 1 on battery, 2 charging, 3 full (on charger)
+    uint8_t level;    // 0..100, 255 unknown
+    uint8_t reserved[11];
+} UTMBatteryPacket;
+#pragma pack(pop)
+
+static void UTMBatterySend(void) {
+    CSPort *port = gUTMBatteryPort;
+    if (!port || !port.isOpen) {
+        return;
+    }
+    UIDevice *device = UIDevice.currentDevice;
+    UTMBatteryPacket pkt = {0};
+    pkt.magic = 0x4255;
+    pkt.version = 1;
+    switch (device.batteryState) {
+        case UIDeviceBatteryStateUnplugged: pkt.state = 1; break;
+        case UIDeviceBatteryStateCharging: pkt.state = 2; break;
+        case UIDeviceBatteryStateFull: pkt.state = 3; break;
+        default: pkt.state = 0; break;
+    }
+    float level = device.batteryLevel;
+    pkt.level = level < 0 ? 255 : (uint8_t)lroundf(level * 100.0f);
+    [port writeData:[NSData dataWithBytes:&pkt length:sizeof(pkt)]];
+}
+
+/// The guest service writes one byte when it opens the port ("send me the
+/// current state"); otherwise a VM on the charger at 100 % would never hear
+/// anything, since iOS only notifies on changes.
+@interface UTMBatteryPortDelegate : NSObject <CSPortDelegate>
+@end
+@implementation UTMBatteryPortDelegate
+- (void)port:(CSPort *)port didRecieveData:(NSData *)data {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UTMBatterySend();
+    });
+}
+- (void)portDidDisconect:(CSPort *)port {
+}
+- (void)port:(CSPort *)port didError:(NSString *)error {
+}
+@end
+static UTMBatteryPortDelegate *gUTMBatteryDelegate;
+
+static void UTMBatteryStartObserving(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        UIDevice.currentDevice.batteryMonitoringEnabled = YES;
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        for (NSNotificationName name in @[UIDeviceBatteryLevelDidChangeNotification,
+                                          UIDeviceBatteryStateDidChangeNotification]) {
+            [center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                UTMBatterySend();
+            }];
+        }
+    });
+}
+#endif
+
+
 @implementation UTMSpiceIO
 
 @synthesize connectDelegate;
@@ -510,75 +580,6 @@ void UTMPenSendPacket(const void *bytes, size_t length) {
         [port writeData:[NSData dataWithBytes:bytes length:length]];
     }
 }
-
-// UTM fork: iPad battery -> guest (com.utm.battery.0).  Event driven: one
-// 16-byte packet when the port opens and on every iOS battery level / state
-// notification, nothing in between.
-static CSPort *gUTMBatteryPort;
-
-#if TARGET_OS_IPHONE
-#pragma pack(push, 1)
-typedef struct {
-    uint16_t magic;   // 'UB' = 0x4255
-    uint8_t version;  // 1
-    uint8_t state;    // 0 unknown, 1 on battery, 2 charging, 3 full (on charger)
-    uint8_t level;    // 0..100, 255 unknown
-    uint8_t reserved[11];
-} UTMBatteryPacket;
-#pragma pack(pop)
-
-static void UTMBatterySend(void) {
-    CSPort *port = gUTMBatteryPort;
-    if (!port || !port.isOpen) {
-        return;
-    }
-    UIDevice *device = UIDevice.currentDevice;
-    UTMBatteryPacket pkt = {0};
-    pkt.magic = 0x4255;
-    pkt.version = 1;
-    switch (device.batteryState) {
-        case UIDeviceBatteryStateUnplugged: pkt.state = 1; break;
-        case UIDeviceBatteryStateCharging: pkt.state = 2; break;
-        case UIDeviceBatteryStateFull: pkt.state = 3; break;
-        default: pkt.state = 0; break;
-    }
-    float level = device.batteryLevel;
-    pkt.level = level < 0 ? 255 : (uint8_t)lroundf(level * 100.0f);
-    [port writeData:[NSData dataWithBytes:&pkt length:sizeof(pkt)]];
-}
-
-/// The guest service writes one byte when it opens the port ("send me the
-/// current state"); otherwise a VM on the charger at 100 % would never hear
-/// anything, since iOS only notifies on changes.
-@interface UTMBatteryPortDelegate : NSObject <CSPortDelegate>
-@end
-@implementation UTMBatteryPortDelegate
-- (void)port:(CSPort *)port didRecieveData:(NSData *)data {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UTMBatterySend();
-    });
-}
-- (void)portDidDisconect:(CSPort *)port {
-}
-- (void)port:(CSPort *)port didError:(NSString *)error {
-}
-@end
-static UTMBatteryPortDelegate *gUTMBatteryDelegate;
-
-static void UTMBatteryStartObserving(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        UIDevice.currentDevice.batteryMonitoringEnabled = YES;
-        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-        for (NSNotificationName name in @[UIDeviceBatteryLevelDidChangeNotification,
-                                          UIDeviceBatteryStateDidChangeNotification]) {
-            [center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-                UTMBatterySend();
-            }];
-        }
-    });
-}
-#endif
 
 - (void)spiceForwardedPortOpened:(CSConnection *)connection port:(CSPort *)port {
     dispatch_async(dispatch_get_main_queue(), ^{
