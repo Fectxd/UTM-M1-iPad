@@ -1,0 +1,47 @@
+name: Tweak - UTMJetsam (linux cross)
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tweak/utmjetsam
+      - name: Toolchain
+        run: |
+          set -e
+          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld llvm >/dev/null
+          mkdir -p "$HOME/bin" && export PATH="$HOME/bin:$PATH"
+          curl -fL --retry 3 -o "$HOME/bin/ldid" https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
+          chmod +x "$HOME/bin/ldid"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$HOME/sdks"
+          cd "$HOME/sdks" && git sparse-checkout set iPhoneOS16.5.sdk && ls
+      - name: Build and package
+        run: |
+          set -e
+          export PATH="$HOME/bin:$PATH"
+          SDK="$HOME/sdks/iPhoneOS16.5.sdk"
+          cd tweak/utmjetsam
+          CC="clang -isysroot $SDK -fuse-ld=lld -O2 -dynamiclib -Wno-unused-command-line-argument"
+          for a in arm64 arm64e; do
+            $CC -target $a-apple-ios15.0 -o UTMJetsam.$a.dylib UTMJetsam.c
+            $CC -target $a-apple-ios15.0 -fobjc-arc -framework Foundation -o UTMKeys.$a.dylib UTMKeys.m
+          done
+          llvm-lipo -create UTMJetsam.arm64.dylib UTMJetsam.arm64e.dylib -output UTMJetsam.dylib
+          llvm-lipo -create UTMKeys.arm64.dylib UTMKeys.arm64e.dylib -output UTMKeys.dylib
+          ldid -S UTMJetsam.dylib; ldid -S UTMKeys.dylib
+          llvm-lipo -info UTMKeys.dylib
+          V=$(awk '/^Version:/{print $2}' control)
+          D=pkg/var/jb/Library/MobileSubstrate/DynamicLibraries
+          mkdir -p "$D" pkg/DEBIAN
+          cp UTMJetsam.dylib UTMJetsam.plist UTMKeys.dylib UTMKeys.plist "$D/"
+          cp control pkg/DEBIAN/control
+          echo "2.0" > debian-binary
+          (cd pkg/DEBIAN && tar --format ustar --owner=0 --group=0 -czf ../../control.tar.gz .)
+          (cd pkg && tar --format ustar --owner=0 --group=0 --exclude ./DEBIAN -czf ../data.tar.gz ./var)
+          ar rc com.utm.jetsam_${V}_iphoneos-arm64.deb debian-binary control.tar.gz data.tar.gz
+          mkdir -p out && cp *.deb out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: utmjetsam-deb-linux
+          path: tweak/utmjetsam/out
