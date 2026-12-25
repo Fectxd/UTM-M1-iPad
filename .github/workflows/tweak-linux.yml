@@ -23,7 +23,7 @@ jobs:
           export PATH="$HOME/bin:$PATH"
           SDK="$HOME/sdks/iPhoneOS16.5.sdk"
           cd tweak/utmjetsam
-          CC="clang -isysroot $SDK -fuse-ld=$HOME/bin/ld64.lld -O2 -dynamiclib -Wno-unused-command-line-argument"
+          CC="clang -isysroot $SDK -fuse-ld=lld -O2 -dynamiclib -Wno-unused-command-line-argument"
           for a in arm64 arm64e; do
             $CC -target $a-apple-ios15.0 -o UTMJetsam.$a.dylib UTMJetsam.c
             $CC -target $a-apple-ios15.0 -fobjc-arc -framework Foundation -o UTMKeys.$a.dylib UTMKeys.m
