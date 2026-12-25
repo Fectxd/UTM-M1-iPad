@@ -10,9 +10,10 @@ jobs:
       - name: Toolchain
         run: |
           set -e
-          sudo apt-get update -qq && sudo apt-get install -y -qq clang lld llvm >/dev/null
           mkdir -p "$HOME/bin" && export PATH="$HOME/bin:$PATH"
-          curl -fL --retry 3 -o "$HOME/bin/ldid" https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 21 >/dev/null && sudo apt-get install -y -qq lld-21 llvm-21 >/dev/null
+          ln -s /usr/bin/clang-21 $HOME/bin/clang; ln -s /usr/bin/llvm-lipo-21 $HOME/bin/llvm-lipo; ln -s /usr/bin/ld64.lld-21 $HOME/bin/ld64.lld; clang --version | head -1
+                    curl -fL --retry 3 -o "$HOME/bin/ldid" https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64
           chmod +x "$HOME/bin/ldid"
           git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$HOME/sdks"
           cd "$HOME/sdks" && git sparse-checkout set iPhoneOS16.5.sdk && ls
@@ -22,7 +23,7 @@ jobs:
           export PATH="$HOME/bin:$PATH"
           SDK="$HOME/sdks/iPhoneOS16.5.sdk"
           cd tweak/utmjetsam
-          CC="clang -isysroot $SDK -fuse-ld=lld -O2 -dynamiclib -Wno-unused-command-line-argument"
+          CC="clang -isysroot $SDK -fuse-ld=$HOME/bin/ld64.lld -O2 -dynamiclib -Wno-unused-command-line-argument"
           for a in arm64 arm64e; do
             $CC -target $a-apple-ios15.0 -o UTMJetsam.$a.dylib UTMJetsam.c
             $CC -target $a-apple-ios15.0 -fobjc-arc -framework Foundation -o UTMKeys.$a.dylib UTMKeys.m
