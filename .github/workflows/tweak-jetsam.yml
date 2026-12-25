@@ -6,7 +6,11 @@ on:
   workflow_dispatch:
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,5 +49,5 @@ jobs:
           mkdir -p out && cp *.deb out/
       - uses: actions/upload-artifact@v4
         with:
-          name: utmjetsam-deb
+          name: utmjetsam-deb-${{ matrix.runner }}
           path: tweak/utmjetsam/out
