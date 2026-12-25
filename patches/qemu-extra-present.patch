@@ -1,0 +1,156 @@
+diff --git a/include/ui/spice-display.h b/include/ui/spice-display.h
+index 965e248..07bfb0e 100644
+--- a/include/ui/spice-display.h
++++ b/include/ui/spice-display.h
+@@ -154,6 +154,18 @@ struct SimpleSpiceDisplay {
+     bool scanout_last_y0top;
+ #if defined(CONFIG_METAL)
+     SpiceDisplayMetalContext metal_context;
++    /* UTM fork: asynchronous present.  The guest is not blocked while the
++     * display copies a frame; flushes that arrive meanwhile are merged into
++     * one pending rect and copied (from the newest scanout) once the client
++     * is done.  All fields are protected by metal_lock. */
++    QemuMutex metal_lock;
++    QEMUBH *metal_done_bh;
++    bool metal_busy;          /* blit or client draw in flight */
++    bool metal_dirty;         /* flushes arrived while busy */
++    uint32_t metal_dx0, metal_dy0, metal_dx1, metal_dy1;
++    bool metal_sync;          /* UTM_SPICE_SYNC=1: old blocking behaviour */
++    uint64_t metal_frames, metal_merged;
++    int64_t metal_busy_since; /* QEMU_CLOCK_REALTIME ms */
+ #endif
+ #endif
+ #if defined(CONFIG_EGL)
+diff --git a/ui/spice-display.c b/ui/spice-display.c
+index d73fbf5..7183135 100644
+--- a/ui/spice-display.c
++++ b/ui/spice-display.c
+@@ -653,6 +653,14 @@ static void interface_async_complete(QXLInstance *sin, uint64_t cookie_token)
+     case QXL_COOKIE_TYPE_GL_DRAW_DONE:
+     {
+         SimpleSpiceDisplay *ssd = container_of(sin, SimpleSpiceDisplay, qxl);
++#if defined(CONFIG_METAL)
++        /* only the asynchronous Metal path fills in u.gl_draw.qxl and does
++         * not hold a gl block: it continues with any merged flushes */
++        if (cookie->u.gl_draw.qxl && !ssd->metal_sync) {
++            qemu_bh_schedule(ssd->metal_done_bh);
++            break;
++        }
++#endif
+         qemu_bh_schedule(ssd->gl_unblock_bh);
+         break;
+     }
+@@ -1104,6 +1112,47 @@ static void spice_iosurface_blit_completion(void *data)
+                             (uintptr_t)cookie);
+ }
+ 
++static void spice_metal_start_blit(SimpleSpiceDisplay *ssd,
++                                   uint32_t x, uint32_t y, uint32_t w, uint32_t h)
++{
++    QXLCookie *cookie = qxl_cookie_new(QXL_COOKIE_TYPE_GL_DRAW_DONE, 0);
++
++    cookie->u.gl_draw.qxl = &ssd->qxl;
++    cookie->u.gl_draw.x = x;
++    cookie->u.gl_draw.y = y;
++    cookie->u.gl_draw.w = w;
++    cookie->u.gl_draw.h = h;
++    qemu_spice_display_metal_draw_frame(ssd->metal_context,
++                                        x, y, w, h,
++                                        spice_iosurface_blit_completion,
++                                        cookie);
++}
++
++/* main loop: the client finished the previous frame */
++static void spice_metal_done_bh(void *opaque)
++{
++    SimpleSpiceDisplay *ssd = opaque;
++    uint32_t x = 0, y = 0, w = 0, h = 0;
++    bool again = false;
++
++    qemu_mutex_lock(&ssd->metal_lock);
++    if (ssd->metal_dirty && ssd->metal_context && ssd->iosurface &&
++        qemu_spice_display_metal_has_scanout(ssd->metal_context)) {
++        x = ssd->metal_dx0;
++        y = ssd->metal_dy0;
++        w = ssd->metal_dx1 - ssd->metal_dx0;
++        h = ssd->metal_dy1 - ssd->metal_dy0;
++        again = true;
++    }
++    ssd->metal_dirty = false;
++    ssd->metal_busy = again;
++    ssd->metal_busy_since = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    qemu_mutex_unlock(&ssd->metal_lock);
++    if (again) {
++        spice_metal_start_blit(ssd, x, y, w, h);
++    }
++}
++
+ static bool spice_iosurface_blit_metal(SimpleSpiceDisplay *ssd,
+                                        uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+ {
+@@ -1118,6 +1167,51 @@ static bool spice_iosurface_blit_metal(SimpleSpiceDisplay *ssd,
+         return false;
+     }
+ 
++    if (!ssd->metal_sync) {
++        bool busy;
++
++        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++
++        qemu_mutex_lock(&ssd->metal_lock);
++        busy = ssd->metal_busy;
++        if (busy && now - ssd->metal_busy_since > 1000) {
++            /* the client never answered (disconnect?): do not freeze */
++            warn_report("utm-present: no gl-draw-done within one second, resending");
++            busy = false;
++            ssd->metal_dirty = false;
++        }
++        ssd->metal_frames++;
++        if (busy) {
++            /* merge: the pending copy reads the newest scanout anyway */
++            if (!ssd->metal_dirty) {
++                ssd->metal_dx0 = x;
++                ssd->metal_dy0 = y;
++                ssd->metal_dx1 = x + w;
++                ssd->metal_dy1 = y + h;
++            } else {
++                ssd->metal_dx0 = MIN(ssd->metal_dx0, x);
++                ssd->metal_dy0 = MIN(ssd->metal_dy0, y);
++                ssd->metal_dx1 = MAX(ssd->metal_dx1, x + w);
++                ssd->metal_dy1 = MAX(ssd->metal_dy1, y + h);
++            }
++            ssd->metal_dirty = true;
++            ssd->metal_merged++;
++        } else {
++            ssd->metal_busy = true;
++            ssd->metal_busy_since = now;
++        }
++        if ((ssd->metal_frames & 1023) == 0) {
++            info_report("utm-present: %" PRIu64 " flushes, %" PRIu64
++                        " merged while the display was busy",
++                        ssd->metal_frames, ssd->metal_merged);
++        }
++        qemu_mutex_unlock(&ssd->metal_lock);
++        if (!busy) {
++            spice_metal_start_blit(ssd, x, y, w, h);
++        }
++        return true;
++    }
++
+     cookie = qxl_cookie_new(QXL_COOKIE_TYPE_GL_DRAW_DONE, 0);
+     cookie->u.gl_draw.qxl = &ssd->qxl;
+     cookie->u.gl_draw.x = x;
+@@ -1689,6 +1783,13 @@ static void qemu_spice_display_init_one(QemuConsole *con)
+         ssd->dcl.ops = &display_listener_gl_ops;
+         ssd->dgc.ops = &gl_ctx_ops;
+         ssd->gl_unblock_bh = qemu_bh_new(qemu_spice_gl_unblock_bh, ssd);
++#if defined(CONFIG_METAL)
++        qemu_mutex_init(&ssd->metal_lock);
++        ssd->metal_done_bh = qemu_bh_new(spice_metal_done_bh, ssd);
++        ssd->metal_sync = g_strcmp0(g_getenv("UTM_SPICE_SYNC"), "1") == 0;
++        info_report("utm-present: %s", ssd->metal_sync ? "synchronous (UTM_SPICE_SYNC=1)"
++                                                       : "asynchronous");
++#endif
+         ssd->gl_unblock_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                              qemu_spice_gl_block_timer, ssd);
+         ssd->gls = qemu_gl_init_shader();
