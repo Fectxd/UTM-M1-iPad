@@ -1456,3 +1456,73 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +    }
 +  }
 +}
+--- a/src/dxmt/dxmt_command_queue.hpp	2026-12-25 16:13:30.949541464 +0800
++++ b/src/dxmt/dxmt_command_queue.hpp	2026-12-25 16:13:30.978359563 +0800
+@@ -259,6 +259,7 @@
+ 
+   void
+   PresentBoundary() {
++    utmFrameTick(statistics.at(frame_count));
+     statistics.compute(frame_count);
+     frame_count++;
+     statistics.at(frame_count).reset();
+@@ -272,6 +273,40 @@
+     statistics.at(frame_count).latency = max_latency_;
+   }
+ 
++  /* UTM fork (utm-ft): one log line per second with frame timing */
++  clock::time_point utm_ft_t0_ = clock::now();
++  uint32_t utm_ft_frames_ = 0, utm_ft_cmdbufs_ = 0, utm_ft_syncs_ = 0;
++  clock::duration utm_ft_sync_{}, utm_ft_commit_{}, utm_ft_enc_{}, utm_ft_pres_{}, utm_ft_max_{};
++  clock::time_point utm_ft_last_ = clock::now();
++  std::atomic<uint64_t> utm_ft_gpu_ns_{0};
++  std::atomic<uint32_t> utm_ft_chunks_{0};
++  void utmFrameTick(const FrameStatistics &f) {
++    auto now = clock::now();
++    auto dt = now - utm_ft_last_;
++    utm_ft_last_ = now;
++    if (dt > utm_ft_max_) utm_ft_max_ = dt;
++    utm_ft_frames_++;
++    utm_ft_cmdbufs_ += f.command_buffer_count;
++    utm_ft_syncs_ += f.sync_count;
++    utm_ft_sync_ += f.sync_interval;
++    utm_ft_commit_ += f.commit_interval;
++    utm_ft_enc_ += f.encode_prepare_interval + f.encode_flush_interval;
++    utm_ft_pres_ += f.present_latency_interval;
++    auto el = now - utm_ft_t0_;
++    if (el < std::chrono::seconds(1)) return;
++    auto ms = [](clock::duration d) { return (double)std::chrono::duration_cast<std::chrono::microseconds>(d).count() / 1000.0; };
++    double n = utm_ft_frames_;
++    double secs = ms(el) / 1000.0;
++    WARN("utm-ft: fps=", (int)(n / secs + 0.5), " frame_avg_ms=", ms(el) / n, " frame_max_ms=", ms(utm_ft_max_),
++         " cmdbuf/f=", utm_ft_cmdbufs_ / n, " sync/f=", utm_ft_syncs_ / n, " sync_ms/f=", ms(utm_ft_sync_) / n,
++         " chunkfull_ms/f=", ms(utm_ft_commit_) / n, " encode_ms/f=", ms(utm_ft_enc_) / n,
++         " latwait_ms/f=", ms(utm_ft_pres_) / n, " gpuwait_ms/s=", (double)utm_ft_gpu_ns_.exchange(0) / 1e6 / secs,
++         " chunks/s=", (int)(utm_ft_chunks_.exchange(0) / secs), " maxlat=", max_latency_);
++    utm_ft_t0_ = now;
++    utm_ft_frames_ = utm_ft_cmdbufs_ = utm_ft_syncs_ = 0;
++    utm_ft_sync_ = utm_ft_commit_ = utm_ft_enc_ = utm_ft_pres_ = utm_ft_max_ = {};
++  }
++
+   uint32_t GetMaxLatency() { return max_latency_; }
+ 
+   void SetMaxLatency(uint32_t value) { max_latency_ = value; };
+--- a/src/dxmt/dxmt_command_queue.cpp	2026-12-25 16:13:30.949541464 +0800
++++ b/src/dxmt/dxmt_command_queue.cpp	2026-12-25 16:13:30.979581443 +0800
+@@ -194,8 +194,14 @@
+     if (stopped.load())
+       break;
+     auto &chunk = chunks[internal_seq % kCommandChunkCount];
+-    if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
+-      chunk.attached_cmdbuf.waitUntilCompleted();
++    {
++      auto w0 = clock::now();
++      if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
++        chunk.attached_cmdbuf.waitUntilCompleted();
++      }
++      utm_ft_gpu_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - w0).count(),
++                               std::memory_order_relaxed);
++      utm_ft_chunks_.fetch_add(1, std::memory_order_relaxed);
+     }
+     if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
+       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
