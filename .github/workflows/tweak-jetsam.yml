@@ -40,8 +40,8 @@ jobs:
           echo "2.0" > debian-binary
           (cd pkg/DEBIAN && COPYFILE_DISABLE=1 tar --format ustar -czf ../../control.tar.gz .)
           (cd pkg && COPYFILE_DISABLE=1 tar --format ustar --exclude ./DEBIAN -czf ../data.tar.gz ./var)
-          rm -f com.utm.jetsam_0.4.1_iphoneos-arm64.deb
-          ar rc com.utm.jetsam_0.4.1_iphoneos-arm64.deb debian-binary control.tar.gz data.tar.gz
+          rm -f com.utm.jetsam_0.5.0_iphoneos-arm64.deb
+          ar rc com.utm.jetsam_0.5.0_iphoneos-arm64.deb debian-binary control.tar.gz data.tar.gz
           mkdir -p out && cp *.deb out/
       - uses: actions/upload-artifact@v4
         with:

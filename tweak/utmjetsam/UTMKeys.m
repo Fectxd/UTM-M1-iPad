@@ -98,8 +98,8 @@ static void apply(void) {
         }
         n++;
     }
-    os_log(gLog, "UTMKeys: %{public}s on %lu service(s)", gCapturePid ? "capturing for UTM" : "restored",
-           (unsigned long)n);
+    os_log(gLog, "UTMKeys[%{public}s]: %{public}s on %lu service(s)", getprogname(),
+           gCapturePid ? "capturing for UTM" : "restored", (unsigned long)n);
 }
 
 static void hooked_setRegs(id self, SEL _cmd, NSArray *regs) {
@@ -174,6 +174,12 @@ static void hooked_setRules(id self, SEL _cmd, NSArray *rules) {
     orig_setRules(self, _cmd, gCapturePid ? @[] : rules);
 }
 
+/* SpringBoard decides (it sees keyboard focus) and broadcasts the decision
+ * on com.utm.keys.state; the other processes that register system key
+ * commands with backboardd (Spotlight claims Cmd-Space itself) follow it. */
+static BOOL gIsDecider;
+static int gStateToken = -1;
+
 static void setCapture(pid_t pid) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (pid == gCapturePid) {
@@ -182,6 +188,13 @@ static void setCapture(pid_t pid) {
         gCapturePid = pid;
         watchExit(pid);
         apply();
+        if (gIsDecider) {
+            if (gStateToken < 0) {
+                notify_register_check("com.utm.keys.state", &gStateToken);
+            }
+            notify_set_state(gStateToken, (uint64_t)pid);
+            notify_post("com.utm.keys.state");
+        }
     });
 }
 
@@ -261,10 +274,25 @@ __attribute__((constructor)) static void utm_keys_init(void) {
     }
 
     int token = 0;
+    gIsDecider = objc_getClass("SBWorkspaceKeyboardFocusController") != Nil;
+    if (!gIsDecider) {
+        int stateToken = 0;
+        notify_register_dispatch("com.utm.keys.state", &stateToken, dispatch_get_main_queue(), ^(int t) {
+            uint64_t state = 0;
+            notify_get_state(t, &state);
+            setCapture((pid_t)state);
+        });
+        /* pick up the current decision when this process starts mid-capture */
+        uint64_t now = 0;
+        notify_get_state(stateToken, &now);
+        if (now) {
+            setCapture((pid_t)now);
+        }
+    }
     notify_register_dispatch("com.utm.keys.capture", &token, dispatch_get_main_queue(), ^(int t) {
         uint64_t state = 0;
         notify_get_state(t, &state);
         setCapture((pid_t)state);
     });
-    os_log(gLog, "UTMKeys: hooked setKeyCommandsRegistrations: in SpringBoard pid %d", getpid());
+    os_log(gLog, "UTMKeys: hooked setKeyCommandsRegistrations: in %{public}s pid %d", getprogname(), getpid());
 }

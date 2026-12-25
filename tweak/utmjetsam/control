@@ -1,6 +1,6 @@
 Package: com.utm.jetsam
 Name: UTMJetsam
-Version: 0.4.1
+Version: 0.5.0
 Architecture: iphoneos-arm64
 Description: Keeps RunningBoard from applying a fatal jetsam memory limit to UTM (M1 iPad fork). Only affects processes inside UTM.app. Also passes all hardware-keyboard shortcuts (Cmd-Space, Cmd-Tab, Globe) to UTM while it is in the foreground.
 Maintainer: UTM-M1-iPad
