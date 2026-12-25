@@ -87,6 +87,16 @@ static void apply(void) {
         id service = services[i];
         NSDictionary *st = states[i];
         NSArray *regs = st[@"regs"], *rules = st[@"rules"], *deferring = st[@"deferring"];
+        if (gCapturePid) {
+            /* debug 0.5.1: what this service had registered, to see whether Cmd-Space is in it */
+            NSString *d = [NSString stringWithFormat:@"regs=%lu rules=%lu defer=%lu %@ | %@", (unsigned long)regs.count,
+                                                     (unsigned long)rules.count, (unsigned long)deferring.count,
+                                                     regs ?: @[], rules ?: @[]];
+            for (NSUInteger o = 0; o < d.length && o < 6000; o += 900) {
+                os_log(gLog, "UTMKeys[%{public}s] dump: %{public}@", getprogname(),
+                       [d substringWithRange:NSMakeRange(o, MIN((NSUInteger)900, d.length - o))]);
+            }
+        }
         if (regs && orig_setRegs) {
             orig_setRegs(service, @selector(setKeyCommandsRegistrations:), gCapturePid ? @[] : regs);
         }
@@ -231,6 +241,15 @@ static void hooked_setPolicy(id self, SEL _cmd, id policy) {
         last = pid;
         id target = [policy respondsToSelector:@selector(keyboardFocusTarget)] ? [policy keyboardFocusTarget] : nil;
         os_log(gLog, "UTMKeys: keyboard focus -> pid %d (%{public}@)", pid, [target description] ?: @"nil");
+    }
+    if (pid > 0 && gCapturePid && !isUTM(pid)) {
+        /* debug 0.5.1: who moved focus away from UTM while we were capturing (Spotlight?) */
+        NSArray *bt = [NSThread callStackSymbols];
+        NSString *j = [[bt subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)40, bt.count))] componentsJoinedByString:@"\n"];
+        for (NSUInteger o = 0; o < j.length; o += 900) {
+            os_log(gLog, "UTMKeys: focus stolen bt: %{public}@",
+                   [j substringWithRange:NSMakeRange(o, MIN((NSUInteger)900, j.length - o))]);
+        }
     }
     if (pid <= 0) {
         return; /* transient "no target" while focus moves: keep the state */
