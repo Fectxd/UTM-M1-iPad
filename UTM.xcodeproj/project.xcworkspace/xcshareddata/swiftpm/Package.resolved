@@ -13,10 +13,10 @@
     {
       "identity" : "cocoaspice",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/utmapp/CocoaSpice.git",
+      "location" : "https://github.com/Fectxd/CocoaSpice.git",
       "state" : {
-        "branch" : "main",
-        "revision" : "e239fab0828ebafc3a5a973fa84039400d7ac703"
+        "branch" : "utm-ios",
+        "revision" : "eb0462d1d2cd55a63939fde47e9b519dbc8c6309"
       }
     },
     {
