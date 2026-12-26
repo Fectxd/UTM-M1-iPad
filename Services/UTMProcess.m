@@ -58,7 +58,10 @@ static void *startProcess(void *args) {
     setenv("TMPDIR", NSFileManager.defaultManager.temporaryDirectory.path.UTF8String, 1);
     /* UTM fork: Settings > FPS Limit also paces the guest's D3D presents
      * (DXMT reads UTM_FPS_LIMIT), not only UTM's own display refresh */
-    NSInteger fpsLimit = [NSUserDefaults.standardUserDefaults integerForKey:@"QEMURendererFPSLimit"];
+    /* only when "Limit Windows Too" is on: pacing the guest saves battery but
+     * holds its GPU queue, which makes a game's frame rate less even */
+    NSInteger fpsLimit = [NSUserDefaults.standardUserDefaults boolForKey:@"QEMUGuestFPSLimit"]
+        ? [NSUserDefaults.standardUserDefaults integerForKey:@"QEMURendererFPSLimit"] : 0;
     setenv("UTM_FPS_LIMIT", [NSString stringWithFormat:@"%ld", (long)MAX(fpsLimit, 0)].UTF8String, 1);
     /* UTM fork: Neptune's host profiler (per-ring busy/idle time and per-D3D-call
      * cost every 10 s in the debug log), for finding where frame time goes */

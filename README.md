@@ -93,7 +93,8 @@ Builds newer than the latest release come from GitHub Actions and are experiment
   (fork of [CocoaSpice](https://github.com/Fectxd/CocoaSpice), branch `utm-ios`).
 - **MetalFX upscaling:** with *Retina Mode* off, render Windows at a lower resolution and upscale with
   MetalFX (display settings).
-- **FPS limit for the guest:** *Settings → UTM → FPS Limit* also paces Windows (saves battery).
+- **FPS limit for the guest:** with *Settings → UTM → Limit Windows Too* on, *FPS Limit* also paces
+  Windows (saves battery; the frame rate can become less even). Off by default.
 - **Measurements:** per-second frame timing (`utm-ft`), Neptune's host profiler, zero-copy buffer
   counters (`utm-zc`) in `debug.log`.
 
@@ -228,7 +229,8 @@ UTM 原版的 3D 方案（QEMU virtio-gpu + virglrenderer **Neptune** + **DXMT**
 - **每帧少一次全屏拷贝**：直接显示共享画面
   （[CocoaSpice](https://github.com/Fectxd/CocoaSpice) 分支 `utm-ios`）。
 - **MetalFX 放大**：关掉 *Retina 模式*后，Windows 用较低分辨率渲染，再用 MetalFX 放大（显示设置里）。
-- **Windows 帧率上限**：*设置 → UTM → FPS Limit* 同时限制 Windows 的帧率，省电。
+- **Windows 帧率上限**：打开*设置 → UTM → 同时限制 Windows 帧率*后，*FPS Limit* 也会限制 Windows，
+  更省电，但帧率可能不太平稳。默认关闭。
 - **测量工具**：`debug.log` 里有每秒的帧时间统计（`utm-ft`）、Neptune 宿主分析器、
   零拷贝缓冲区计数（`utm-zc`）。
 
