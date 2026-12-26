@@ -1457,7 +1457,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +  }
 +}
 --- a/src/dxmt/dxmt_command_queue.hpp	2026-12-25 16:13:30.949541464 +0800
-+++ b/src/dxmt/dxmt_command_queue.hpp	2026-12-26 17:39:49.313969793 +0800
++++ b/src/dxmt/dxmt_command_queue.hpp	2026-12-27 02:02:26.974800059 +0800
 @@ -34,6 +34,8 @@
  #include "thread.hpp"
  #include "util_cpu_fence.hpp"
@@ -1475,7 +1475,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
      statistics.compute(frame_count);
      frame_count++;
      statistics.at(frame_count).reset();
-@@ -272,6 +275,74 @@
+@@ -272,6 +275,76 @@
      statistics.at(frame_count).latency = max_latency_;
    }
  
@@ -1516,6 +1516,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +  clock::duration utm_ft_sync_{};
 +  uint64_t utm_ft_frame_last_ = 0;
 +  std::atomic<uint64_t> utm_ft_gpu_ns_{0};
++  std::atomic<uint64_t> utm_ft_gpu_exec_ns_{0};
 +  std::atomic<uint64_t> utm_ft_enc_ns_{0};
 +  std::atomic<uint32_t> utm_ft_chunks_{0};
 +  void utmFtTick(const FrameStatistics &f, clock::duration chunk_full_wait) {
@@ -1539,6 +1540,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +         " presents=", (int)((frame_count - utm_ft_frame_last_) / secs),
 +         " | ms/s: encode=", (double)utm_ft_enc_ns_.exchange(0) / 1e6 / secs,
 +         " gpuwait=", (double)utm_ft_gpu_ns_.exchange(0) / 1e6 / secs,
++         " gpu_exec=", (double)utm_ft_gpu_exec_ns_.exchange(0) / 1e6 / secs,
 +         " cpu_sync=", ms(utm_ft_sync_) / secs, " (", (int)(utm_ft_syncs_ / secs), "x)",
 +         " queue_full=", ms(utm_ft_commit_) / secs);
 +    utm_ft_t0_ = now;
@@ -1551,7 +1553,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
  
    void SetMaxLatency(uint32_t value) { max_latency_ = value; };
 --- a/src/dxmt/dxmt_command_queue.cpp	2026-12-25 16:13:30.949541464 +0800
-+++ b/src/dxmt/dxmt_command_queue.cpp	2026-12-26 17:39:49.314406153 +0800
++++ b/src/dxmt/dxmt_command_queue.cpp	2026-12-27 02:02:26.973426004 +0800
 @@ -109,6 +109,7 @@
    chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
    auto t1 = clock::now();
@@ -1574,7 +1576,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
    cmdbuf.commit();
  
    ready_for_commit.fetch_add(1, std::memory_order_release);
-@@ -194,8 +200,14 @@
+@@ -194,8 +200,21 @@
      if (stopped.load())
        break;
      auto &chunk = chunks[internal_seq % kCommandChunkCount];
@@ -1588,6 +1590,13 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +      utm_ft_gpu_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - w0).count(),
 +                               std::memory_order_relaxed);
 +      utm_ft_chunks_.fetch_add(1, std::memory_order_relaxed);
++      /* time the GPU actually executed this command buffer, as opposed to the
++       * wait above, which also covers waits for events (other contexts, the
++       * guest) before the GPU could start */
++      uint64_t g0 = MTLCommandBuffer_property(chunk.attached_cmdbuf.handle, WMTCommandBufferPropertyGPUStartTime);
++      uint64_t g1 = MTLCommandBuffer_property(chunk.attached_cmdbuf.handle, WMTCommandBufferPropertyGPUEndTime);
++      if (g1 > g0 && g1 - g0 < 1000000000ull)
++        utm_ft_gpu_exec_ns_.fetch_add(g1 - g0, std::memory_order_relaxed);
      }
      if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
        ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
