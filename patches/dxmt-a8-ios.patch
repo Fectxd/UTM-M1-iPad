@@ -1457,19 +1457,54 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +  }
 +}
 --- a/src/dxmt/dxmt_command_queue.hpp	2026-12-25 16:13:30.949541464 +0800
-+++ b/src/dxmt/dxmt_command_queue.hpp	2026-12-25 16:13:30.978359563 +0800
-@@ -259,6 +259,7 @@
++++ b/src/dxmt/dxmt_command_queue.hpp	2026-12-26 15:33:49.387945492 +0800
+@@ -34,6 +34,8 @@
+ #include "thread.hpp"
+ #include "util_cpu_fence.hpp"
+ #include <atomic>
++#include <cstdlib>
++#include <thread>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -259,6 +261,8 @@
  
    void
    PresentBoundary() {
 +    utmFrameTick(statistics.at(frame_count));
++    utmPace();
      statistics.compute(frame_count);
      frame_count++;
      statistics.at(frame_count).reset();
-@@ -272,6 +273,40 @@
+@@ -272,6 +276,65 @@
      statistics.at(frame_count).latency = max_latency_;
    }
  
++  /* UTM fork (utm-pace): Settings > FPS Limit (UTM_FPS_LIMIT) also paces
++   * the guest's presents, so a game does not render frames the display
++   * never shows -- the main battery saving on an iPad. */
++  clock::time_point utm_pace_next_{};
++  void utmPace() {
++    static const int limit = [] {
++      const char *v = getenv("UTM_FPS_LIMIT");
++      int l = v ? atoi(v) : 0;
++      if (l > 0)
++        WARN("utm-pace: limiting presents to ", l, " fps");
++      return l > 0 && l <= 240 ? l : 0;
++    }();
++    if (!limit)
++      return;
++    const auto interval = std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(1000000000ll / limit));
++    auto now = clock::now();
++    if (utm_pace_next_ > now) {
++      std::this_thread::sleep_until(utm_pace_next_);
++      now = utm_pace_next_;
++    } else if (now - utm_pace_next_ > interval) {
++      now = clock::now(); /* fell behind (slow frame): do not try to catch up */
++    }
++    utm_pace_next_ = now + interval;
++  }
++
 +  /* UTM fork (utm-ft): one log line per second with frame timing */
 +  clock::time_point utm_ft_t0_ = clock::now();
 +  uint32_t utm_ft_frames_ = 0, utm_ft_cmdbufs_ = 0, utm_ft_syncs_ = 0;

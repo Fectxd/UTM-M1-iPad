@@ -56,6 +56,10 @@ static void *startProcess(void *args) {
     }
     envp[envc] = NULL;
     setenv("TMPDIR", NSFileManager.defaultManager.temporaryDirectory.path.UTF8String, 1);
+    /* UTM fork: Settings > FPS Limit also paces the guest's D3D presents
+     * (DXMT reads UTM_FPS_LIMIT), not only UTM's own display refresh */
+    NSInteger fpsLimit = [NSUserDefaults.standardUserDefaults integerForKey:@"QEMURendererFPSLimit"];
+    setenv("UTM_FPS_LIMIT", [NSString stringWithFormat:@"%ld", (long)MAX(fpsLimit, 0)].UTF8String, 1);
     
     const char *currentDirectoryPath = self.currentDirectoryUrl.path.UTF8String;
     if (currentDirectoryPath) {
