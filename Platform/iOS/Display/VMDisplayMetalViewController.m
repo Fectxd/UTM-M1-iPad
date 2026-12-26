@@ -506,10 +506,25 @@ static void UTMKeysCapture(BOOL on) {
 
 - (void)requestResolutionChangeToSize:(CGSize)size {
     self.debounceResize = [self debounce:kResizeDebounceSecs context:self.debounceResize action:^{
-        UTMLog(@"DISPLAY: requesting resolution (%f, %f)", size.width, size.height);
-        CGSize newSize = [self convertSizeToNative:size];
-        CGRect bounds = CGRectMake(0, 0, newSize.width, newSize.height);
         self.debounceResize = nil;
+        // UTM fork: a resize asked for during an iPadOS transition (app
+        // switcher, Control Center, Notification Center) carries the shrunken
+        // size the view had mid-animation.  Sent to the guest, it changes the
+        // Windows resolution under a running fullscreen game (white screen).
+        // So decide when the debounce fires: only while UTM is active (enterLive
+        // asks again on return), from the size the view has now, and not when
+        // the guest already has it.
+        if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+            UTMLog(@"DISPLAY: resolution request (%f, %f) dropped, app not active", size.width, size.height);
+            return;
+        }
+        CGSize current = self.displayAreaSize;
+        CGSize newSize = [self convertSizeToNative:current];
+        if (CGSizeEqualToSize(newSize, self.vmDisplay.displaySize)) {
+            return;
+        }
+        UTMLog(@"DISPLAY: requesting resolution (%f, %f) (asked %f, %f)", current.width, current.height, size.width, size.height);
+        CGRect bounds = CGRectMake(0, 0, newSize.width, newSize.height);
 #if defined(TARGET_OS_VISION) && TARGET_OS_VISION
         self.cancelResize = [self debounce:kResizeTimeoutSecs context:self.cancelResize action:^{
             self.cancelResize = nil;
