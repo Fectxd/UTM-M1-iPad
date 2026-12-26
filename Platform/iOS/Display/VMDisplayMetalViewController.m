@@ -124,7 +124,7 @@ static void UTMKeysCapture(BOOL on) {
     [self.renderer changeUpscaler:self.delegate.qemuDisplayUpscaler
                        downscaler:self.delegate.qemuDisplayDownscaler];
     // UTM fork: MetalFX upscaling (display settings, only with Retina Mode off)
-    if ([self.delegate respondsToSelector:@selector(qemuDisplayIsMetalFXUpscaling)]) {
+    if ([(id)self.delegate respondsToSelector:@selector(qemuDisplayIsMetalFXUpscaling)]) {
         self.renderer.metalFXUpscaling = self.delegate.qemuDisplayIsMetalFXUpscaling;
     }
     
