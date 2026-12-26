@@ -41,6 +41,10 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
     /// If true, use the true (retina) resolution of the display. Otherwise, use the percieved resolution.
     var isNativeResolution: Bool = false
     
+    /// UTM fork: upscale with MetalFX instead of the sampler when the guest renders below the
+    /// screen's native resolution (Retina Mode off).
+    var isMetalFXUpscaling: Bool = false
+    
     let id = UUID()
     
     enum CodingKeys: String, CodingKey {
@@ -50,6 +54,7 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
         case upscalingFilter = "UpscalingFilter"
         case downscalingFilter = "DownscalingFilter"
         case isNativeResolution = "NativeResolution"
+        case isMetalFXUpscaling = "MetalFXUpscaling"
     }
     
     init() {
@@ -63,6 +68,7 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
         upscalingFilter = try values.decode(QEMUScaler.self, forKey: .upscalingFilter)
         downscalingFilter = try values.decode(QEMUScaler.self, forKey: .downscalingFilter)
         isNativeResolution = try values.decode(Bool.self, forKey: .isNativeResolution)
+        isMetalFXUpscaling = try values.decodeIfPresent(Bool.self, forKey: .isMetalFXUpscaling) ?? false
     }
     
     func encode(to encoder: Encoder) throws {
@@ -73,6 +79,7 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
         try container.encode(upscalingFilter, forKey: .upscalingFilter)
         try container.encode(downscalingFilter, forKey: .downscalingFilter)
         try container.encode(isNativeResolution, forKey: .isNativeResolution)
+        try container.encode(isMetalFXUpscaling, forKey: .isMetalFXUpscaling)
     }
 }
 

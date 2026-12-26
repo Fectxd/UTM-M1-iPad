@@ -53,6 +53,13 @@ struct VMConfigDisplayView: View {
                     Toggle(isOn: $config.isNativeResolution, label: {
                         Text("Retina Mode")
                     })
+                    if !config.isNativeResolution {
+                        Toggle(isOn: $config.isMetalFXUpscaling, label: {
+                            Text("MetalFX Upscaling")
+                        })
+                        Text("Renders the guest at a lower resolution and enlarges it with MetalFX, which keeps it sharper than the upscaling filter. Needs iOS 16 or macOS 13.")
+                            .font(.footnote)
+                    }
                 }
             }
         }.disableAutocorrection(true)

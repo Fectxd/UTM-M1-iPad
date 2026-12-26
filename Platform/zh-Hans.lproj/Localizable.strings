@@ -3012,3 +3012,7 @@ VMWizardOSMacView */
 /* No comment provided by engineer. */
 "Zoom" = "缩放";
 
+
+/* UTM fork: MetalFX upscaling */
+"MetalFX Upscaling" = "MetalFX 放大";
+"Renders the guest at a lower resolution and enlarges it with MetalFX, which keeps it sharper than the upscaling filter. Needs iOS 16 or macOS 13." = "虚拟机以较低分辨率渲染，再用 MetalFX 放大到屏幕，比普通放大过滤更清晰。需要 iOS 16 或 macOS 13。";

@@ -52,6 +52,11 @@ struct VMDisplayHostedView: UIViewControllerRepresentable {
             vmConfig.displays[device.configIndex].isNativeResolution
         }
         
+        @MainActor var qemuDisplayIsMetalFXUpscaling: Bool {
+            let display = vmConfig.displays[device.configIndex]
+            return display.isMetalFXUpscaling && !display.isNativeResolution
+        }
+        
         @MainActor var qemuHasClipboardSharing: Bool {
             vmConfig.sharing.hasClipboardSharing
         }
