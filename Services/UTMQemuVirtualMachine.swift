@@ -1281,6 +1281,10 @@ extension UTMQemuVirtualMachine {
             // towards the current headroom over ~10 minutes, so it follows a
             // lasting change (other apps opened, guest ballooned down).
             let lowWater = 1500 * mb + 512 * mb
+            // UTM fork: shrink the guest only below this much iOS headroom, give
+            // memory back above growAbove (a gap, so the two never alternate)
+            let shrinkBelow = lowWater + 512 * mb
+            let growAbove = lowWater + 1280 * mb
             let quietMargin = 512 * mb
             var baseline: Int64 = 0
             var lastBaselineNs = DispatchTime.now().uptimeNanoseconds
@@ -1353,9 +1357,18 @@ extension UTMQemuVirtualMachine {
                             let guestMinimum = used + (emergency ? 384 * mb : keepAvailable)
                             if emergency && available > 640 * mb {
                                 next = max(1024 * mb, guestMinimum, target - min(available - 384 * mb, 512 * mb))
-                            } else if available > keepAvailable + 256 * mb {
+                            } else if available > keepAvailable + 256 * mb && hostAvailable < shrinkBelow {
+                                // UTM fork: only take memory from Windows when iOS is
+                                // actually short of it.  Windows counts its file cache as
+                                // available, so squeezing a guest just because it has
+                                // "available" memory evicts the game's freshly loaded
+                                // assets and halves its frame rate for the rest of the
+                                // session (dx/3D benchmarks, second run onwards).
                                 next = max(floor, guestMinimum, target - min(available - keepAvailable, 512 * mb))
                             } else if available < keepAvailable / 2 {
+                                next = min(total, target + 512 * mb)
+                            } else if hostAvailable > growAbove && target < total {
+                                // iOS has plenty again: hand the memory back to Windows
                                 next = min(total, target + 512 * mb)
                             }
                             // debounce: a shrink right after a grow (or the other way)
