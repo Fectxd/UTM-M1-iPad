@@ -1,8 +1,8 @@
 diff --git a/include/ui/spice-display.h b/include/ui/spice-display.h
-index 965e248..07bfb0e 100644
+index 965e248..03dca8e 100644
 --- a/include/ui/spice-display.h
 +++ b/include/ui/spice-display.h
-@@ -154,6 +154,18 @@ struct SimpleSpiceDisplay {
+@@ -154,6 +154,24 @@ struct SimpleSpiceDisplay {
      bool scanout_last_y0top;
  #if defined(CONFIG_METAL)
      SpiceDisplayMetalContext metal_context;
@@ -18,11 +18,17 @@ index 965e248..07bfb0e 100644
 +    bool metal_sync;          /* UTM_SPICE_SYNC=1: old blocking behaviour */
 +    uint64_t metal_frames, metal_merged;
 +    int64_t metal_busy_since; /* QEMU_CLOCK_REALTIME ms */
++    /* UTM fork (utm-pace): Settings > FPS Limit (UTM_FPS_LIMIT) paces the
++     * guest by holding its GPU command queue until the next frame slot */
++    int metal_fps_limit;
++    int64_t metal_pace_next_ns;
++    bool metal_pace_blocked;
++    QEMUTimer *metal_pace_timer;
  #endif
  #endif
  #if defined(CONFIG_EGL)
 diff --git a/ui/spice-display.c b/ui/spice-display.c
-index d73fbf5..7183135 100644
+index d73fbf5..55221bd 100644
 --- a/ui/spice-display.c
 +++ b/ui/spice-display.c
 @@ -653,6 +653,14 @@ static void interface_async_complete(QXLInstance *sin, uint64_t cookie_token)
@@ -40,7 +46,7 @@ index d73fbf5..7183135 100644
          qemu_bh_schedule(ssd->gl_unblock_bh);
          break;
      }
-@@ -1104,6 +1112,47 @@ static void spice_iosurface_blit_completion(void *data)
+@@ -1104,6 +1112,81 @@ static void spice_iosurface_blit_completion(void *data)
                              (uintptr_t)cookie);
  }
  
@@ -85,10 +91,44 @@ index d73fbf5..7183135 100644
 +    }
 +}
 +
++/* main loop: the frame slot has come, let the guest go on */
++static void spice_metal_pace_unblock(void *opaque)
++{
++    SimpleSpiceDisplay *ssd = opaque;
++
++    if (ssd->metal_pace_blocked) {
++        ssd->metal_pace_blocked = false;
++        graphic_hw_gl_block(ssd->dcl.con, false);
++    }
++}
++
++/* main loop, once per guest flush: hold the guest's GPU queue when it
++ * presents faster than the limit, which paces the compositor and with it
++ * every application drawing through it */
++static void spice_metal_pace(SimpleSpiceDisplay *ssd)
++{
++    int64_t now, interval;
++
++    if (!ssd->metal_fps_limit || ssd->metal_pace_blocked) {
++        return;
++    }
++    now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    interval = NANOSECONDS_PER_SECOND / ssd->metal_fps_limit;
++    if (ssd->metal_pace_next_ns > now) {
++        ssd->metal_pace_blocked = true;
++        graphic_hw_gl_block(ssd->dcl.con, true);
++        timer_mod(ssd->metal_pace_timer, ssd->metal_pace_next_ns);
++        ssd->metal_pace_next_ns += interval;
++    } else {
++        /* late (a slow frame): start counting from now, do not catch up */
++        ssd->metal_pace_next_ns = now + interval;
++    }
++}
++
  static bool spice_iosurface_blit_metal(SimpleSpiceDisplay *ssd,
                                         uint32_t x, uint32_t y, uint32_t w, uint32_t h)
  {
-@@ -1118,6 +1167,51 @@ static bool spice_iosurface_blit_metal(SimpleSpiceDisplay *ssd,
+@@ -1118,6 +1201,52 @@ static bool spice_iosurface_blit_metal(SimpleSpiceDisplay *ssd,
          return false;
      }
  
@@ -134,13 +174,14 @@ index d73fbf5..7183135 100644
 +        if (!busy) {
 +            spice_metal_start_blit(ssd, x, y, w, h);
 +        }
++        spice_metal_pace(ssd);
 +        return true;
 +    }
 +
      cookie = qxl_cookie_new(QXL_COOKIE_TYPE_GL_DRAW_DONE, 0);
      cookie->u.gl_draw.qxl = &ssd->qxl;
      cookie->u.gl_draw.x = x;
-@@ -1689,6 +1783,13 @@ static void qemu_spice_display_init_one(QemuConsole *con)
+@@ -1689,6 +1818,21 @@ static void qemu_spice_display_init_one(QemuConsole *con)
          ssd->dcl.ops = &display_listener_gl_ops;
          ssd->dgc.ops = &gl_ctx_ops;
          ssd->gl_unblock_bh = qemu_bh_new(qemu_spice_gl_unblock_bh, ssd);
@@ -148,6 +189,14 @@ index d73fbf5..7183135 100644
 +        qemu_mutex_init(&ssd->metal_lock);
 +        ssd->metal_done_bh = qemu_bh_new(spice_metal_done_bh, ssd);
 +        ssd->metal_sync = g_strcmp0(g_getenv("UTM_SPICE_SYNC"), "1") == 0;
++        ssd->metal_fps_limit = g_getenv("UTM_FPS_LIMIT") ? atoi(g_getenv("UTM_FPS_LIMIT")) : 0;
++        if (ssd->metal_fps_limit < 0 || ssd->metal_fps_limit > 240) {
++            ssd->metal_fps_limit = 0;
++        }
++        ssd->metal_pace_timer = timer_new_ns(QEMU_CLOCK_REALTIME, spice_metal_pace_unblock, ssd);
++        if (ssd->metal_fps_limit) {
++            info_report("utm-pace: guest presents limited to %d fps", ssd->metal_fps_limit);
++        }
 +        info_report("utm-present: %s", ssd->metal_sync ? "synchronous (UTM_SPICE_SYNC=1)"
 +                                                       : "asynchronous");
 +#endif

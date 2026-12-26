@@ -60,6 +60,10 @@ static void *startProcess(void *args) {
      * (DXMT reads UTM_FPS_LIMIT), not only UTM's own display refresh */
     NSInteger fpsLimit = [NSUserDefaults.standardUserDefaults integerForKey:@"QEMURendererFPSLimit"];
     setenv("UTM_FPS_LIMIT", [NSString stringWithFormat:@"%ld", (long)MAX(fpsLimit, 0)].UTF8String, 1);
+    /* UTM fork: Neptune's host profiler (per-ring busy/idle time and per-D3D-call
+     * cost every 10 s in the debug log), for finding where frame time goes */
+    setenv("NPT_DEBUG", "profile", 0);
+    setenv("NPT_PROFILE_PERIOD_MS", "10000", 0);
     
     const char *currentDirectoryPath = self.currentDirectoryUrl.path.UTF8String;
     if (currentDirectoryPath) {

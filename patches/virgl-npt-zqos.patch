@@ -1,0 +1,13 @@
+--- a/src/neptune/npt_ring.c	2026-12-26 17:40:47.248650929 +0800
++++ b/src/neptune/npt_ring.c	2026-12-26 17:40:47.276183049 +0800
+@@ -450,6 +450,10 @@
+           atomic_load_explicit(&ctx->multi_ring, memory_order_acquire)) {
+          pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+          ring->qos_utility = true;
++         /* UTM fork: a multi-ring guest moves every ring, the frame's critical
++          * one too, to the efficiency cores -- say so, it decides performance */
++         npt_log("utm-qos: ring %llu -> UTILITY (context turned multi-ring)",
++                 (unsigned long long)ring->id);
+       }
+ #endif
+       /* An empty ring past the idle timeout waits; feedback decides only

@@ -1457,7 +1457,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +  }
 +}
 --- a/src/dxmt/dxmt_command_queue.hpp	2026-12-25 16:13:30.949541464 +0800
-+++ b/src/dxmt/dxmt_command_queue.hpp	2026-12-26 15:33:49.387945492 +0800
++++ b/src/dxmt/dxmt_command_queue.hpp	2026-12-26 17:39:49.313969793 +0800
 @@ -34,6 +34,8 @@
  #include "thread.hpp"
  #include "util_cpu_fence.hpp"
@@ -1467,16 +1467,15 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
  #include <cstddef>
  #include <cstdint>
  #include <cstdlib>
-@@ -259,6 +261,8 @@
+@@ -259,6 +261,7 @@
  
    void
    PresentBoundary() {
-+    utmFrameTick(statistics.at(frame_count));
 +    utmPace();
      statistics.compute(frame_count);
      frame_count++;
      statistics.at(frame_count).reset();
-@@ -272,6 +276,65 @@
+@@ -272,6 +275,74 @@
      statistics.at(frame_count).latency = max_latency_;
    }
  
@@ -1505,46 +1504,77 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +    utm_pace_next_ = now + interval;
 +  }
 +
-+  /* UTM fork (utm-ft): one log line per second with frame timing */
++  /* UTM fork (utm-ft): one log line per second, by wall time -- under
++   * Neptune the guest's presents never reach DXMT's swapchain, so frames
++   * cannot be the unit.  Called by CommitCurrentChunk. */
 +  clock::time_point utm_ft_t0_ = clock::now();
-+  uint32_t utm_ft_frames_ = 0, utm_ft_cmdbufs_ = 0, utm_ft_syncs_ = 0;
-+  clock::duration utm_ft_sync_{}, utm_ft_commit_{}, utm_ft_enc_{}, utm_ft_pres_{}, utm_ft_max_{};
-+  clock::time_point utm_ft_last_ = clock::now();
++  uint32_t utm_ft_commits_ = 0;
++  clock::duration utm_ft_commit_{};
++  uint32_t utm_ft_sync_n_last_ = 0;
++  clock::duration utm_ft_sync_last_{};
++  uint32_t utm_ft_syncs_ = 0;
++  clock::duration utm_ft_sync_{};
++  uint64_t utm_ft_frame_last_ = 0;
 +  std::atomic<uint64_t> utm_ft_gpu_ns_{0};
++  std::atomic<uint64_t> utm_ft_enc_ns_{0};
 +  std::atomic<uint32_t> utm_ft_chunks_{0};
-+  void utmFrameTick(const FrameStatistics &f) {
++  void utmFtTick(const FrameStatistics &f, clock::duration chunk_full_wait) {
++    utm_ft_commits_++;
++    utm_ft_commit_ += chunk_full_wait;
++    /* the statistics of the current frame keep growing while no present
++     * moves the frame on; a new frame starts them from zero again */
++    uint32_t dn = f.sync_count >= utm_ft_sync_n_last_ ? f.sync_count - utm_ft_sync_n_last_ : f.sync_count;
++    clock::duration dt = f.sync_interval >= utm_ft_sync_last_ ? f.sync_interval - utm_ft_sync_last_ : f.sync_interval;
++    utm_ft_sync_n_last_ = f.sync_count;
++    utm_ft_sync_last_ = f.sync_interval;
++    utm_ft_syncs_ += dn;
++    utm_ft_sync_ += dt;
 +    auto now = clock::now();
-+    auto dt = now - utm_ft_last_;
-+    utm_ft_last_ = now;
-+    if (dt > utm_ft_max_) utm_ft_max_ = dt;
-+    utm_ft_frames_++;
-+    utm_ft_cmdbufs_ += f.command_buffer_count;
-+    utm_ft_syncs_ += f.sync_count;
-+    utm_ft_sync_ += f.sync_interval;
-+    utm_ft_commit_ += f.commit_interval;
-+    utm_ft_enc_ += f.encode_prepare_interval + f.encode_flush_interval;
-+    utm_ft_pres_ += f.present_latency_interval;
 +    auto el = now - utm_ft_t0_;
-+    if (el < std::chrono::seconds(1)) return;
++    if (el < std::chrono::seconds(1))
++      return;
 +    auto ms = [](clock::duration d) { return (double)std::chrono::duration_cast<std::chrono::microseconds>(d).count() / 1000.0; };
-+    double n = utm_ft_frames_;
 +    double secs = ms(el) / 1000.0;
-+    WARN("utm-ft: fps=", (int)(n / secs + 0.5), " frame_avg_ms=", ms(el) / n, " frame_max_ms=", ms(utm_ft_max_),
-+         " cmdbuf/f=", utm_ft_cmdbufs_ / n, " sync/f=", utm_ft_syncs_ / n, " sync_ms/f=", ms(utm_ft_sync_) / n,
-+         " chunkfull_ms/f=", ms(utm_ft_commit_) / n, " encode_ms/f=", ms(utm_ft_enc_) / n,
-+         " latwait_ms/f=", ms(utm_ft_pres_) / n, " gpuwait_ms/s=", (double)utm_ft_gpu_ns_.exchange(0) / 1e6 / secs,
-+         " chunks/s=", (int)(utm_ft_chunks_.exchange(0) / secs), " maxlat=", max_latency_);
++    WARN("utm-ft: per second: commits=", (int)(utm_ft_commits_ / secs), " chunks_done=", (int)(utm_ft_chunks_.exchange(0) / secs),
++         " presents=", (int)((frame_count - utm_ft_frame_last_) / secs),
++         " | ms/s: encode=", (double)utm_ft_enc_ns_.exchange(0) / 1e6 / secs,
++         " gpuwait=", (double)utm_ft_gpu_ns_.exchange(0) / 1e6 / secs,
++         " cpu_sync=", ms(utm_ft_sync_) / secs, " (", (int)(utm_ft_syncs_ / secs), "x)",
++         " queue_full=", ms(utm_ft_commit_) / secs);
 +    utm_ft_t0_ = now;
-+    utm_ft_frames_ = utm_ft_cmdbufs_ = utm_ft_syncs_ = 0;
-+    utm_ft_sync_ = utm_ft_commit_ = utm_ft_enc_ = utm_ft_pres_ = utm_ft_max_ = {};
++    utm_ft_frame_last_ = frame_count;
++    utm_ft_commits_ = utm_ft_syncs_ = 0;
++    utm_ft_commit_ = utm_ft_sync_ = {};
 +  }
 +
    uint32_t GetMaxLatency() { return max_latency_; }
  
    void SetMaxLatency(uint32_t value) { max_latency_ = value; };
 --- a/src/dxmt/dxmt_command_queue.cpp	2026-12-25 16:13:30.949541464 +0800
-+++ b/src/dxmt/dxmt_command_queue.cpp	2026-12-25 16:13:30.979581443 +0800
-@@ -194,8 +194,14 @@
++++ b/src/dxmt/dxmt_command_queue.cpp	2026-12-26 17:39:49.314406153 +0800
+@@ -109,6 +109,7 @@
+   chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
+   auto t1 = clock::now();
+   statistics.commit_interval += (t1 - t0);
++  utmFtTick(statistics, t1 - t0);
+ 
+ #else
+   CommitChunkInternal(chunk, ready_for_encode.fetch_add(1, std::memory_order_relaxed));
+@@ -157,7 +158,12 @@
+   if (chunk.resource_initializer_event_id) {
+     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
+   }
+-  chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
++  {
++    auto e0 = clock::now();
++    chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
++    utm_ft_enc_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - e0).count(),
++                             std::memory_order_relaxed);
++  }
+   cmdbuf.commit();
+ 
+   ready_for_commit.fetch_add(1, std::memory_order_release);
+@@ -194,8 +200,14 @@
      if (stopped.load())
        break;
      auto &chunk = chunks[internal_seq % kCommandChunkCount];
@@ -1561,3 +1591,48 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
      }
      if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
        ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+--- a/src/util/util_win32_compat.h	2026-12-26 17:40:08.319971236 +0800
++++ b/src/util/util_win32_compat.h	2026-12-26 17:40:08.344328186 +0800
+@@ -5,6 +5,10 @@
+ #include <windows.h>
+ 
+ #include "log/log.hpp"
++#ifdef __APPLE__
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
+ 
+ #define THREAD_PRIORITY_TIME_CRITICAL 15
+ 
+@@ -14,8 +18,9 @@
+ }
+ 
+ inline HANDLE GetCurrentThread() {
+-  dxmt::Logger::warn("GetCurrentThread not implemented.");
+-  return nullptr;
++  /* UTM fork: a pseudo-handle, like Win32's, meaning "the calling thread";
++   * SetThreadPriority below understands it */
++  return (HANDLE)(intptr_t)-2;
+ }
+ 
+ inline DWORD GetCurrentProcessId() {
+@@ -30,8 +35,19 @@
+ }
+ 
+ inline BOOL SetThreadPriority(HANDLE hThread, int nPriority) {
++#ifdef __APPLE__
++  /* UTM fork: only the calling thread can be changed on Darwin, which is all
++   * DXMT asks for (its encode and finish threads raise themselves to
++   * TIME_CRITICAL).  QoS, not nice, decides the scheduling band and whether
++   * the thread may run on the performance cores. */
++  if (hThread != (HANDLE)(intptr_t)-2)
++    return FALSE;
++  qos_class_t qos = nPriority >= 2 ? QOS_CLASS_USER_INTERACTIVE : nPriority > 0 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT;
++  return pthread_set_qos_class_self_np(qos, 0) == 0;
++#else
+   dxmt::Logger::warn("SetThreadPriority not implemented.");
+   return FALSE;
++#endif
+ }
+ 
+ inline HANDLE GetModuleHandle(LPCSTR lpModuleName) {
