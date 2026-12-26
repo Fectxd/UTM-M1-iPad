@@ -45,7 +45,16 @@ jobs:
           (cd pkg/DEBIAN && COPYFILE_DISABLE=1 tar --format ustar -czf ../../control.tar.gz .)
           (cd pkg && COPYFILE_DISABLE=1 tar --format ustar --exclude ./DEBIAN -czf ../data.tar.gz ./var)
           rm -f com.utm.jetsam_0.5.1_iphoneos-arm64.deb
-          ar rc com.utm.jetsam_0.5.1_iphoneos-arm64.deb debian-binary control.tar.gz data.tar.gz
+          # Xcode 26 ar writes a BSD symbol table instead of the members: write the ar archive ourselves
+          python3 - com.utm.jetsam_0.5.1_iphoneos-arm64.deb debian-binary control.tar.gz data.tar.gz <<'PY'
+          import sys, os
+          out = open(sys.argv[1], 'wb'); out.write(b'!<arch>\n')
+          for f in sys.argv[2:]:
+              d = open(f, 'rb').read()
+              out.write(('%-16s%-12d%-6d%-6d%-8s%-10d`\n' % (f, 0, 0, 0, '100644', len(d))).encode())
+              out.write(d + (b'\n' if len(d) % 2 else b''))
+          PY
+          test $(stat -f%z com.utm.jetsam_0.5.1_iphoneos-arm64.deb) -gt 10000
           mkdir -p out && cp *.deb out/
       - uses: actions/upload-artifact@v4
         with:
