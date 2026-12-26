@@ -56,6 +56,13 @@ static void *startProcess(void *args) {
     }
     envp[envc] = NULL;
     setenv("TMPDIR", NSFileManager.defaultManager.temporaryDirectory.path.UTF8String, 1);
+    /* UTM fork: native BC textures (Services/UTMNativeBC.m, iOS targets only;
+     * looked up at run time so other targets need not link it).  DXMT's
+     * winemetal reports BC support when UTM_NATIVE_BC_ACTIVE=1. */
+    {
+        BOOL (*installNativeBC)(void) = (BOOL (*)(void))dlsym(RTLD_DEFAULT, "UTMInstallNativeBC");
+        setenv("UTM_NATIVE_BC_ACTIVE", installNativeBC && installNativeBC() ? "1" : "0", 1);
+    }
     /* UTM fork: Neptune's host profiler (per-ring busy/idle time and per-D3D-call
      * cost every 10 s in the debug log), for finding where frame time goes */
     setenv("NPT_DEBUG", "profile", 0);

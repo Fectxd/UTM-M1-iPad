@@ -57,8 +57,10 @@ Builds newer than the latest release come from GitHub Actions and are experiment
 - **A8Unorm render targets** rendered through an R8Unorm view (iPadOS 16.3 Metal refuses A8 as a
   render or blend target). Fixes missing / garbled text across the Windows UI.
 - **Texture atomics** (`MTLTextureUsageShaderAtomic`, iOS 17 API) gated on Apple9.
-- **BC textures** transcoded to ASTC (no BC on iPadOS 16.3 Metal); an over-read in Neptune's upload
-  path that crashed the decoder is fixed.
+- **Native BC textures** on iPadOS 14–16.3.x: UTM adds the BC format records Apple only shipped in
+  iPadOS 16.4 to the M1 GPU driver at run time (needs a jailbreak's ElleKit; ported from
+  [Virtual Mac on iPad](https://github.com/nfzerox/VirtualMacOniPad), MIT). Without it, BC textures
+  are transcoded to ASTC on the CPU. An over-read in Neptune's upload path is fixed.
 
 #### The iPad kernel panics
 - Every panic was the same GPU-firmware fault: `GFX DATA ABORT … agx_background`.
@@ -192,8 +194,10 @@ UTM 原版的 3D 方案（QEMU virtio-gpu + virglrenderer **Neptune** + **DXMT**
 - **A8Unorm 渲染目标**改用 R8Unorm 视图渲染（iPadOS 16.3 的 Metal 不接受 A8 作为渲染或混合目标），
   修好了 Windows 界面里文字缺失、错乱的问题。
 - **纹理原子操作**（`MTLTextureUsageShaderAtomic`，iOS 17 才有的接口）只在 Apple9 GPU 上启用。
-- **BC 纹理**转码成 ASTC（iPadOS 16.3 的 Metal 不支持 BC）；修好了 Neptune 上传数据时越界读取、
-  导致解码崩溃的问题。
+- **原生 BC 纹理**（iPadOS 14～16.3.x）：UTM 运行时给 M1 的 GPU 驱动补上 Apple 在 16.4 才加入的
+  BC 格式记录（需要越狱环境里的 ElleKit；移植自
+  [Virtual Mac on iPad](https://github.com/nfzerox/VirtualMacOniPad)，MIT 许可证）。条件不满足时，
+  BC 纹理仍在 CPU 上转码成 ASTC。另外修好了 Neptune 上传数据时越界读取的问题。
 
 #### iPad 内核崩溃
 - 每次崩溃都是同一个 GPU 固件错误：`GFX DATA ABORT … agx_background`。

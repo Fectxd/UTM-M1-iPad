@@ -1645,3 +1645,29 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
  }
  
  inline HANDLE GetModuleHandle(LPCSTR lpModuleName) {
+--- a/src/winemetal/unix/winemetal_unix.c	2026-12-27 02:32:32.999936134 +0800
++++ b/src/winemetal/unix/winemetal_unix.c	2026-12-27 02:32:39.377143745 +0800
+@@ -8,6 +8,7 @@
+  * is compiled out below.  The unix call slots stay: both thunk tables are
+  * indexed by ordinal, so a removed entry would shift every one after it.
+  */
++#include <stdlib.h>
+ #if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
+ #else
+@@ -1368,8 +1369,13 @@
+    * report. */
+   if (@available(ios 16.4, tvos 16.4, visionos 1.0, *))
+     params->ret = [(id<MTLDevice>)params->handle supportsBCTextureCompression];
+-  else
+-    params->ret = false;
++  else {
++    /* UTM fork: UTM installs the iPadOS 16.4 AGX BC format records and the
++     * Metal frontend hooks (Services/UTMNativeBC.m) when the driver layout
++     * matches, and says so here; otherwise BC stays emulated. */
++    const char *native_bc = getenv("UTM_NATIVE_BC_ACTIVE");
++    params->ret = native_bc && native_bc[0] == '1';
++  }
+ #endif
+   return STATUS_SUCCESS;
+ }
