@@ -202,3 +202,7 @@
 "Version" = "版本";
 
 /* UTM fork */
+
+/* UTM fork: refresh rate of the virtual display (Windows paces presents to it) */
+"Guest Refresh Rate" = "虚拟显示器刷新率";
+"Match Screen" = "跟随屏幕";

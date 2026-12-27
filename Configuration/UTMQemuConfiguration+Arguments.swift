@@ -321,7 +321,7 @@ import Virtualization // for getting network interfaces
                         }
                         "neptune=true"
                     }
-                    if display.hardware.rawValue.hasPrefix("virtio"), let refreshRate = qemu.hostRefreshRate, refreshRate > 0 {
+                    if display.hardware.rawValue.hasPrefix("virtio"), let refreshRate = guestRefreshRate, refreshRate > 0 {
                         "refresh_rate=\(refreshRate * 1000)"
                     }
                     f()
@@ -952,6 +952,20 @@ import Virtualization // for getting network interfaces
         isSam460ex
     }
     
+    /// UTM fork: refresh rate the virtual display reports to the guest.  The
+    /// Windows display driver derives its emulated vsync from it, and flips
+    /// wait for the next vsync tick, so at 60 Hz a frame that misses a tick
+    /// waits a whole 16.7 ms (onscreen benchmarks settle near 45 fps while
+    /// offscreen runs >100).  A higher rate shortens that wait; the iPad still
+    /// shows at most its own refresh rate.  Settings > UTM > Guest Refresh Rate.
+    private var guestRefreshRate: Int? {
+        let chosen = UserDefaults.standard.integer(forKey: "QEMUGuestRefreshRate")
+        if chosen > 0 {
+            return chosen
+        }
+        return qemu.hostRefreshRate
+    }
+
     @QEMUArgumentBuilder private func driveArgument(for drive: UTMQemuConfigurationDrive, busInterfaceMap: inout [String: Int], disableBootIndex: Bool = false) -> [QEMUArgument] {
         let isRemovable = drive.imageType == .cd || drive.isExternal
         let isCd = drive.imageType == .cd && drive.interface != .floppy
