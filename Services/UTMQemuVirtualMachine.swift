@@ -1285,6 +1285,9 @@ extension UTMQemuVirtualMachine {
             // memory back above growAbove (a gap, so the two never alternate)
             let shrinkBelow = lowWater + 512 * mb
             let growAbove = lowWater + 1280 * mb
+            // and by UTM's own compressed memory (see utmCompressedBytes)
+            let compressShrink = 1536 * mb
+            let compressGrow = 512 * mb
             let quietMargin = 512 * mb
             var baseline: Int64 = 0
             var lastBaselineNs = DispatchTime.now().uptimeNanoseconds
@@ -1347,6 +1350,9 @@ extension UTMQemuVirtualMachine {
                         let available = availableStat >= 0 ? availableStat : freeStat
                         // headroom iOS still grants UTM before jetsam kills it
                         let hostAvailable = utmEffectiveHeadroom()
+                        let compressed = utmCompressedBytes()
+                        // squeezed into the compressor although headroom looks fine
+                        let compressing = compressed > compressShrink
                         let emergency = hostAvailable < 1500 * mb
                         if available >= 0 {
                             var next = target
@@ -1357,7 +1363,7 @@ extension UTMQemuVirtualMachine {
                             let guestMinimum = used + (emergency ? 384 * mb : keepAvailable)
                             if emergency && available > 640 * mb {
                                 next = max(1024 * mb, guestMinimum, target - min(available - 384 * mb, 512 * mb))
-                            } else if available > keepAvailable + 256 * mb && hostAvailable < shrinkBelow {
+                            } else if available > keepAvailable + 256 * mb && (hostAvailable < shrinkBelow || compressing) {
                                 // UTM fork: only take memory from Windows when iOS is
                                 // actually short of it.  Windows counts its file cache as
                                 // available, so squeezing a guest just because it has
@@ -1367,7 +1373,7 @@ extension UTMQemuVirtualMachine {
                                 next = max(floor, guestMinimum, target - min(available - keepAvailable, 512 * mb))
                             } else if available < keepAvailable / 2 {
                                 next = min(total, target + 512 * mb)
-                            } else if hostAvailable > growAbove && target < total {
+                            } else if hostAvailable > growAbove && compressed < compressGrow && target < total {
                                 // iOS has plenty again: hand the memory back to Windows
                                 next = min(total, target + 512 * mb)
                             }
@@ -1383,7 +1389,7 @@ extension UTMQemuVirtualMachine {
                                 lastChange = nowTick
                                 target = next
                                 _ = await self.qmpResult(monitor, "balloon", ["value": target])
-                                logger.info("MEM: balloon auto target \(target / mb) MB (guest available \(available / mb) MB, host headroom \(hostAvailable / mb) MB\(emergency ? ", EMERGENCY" : ""))")
+                                logger.info("MEM: balloon auto target \(target / mb) MB (guest available \(available / mb) MB, host headroom \(hostAvailable / mb) MB, compressed \(compressed / mb) MB\(emergency ? ", EMERGENCY" : ""))")
                             }
                         }
                     }
@@ -1431,6 +1437,21 @@ enum UTMMemoryWarningWatch {
 /// 1 TB, so os_proc_available_memory() alone no longer warns us; also bound it
 /// by what the whole system can still hand out (free + inactive + purgeable +
 /// speculative), past which the iPad thrashes and freezes.
+/// UTM fork: how much of UTM iOS holds compressed.  With the 1 TB limit the
+/// headroom figures stay comfortable while the guest is being squeezed into
+/// the compressor, which makes every touch of guest or GPU memory a
+/// decompression and slows the VM down run after run.
+func utmCompressedBytes() -> Int64 {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
+    let kr = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+        }
+    }
+    return kr == KERN_SUCCESS ? Int64(info.compressed) : 0
+}
+
 func utmEffectiveHeadroom() -> Int64 {
     var headroom = Int64(os_proc_available_memory())
     var stats = vm_statistics64_data_t()
