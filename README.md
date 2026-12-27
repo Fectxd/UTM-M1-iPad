@@ -119,7 +119,10 @@ Builds newer than the latest release come from GitHub Actions and are experiment
    (Pencil + battery).
 3. For the 16 KB path set *Settings → UTM → Vulkan Driver* to *Disabled* (needs the blob-aligned
    display driver).
-4. Back up your `.utm` before testing new builds.
+4. Optional, faster disk: switch the system disk's interface from NVMe to **VirtIO**; UTM then gives it
+   its own I/O thread, off QEMU's main loop. Windows needs the VirtIO storage driver first: add a small
+   extra VirtIO disk, boot once so Windows installs it, then change the system disk and remove the extra one.
+5. Back up your `.utm` before testing new builds.
 
 ### Contributing — bring your own AI pair programmer
 Almost everything here was found and fixed by **one iPad owner without a Mac, working with an AI
@@ -254,7 +257,10 @@ UTM 原版的 3D 方案（QEMU virtio-gpu + virglrenderer **Neptune** + **DXMT**
    `viogpu3d`（显示）、`vioinput`（触控），以及运行 `utmpen-arm64.zip` 里的 `install.bat`
    （手写笔 + 电池）。
 3. 想用 16 KB 页时，把*设置 → UTM → Vulkan 驱动*设为*停用*（需要对齐版显示驱动）。
-4. 测试新版本前，先备份你的 `.utm`。
+4. 可选，硬盘更快：把系统盘的接口从 NVMe 改成 **VirtIO**，UTM 会给它配独立的 I/O 线程，
+   不再挤占 QEMU 的主循环。Windows 要先装好 VirtIO 硬盘驱动：先额外加一块小的 VirtIO 硬盘，
+   启动一次让 Windows 装上驱动，再改系统盘的接口，最后删掉那块小盘。
+5. 测试新版本前，先备份你的 `.utm`。
 
 ### 参与贡献：带上你自己的 AI 编程助手
 这个分支里几乎所有问题，都是**一位没有 Mac 的 iPad 用户和 AI 编程助手一起**找出来、修好的：

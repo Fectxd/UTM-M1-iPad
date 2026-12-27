@@ -1004,6 +1004,16 @@ import Virtualization // for getting network interfaces
             bootindex += 1
             f()
         } else if drive.interface == .virtio {
+            // UTM fork: give each VirtIO disk its own I/O thread, so disk
+            // emulation and completions leave QEMU's main loop, which also
+            // serves the GPU's control queue (submits, flips, fences) on the
+            // frame's critical path.  Works under HVF: ioeventfd is dispatched
+            // by QEMU's memory core, not by the accelerator.
+            let useIOThread = system.architecture != .s390x && system.architecture != .m68k && !drive.isReadOnly && drive.imageType == .disk
+            if useIOThread {
+                f("-object")
+                f("iothread,id=io\(drive.id)")
+            }
             f("-device")
             if system.architecture == .s390x {
                 "virtio-blk-ccw"
@@ -1014,6 +1024,9 @@ import Virtualization // for getting network interfaces
             }
             "drive=drive\(drive.id)"
             "serial=\(drive.serial)"
+            if useIOThread {
+                "iothread=io\(drive.id)"
+            }
             if !disableBootIndex {
                 "bootindex=\(bootindex)"
             }
