@@ -54,10 +54,13 @@ struct VMConfigDisplayView: View {
                         Text("Retina Mode")
                     })
                     if !config.isNativeResolution {
-                        Toggle(isOn: $config.isMetalFXUpscaling, label: {
-                            Text("MetalFX Upscaling")
-                        })
-                        Text("Renders the guest at a lower resolution and enlarges it with MetalFX, which keeps it sharper than the upscaling filter. Needs iOS 16 or macOS 13.")
+                        Picker("Upscaler", selection: $config.upscaler) {
+                            Text("Upscaling filter only").tag(UTMDisplayUpscaler.none)
+                            Text("MetalFX").tag(UTMDisplayUpscaler.metalFX)
+                            Text("Lanczos (sharp)").tag(UTMDisplayUpscaler.lanczos)
+                            Text("RAVU (text and lines, 2x)").tag(UTMDisplayUpscaler.ravu)
+                        }
+                        Text("The guest renders at a lower resolution and is enlarged to the screen. MetalFX suits games; Lanczos and RAVU keep text and thin lines crisp (RAVU only at exactly 2x, otherwise Lanczos).")
                             .font(.footnote)
                     }
                 }

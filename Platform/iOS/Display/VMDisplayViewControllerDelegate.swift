@@ -28,7 +28,8 @@ import Foundation
     var qemuDisplayDownscaler: MTLSamplerMinMagFilter { get }
     var qemuDisplayIsDynamicResolution: Bool { get }
     var qemuDisplayIsNativeResolution: Bool { get }
-    @objc optional var qemuDisplayIsMetalFXUpscaling: Bool { get }
+    /// UTM fork: CSMetalRendererUpscaler raw value (0 when Retina Mode is on)
+    @objc optional var qemuDisplayUpscalerMode: Int { get }
     var qemuHasClipboardSharing: Bool { get }
     var displayOrigin: CGPoint { get set }
     var displayScale: CGFloat { get set }
