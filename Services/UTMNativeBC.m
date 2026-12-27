@@ -687,6 +687,17 @@ static IMP ReplaceMetalMethod(Class cls, NSString *name, IMP replacement) {
 
 static BOOL gUTMNativeBCResult;
 
+static void UTMNativeBCStatus(NSString *format, ...) NS_FORMAT_FUNCTION(1,2);
+static void UTMNativeBCStatus(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"utm-bc-native: %@", message);
+    setenv("UTM_NATIVE_BC_STATUS", message.UTF8String, 1);
+    [message release];
+}
+
 // looked up with dlsym by UTMProcess: keep it exported and out of dead-stripping
 __attribute__((used, visibility("default")))
 BOOL UTMInstallNativeBC(void) {
@@ -695,25 +706,31 @@ BOOL UTMInstallNativeBC(void) {
         @autoreleasepool {
             const char *opt = getenv("UTM_NATIVE_BC");
             if (opt && strcmp(opt, "0") == 0) {
-                NSLog(@"utm-bc-native: disabled (UTM_NATIVE_BC=0)");
+                UTMNativeBCStatus(@"disabled (UTM_NATIVE_BC=0)");
                 return;
             }
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
             if (device == nil) {
-                NSLog(@"utm-bc-native: no Metal device");
+                UTMNativeBCStatus(@"no Metal device");
                 return;
             }
             if (@available(iOS 16.4, *)) {
                 if ([device supportsBCTextureCompression]) {
-                    NSLog(@"utm-bc-native: iPadOS has native BC already");
+                    UTMNativeBCStatus(@"iPadOS has native BC already");
                     gUTMNativeBCResult = YES;
                     [device release];
                     return;
                 }
             }
+            if (!LoadHookFunction()) {
+                UTMNativeBCStatus(@"not enabled: no MSHookFunction (ElleKit/libhooker not found, "
+                                  "not jailbroken?): keeping BC -> ASTC transcoding");
+                [device release];
+                return;
+            }
             if (!VZInstallNativeBCTextureSupport()) {
-                NSLog(@"utm-bc-native: not enabled (driver layout not recognised "
-                      "or no MSHookFunction): keeping BC -> ASTC transcoding");
+                UTMNativeBCStatus(@"not enabled: AGX driver layout not recognised: "
+                      "keeping BC -> ASTC transcoding");
                 [device release];
                 return;
             }
@@ -727,7 +744,7 @@ BOOL UTMInstallNativeBC(void) {
             if (!hook || !validator || !pixelFormatInfo || !validationMethod) {
                 // the AGX records are in, but Metal's frontend would reject
                 // BC textures: do not advertise support
-                NSLog(@"utm-bc-native: Metal frontend hooks unavailable (hook=%d view=%d info=%d desc=%d): "
+                UTMNativeBCStatus(@"Metal frontend hooks unavailable (hook=%d view=%d info=%d desc=%d): "
                       "keeping BC -> ASTC transcoding", hook != NULL, validator != NULL,
                       pixelFormatInfo != NULL, validationMethod != NULL);
                 [device release];
@@ -783,10 +800,19 @@ BOOL UTMInstallNativeBC(void) {
             [heapDescriptor release];
             [device release];
             gUTMNativeBCResult = YES;
-            NSLog(@"utm-bc-native: enabled (AGX format records + Metal frontend hooks)");
+            UTMNativeBCStatus(@"enabled (AGX format records + Metal frontend hooks)");
         }
     });
     return gUTMNativeBCResult;
+}
+
+// Runs when UTM loads, before any VM: the app binary exports no symbols, so
+// the result is handed over in the environment (DXMT's winemetal reads
+// UTM_NATIVE_BC_ACTIVE; UTMProcess logs UTM_NATIVE_BC_STATUS at VM start).
+__attribute__((constructor))
+static void UTMNativeBCInit(void) {
+    BOOL active = UTMInstallNativeBC();
+    setenv("UTM_NATIVE_BC_ACTIVE", active ? "1" : "0", 1);
 }
 
 #endif
