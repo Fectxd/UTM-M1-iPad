@@ -1221,34 +1221,6 @@ diff -ruN a/src/dxmt/dxmt_format.cpp b2/src/dxmt/dxmt_format.cpp
      case WMTPixelFormatBC6H_RGBFloat:
        description.PixelFormat = WMTPixelFormatRGBA16Float;
        break;
-diff -ruN a/src/dxmt/dxmt_resource_initializer.cpp b2/src/dxmt/dxmt_resource_initializer.cpp
---- a/src/dxmt/dxmt_resource_initializer.cpp	2026-12-21 20:20:13.355849441 +0800
-+++ b/src/dxmt/dxmt_resource_initializer.cpp	2026-12-21 20:20:13.441437685 +0800
-@@ -176,6 +176,11 @@
-   auto height_sub = std::max(1u, texture->height() >> level);
-   auto depth_sub = std::max(1u, texture->depth() >> level);
- 
-+  /* UTM fork: an all-zero ASTC block is an error block (magenta); BC->ASTC
-+   * textures are always uploaded before use, so leave them alone */
-+  if (texture->pixelFormat() == WMTPixelFormatASTC_4x4_LDR || texture->pixelFormat() == WMTPixelFormatASTC_4x4_sRGB)
-+    return current_seq_id_;
-+
-   auto block_size = 1u;
- 
-   switch (texture->pixelFormat()) {
-@@ -238,9 +243,9 @@
-   auto depth_sub = std::max(1u, texture->depth() >> level);
- 
-   bool is_3d_tex = texture->textureType() == WMTTextureType3D;
--  size_t texel_size = MTLGetTexelSize(texture->pixelFormat());
--  size_t bytes_per_row = texel_size * width_sub;
--  size_t bytes_per_image = bytes_per_row * height_sub;
-+  size_t bytes_per_row, layout_rows;
-+  BCEmulatedLayout(bc_format, width_sub, height_sub, &bytes_per_row, &layout_rows);
-+  size_t bytes_per_image = bytes_per_row * layout_rows;
-   size_t total_bytes_needed = bytes_per_image * depth_sub;
-   /* like initWithData, never read more of a source row than the app-provided
-    * pitch says exists */
 diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 --- a/src/dxmt/utm_astc.h	1970-01-01 08:00:00.000000000 +0800
 +++ b/src/dxmt/utm_astc.h	2026-12-22 00:10:07.894184219 +0800
@@ -1456,8 +1428,106 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +    }
 +  }
 +}
---- a/src/dxmt/dxmt_command_queue.hpp	2026-12-25 16:13:30.949541464 +0800
-+++ b/src/dxmt/dxmt_command_queue.hpp	2026-12-27 02:02:26.974800059 +0800
+--- a/src/util/util_win32_compat.h	2026-12-26 17:40:08.319971236 +0800
++++ b/src/util/util_win32_compat.h	2026-12-26 17:40:08.344328186 +0800
+@@ -5,6 +5,10 @@
+ #include <windows.h>
+ 
+ #include "log/log.hpp"
++#ifdef __APPLE__
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
+ 
+ #define THREAD_PRIORITY_TIME_CRITICAL 15
+ 
+@@ -14,8 +18,9 @@
+ }
+ 
+ inline HANDLE GetCurrentThread() {
+-  dxmt::Logger::warn("GetCurrentThread not implemented.");
+-  return nullptr;
++  /* UTM fork: a pseudo-handle, like Win32's, meaning "the calling thread";
++   * SetThreadPriority below understands it */
++  return (HANDLE)(intptr_t)-2;
+ }
+ 
+ inline DWORD GetCurrentProcessId() {
+@@ -30,8 +35,19 @@
+ }
+ 
+ inline BOOL SetThreadPriority(HANDLE hThread, int nPriority) {
++#ifdef __APPLE__
++  /* UTM fork: only the calling thread can be changed on Darwin, which is all
++   * DXMT asks for (its encode and finish threads raise themselves to
++   * TIME_CRITICAL).  QoS, not nice, decides the scheduling band and whether
++   * the thread may run on the performance cores. */
++  if (hThread != (HANDLE)(intptr_t)-2)
++    return FALSE;
++  qos_class_t qos = nPriority >= 2 ? QOS_CLASS_USER_INTERACTIVE : nPriority > 0 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT;
++  return pthread_set_qos_class_self_np(qos, 0) == 0;
++#else
+   dxmt::Logger::warn("SetThreadPriority not implemented.");
+   return FALSE;
++#endif
+ }
+ 
+ inline HANDLE GetModuleHandle(LPCSTR lpModuleName) {
+--- a/src/winemetal/unix/winemetal_unix.c	2026-12-27 02:32:32.999936134 +0800
++++ b/src/winemetal/unix/winemetal_unix.c	2026-12-27 02:32:39.377143745 +0800
+@@ -8,6 +8,7 @@
+  * is compiled out below.  The unix call slots stay: both thunk tables are
+  * indexed by ordinal, so a removed entry would shift every one after it.
+  */
++#include <stdlib.h>
+ #if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
+ #else
+@@ -1368,8 +1369,13 @@
+    * report. */
+   if (@available(ios 16.4, tvos 16.4, visionos 1.0, *))
+     params->ret = [(id<MTLDevice>)params->handle supportsBCTextureCompression];
+-  else
+-    params->ret = false;
++  else {
++    /* UTM fork: UTM installs the iPadOS 16.4 AGX BC format records and the
++     * Metal frontend hooks (Services/UTMNativeBC.m) when the driver layout
++     * matches, and says so here; otherwise BC stays emulated. */
++    const char *native_bc = getenv("UTM_NATIVE_BC_ACTIVE");
++    params->ret = native_bc && native_bc[0] == '1';
++  }
+ #endif
+   return STATUS_SUCCESS;
+ }
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -176,6 +176,11 @@
+   auto height_sub = std::max(1u, texture->height() >> level);
+   auto depth_sub = std::max(1u, texture->depth() >> level);
+ 
++  /* UTM fork: an all-zero ASTC block is an error block (magenta); BC->ASTC
++   * textures are always uploaded before use, so leave them alone */
++  if (texture->pixelFormat() == WMTPixelFormatASTC_4x4_LDR || texture->pixelFormat() == WMTPixelFormatASTC_4x4_sRGB)
++    return current_seq_id_;
++
+   auto block_size = 1u;
+ 
+   switch (texture->pixelFormat()) {
+@@ -238,9 +243,9 @@
+   auto depth_sub = std::max(1u, texture->depth() >> level);
+ 
+   bool is_3d_tex = texture->textureType() == WMTTextureType3D;
+-  size_t texel_size = MTLGetTexelSize(texture->pixelFormat());
+-  size_t bytes_per_row = texel_size * width_sub;
+-  size_t bytes_per_image = bytes_per_row * height_sub;
++  size_t bytes_per_row, layout_rows;
++  BCEmulatedLayout(bc_format, width_sub, height_sub, &bytes_per_row, &layout_rows);
++  size_t bytes_per_image = bytes_per_row * layout_rows;
+   size_t total_bytes_needed = bytes_per_image * depth_sub;
+   /* like initWithData, never read more of a source row than the app-provided
+    * pitch says exists */
+--- a/src/dxmt/dxmt_command_queue.hpp
++++ b/src/dxmt/dxmt_command_queue.hpp
 @@ -34,6 +34,8 @@
  #include "thread.hpp"
  #include "util_cpu_fence.hpp"
@@ -1467,7 +1537,32 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
  #include <cstddef>
  #include <cstdint>
  #include <cstdlib>
-@@ -259,6 +261,7 @@
+@@ -117,6 +119,8 @@
+     attached_cmdbuf = cmdbuf;
+     auto t1 = clock::now();
+     readback = enc.flushCommands(cmdbuf, chunk_id, chunk_event_id);
++    utm_signals.swap(enc.utm_signals_);
++    enc.utm_signals_.clear();
+     auto t2 = clock::now();
+     statistics.encode_prepare_interval += (t1 - t0);
+     statistics.encode_flush_interval += (t2 - t1);
+@@ -128,6 +132,7 @@
+   uint64_t signal_frame_latency_fence_;
+   QueryReadbacks readback;
+   uint64_t resource_initializer_event_id;
++  std::vector<std::pair<WMT::Reference<WMT::Event>, uint64_t>> utm_signals; /* utm-gpuerr */
+ 
+ private:
+   CommandQueue *queue;
+@@ -147,6 +152,7 @@
+     readback = {};
+     list_enc.reset();
+     ref_tracker.clear();
++    utm_signals.clear();
+     attached_cmdbuf = nullptr;
+   }
+ };
+@@ -259,6 +265,7 @@
  
    void
    PresentBoundary() {
@@ -1475,7 +1570,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
      statistics.compute(frame_count);
      frame_count++;
      statistics.at(frame_count).reset();
-@@ -272,6 +275,76 @@
+@@ -272,6 +279,76 @@
      statistics.at(frame_count).latency = max_latency_;
    }
  
@@ -1552,8 +1647,8 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
    uint32_t GetMaxLatency() { return max_latency_; }
  
    void SetMaxLatency(uint32_t value) { max_latency_ = value; };
---- a/src/dxmt/dxmt_command_queue.cpp	2026-12-25 16:13:30.949541464 +0800
-+++ b/src/dxmt/dxmt_command_queue.cpp	2026-12-27 02:02:26.973426004 +0800
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
 @@ -109,6 +109,7 @@
    chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
    auto t1 = clock::now();
@@ -1576,7 +1671,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
    cmdbuf.commit();
  
    ready_for_commit.fetch_add(1, std::memory_order_release);
-@@ -194,8 +200,21 @@
+@@ -194,11 +200,43 @@
      if (stopped.load())
        break;
      auto &chunk = chunks[internal_seq % kCommandChunkCount];
@@ -1600,74 +1695,63 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
      }
      if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
        ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
---- a/src/util/util_win32_compat.h	2026-12-26 17:40:08.319971236 +0800
-+++ b/src/util/util_win32_compat.h	2026-12-26 17:40:08.344328186 +0800
-@@ -5,6 +5,10 @@
- #include <windows.h>
++      /* UTM fork (utm-gpuerr): a failed command buffer never sends the
++       * signals encoded in it.  Send them from the CPU (never moving an
++       * event backwards), and the resource-initializer value this chunk
++       * waited on, which failed alongside it. */
++      uint32_t n = 0;
++      auto cpu_signal = [&n](obj_handle_t ev, uint64_t value) {
++        if (MTLSharedEvent_signaledValue(ev) < value) {
++          MTLSharedEvent_signalValue(ev, value);
++          n++;
++        }
++      };
++      if (chunk.resource_initializer_event_id)
++        cpu_signal(initializer.event().handle, chunk.resource_initializer_event_id);
++      for (auto &s : chunk.utm_signals)
++        cpu_signal(s.first.handle, s.second);
++      static std::atomic<uint32_t> utm_gpuerr_logged{0};
++      if (utm_gpuerr_logged.fetch_add(1) < 8)
++        WARN("utm-gpuerr: command buffer of frame ", chunk.frame_, " failed; signalled ", n, " of its ",
++             chunk.utm_signals.size(), " events from the CPU");
+     }
+     if (auto logs = chunk.attached_cmdbuf.logs()) {
+       for (auto &log : logs.elements()) {
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -343,6 +343,13 @@
+   template <PipelineStage stage> void track(GenericAccessTracker &tracker, int flags);
  
- #include "log/log.hpp"
-+#ifdef __APPLE__
-+#include <pthread.h>
-+#include <pthread/qos.h>
-+#endif
+ public:
++  /* UTM fork (utm-gpuerr): the shared-event signals the command buffer being
++   * flushed carries.  If iOS refuses or aborts that command buffer (e.g. the
++   * app went to the background), the finish thread signals them from the
++   * CPU, so nothing -- other command buffers, the guest's fences -- waits
++   * forever on them, times the GPU out and gets the process blacklisted. */
++  std::vector<std::pair<WMT::Reference<WMT::Event>, uint64_t>> utm_signals_;
++
+   template <PipelineStage stage>
+   void
+   trackBuffer(BufferAllocation *allocation, int flags) {
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -1193,6 +1193,7 @@
+     case EncoderType::SignalEvent: {
+       auto data = static_cast<SignalEventData *>(current);
+       cmdbuf.encodeSignalEvent(data->event, data->value);
++      utm_signals_.emplace_back(WMT::Reference<WMT::Event>(data->event), data->value); /* copy: retains */
+       data->~SignalEventData();
+       break;
+     }
+@@ -1272,6 +1273,11 @@
+   encoder_count_ = 0;
  
- #define THREAD_PRIORITY_TIME_CRITICAL 15
- 
-@@ -14,8 +18,9 @@
- }
- 
- inline HANDLE GetCurrentThread() {
--  dxmt::Logger::warn("GetCurrentThread not implemented.");
--  return nullptr;
-+  /* UTM fork: a pseudo-handle, like Win32's, meaning "the calling thread";
-+   * SetThreadPriority below understands it */
-+  return (HANDLE)(intptr_t)-2;
- }
- 
- inline DWORD GetCurrentProcessId() {
-@@ -30,8 +35,19 @@
- }
- 
- inline BOOL SetThreadPriority(HANDLE hThread, int nPriority) {
-+#ifdef __APPLE__
-+  /* UTM fork: only the calling thread can be changed on Darwin, which is all
-+   * DXMT asks for (its encode and finish threads raise themselves to
-+   * TIME_CRITICAL).  QoS, not nice, decides the scheduling band and whether
-+   * the thread may run on the performance cores. */
-+  if (hThread != (HANDLE)(intptr_t)-2)
-+    return FALSE;
-+  qos_class_t qos = nPriority >= 2 ? QOS_CLASS_USER_INTERACTIVE : nPriority > 0 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT;
-+  return pthread_set_qos_class_self_np(qos, 0) == 0;
-+#else
-   dxmt::Logger::warn("SetThreadPriority not implemented.");
-   return FALSE;
-+#endif
- }
- 
- inline HANDLE GetModuleHandle(LPCSTR lpModuleName) {
---- a/src/winemetal/unix/winemetal_unix.c	2026-12-27 02:32:32.999936134 +0800
-+++ b/src/winemetal/unix/winemetal_unix.c	2026-12-27 02:32:39.377143745 +0800
-@@ -8,6 +8,7 @@
-  * is compiled out below.  The unix call slots stay: both thunk tables are
-  * indexed by ordinal, so a removed entry would shift every one after it.
-  */
-+#include <stdlib.h>
- #if TARGET_OS_OSX
- #import <Cocoa/Cocoa.h>
- #else
-@@ -1368,8 +1369,13 @@
-    * report. */
-   if (@available(ios 16.4, tvos 16.4, visionos 1.0, *))
-     params->ret = [(id<MTLDevice>)params->handle supportsBCTextureCompression];
--  else
--    params->ret = false;
-+  else {
-+    /* UTM fork: UTM installs the iPadOS 16.4 AGX BC format records and the
-+     * Metal frontend hooks (Services/UTMNativeBC.m) when the driver layout
-+     * matches, and says so here; otherwise BC stays emulated. */
-+    const char *native_bc = getenv("UTM_NATIVE_BC_ACTIVE");
-+    params->ret = native_bc && native_bc[0] == '1';
+   cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
++  {
++    WMT::Event queue_event; /* plain object: the Reference(Class) constructor retains it */
++    queue_event.handle = queue_.event.handle;
++    utm_signals_.emplace_back(WMT::Reference<WMT::Event>(queue_event), event_seq_id);
 +  }
- #endif
-   return STATUS_SUCCESS;
- }
+ 
+   for (size_t i = cpu_buffer_chunks_.size() - 1; i > current_buffer_chunk_; i--) {
+     if (++cpu_buffer_chunks_[i].underused_times > kEncodingContextCPUHeapLifetime) {
