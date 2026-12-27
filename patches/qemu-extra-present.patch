@@ -1,8 +1,8 @@
 diff --git a/include/ui/spice-display.h b/include/ui/spice-display.h
-index 965e248..07bfb0e 100644
+index 965e248..026583e 100644
 --- a/include/ui/spice-display.h
 +++ b/include/ui/spice-display.h
-@@ -154,6 +154,18 @@ struct SimpleSpiceDisplay {
+@@ -154,6 +154,19 @@ struct SimpleSpiceDisplay {
      bool scanout_last_y0top;
  #if defined(CONFIG_METAL)
      SpiceDisplayMetalContext metal_context;
@@ -18,11 +18,12 @@ index 965e248..07bfb0e 100644
 +    bool metal_sync;          /* UTM_SPICE_SYNC=1: old blocking behaviour */
 +    uint64_t metal_frames, metal_merged;
 +    int64_t metal_busy_since; /* QEMU_CLOCK_REALTIME ms */
++    bool metal_slow_warned;
  #endif
  #endif
  #if defined(CONFIG_EGL)
 diff --git a/ui/spice-display.c b/ui/spice-display.c
-index d73fbf5..7183135 100644
+index d73fbf5..7587ef3 100644
 --- a/ui/spice-display.c
 +++ b/ui/spice-display.c
 @@ -653,6 +653,14 @@ static void interface_async_complete(QXLInstance *sin, uint64_t cookie_token)
@@ -40,7 +41,7 @@ index d73fbf5..7183135 100644
          qemu_bh_schedule(ssd->gl_unblock_bh);
          break;
      }
-@@ -1104,6 +1112,47 @@ static void spice_iosurface_blit_completion(void *data)
+@@ -1104,6 +1112,48 @@ static void spice_iosurface_blit_completion(void *data)
                              (uintptr_t)cookie);
  }
  
@@ -77,6 +78,7 @@ index d73fbf5..7183135 100644
 +        again = true;
 +    }
 +    ssd->metal_dirty = false;
++    ssd->metal_slow_warned = false;
 +    ssd->metal_busy = again;
 +    ssd->metal_busy_since = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
 +    qemu_mutex_unlock(&ssd->metal_lock);
@@ -88,7 +90,7 @@ index d73fbf5..7183135 100644
  static bool spice_iosurface_blit_metal(SimpleSpiceDisplay *ssd,
                                         uint32_t x, uint32_t y, uint32_t w, uint32_t h)
  {
-@@ -1118,6 +1167,51 @@ static bool spice_iosurface_blit_metal(SimpleSpiceDisplay *ssd,
+@@ -1118,6 +1168,53 @@ static bool spice_iosurface_blit_metal(SimpleSpiceDisplay *ssd,
          return false;
      }
  
@@ -99,11 +101,13 @@ index d73fbf5..7183135 100644
 +
 +        qemu_mutex_lock(&ssd->metal_lock);
 +        busy = ssd->metal_busy;
-+        if (busy && now - ssd->metal_busy_since > 1000) {
-+            /* the client never answered (disconnect?): do not freeze */
-+            warn_report("utm-present: no gl-draw-done within one second, resending");
-+            busy = false;
-+            ssd->metal_dirty = false;
++        if (busy && now - ssd->metal_busy_since > 1000 && !ssd->metal_slow_warned) {
++            /* The client has not answered for a second (UTM in the
++             * background does not draw).  Keep waiting: SPICE allows one
++             * gl_draw in flight, and a second one aborts the process.
++             * Flushes keep merging into the pending rect meanwhile. */
++            warn_report("utm-present: no gl-draw-done within one second, still waiting");
++            ssd->metal_slow_warned = true;
 +        }
 +        ssd->metal_frames++;
 +        if (busy) {
@@ -140,7 +144,7 @@ index d73fbf5..7183135 100644
      cookie = qxl_cookie_new(QXL_COOKIE_TYPE_GL_DRAW_DONE, 0);
      cookie->u.gl_draw.qxl = &ssd->qxl;
      cookie->u.gl_draw.x = x;
-@@ -1689,6 +1783,13 @@ static void qemu_spice_display_init_one(QemuConsole *con)
+@@ -1689,6 +1786,13 @@ static void qemu_spice_display_init_one(QemuConsole *con)
          ssd->dcl.ops = &display_listener_gl_ops;
          ssd->dgc.ops = &gl_ctx_ops;
          ssd->gl_unblock_bh = qemu_bh_new(qemu_spice_gl_unblock_bh, ssd);
