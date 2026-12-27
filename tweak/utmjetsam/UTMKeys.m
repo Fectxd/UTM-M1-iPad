@@ -17,6 +17,7 @@
 - (id)keyboardFocusTarget;
 @end
 #include <dlfcn.h>
+#include <ptrauth.h>
 #include <notify.h>
 #include <os/log.h>
 #include <signal.h>
@@ -233,6 +234,49 @@ static BOOL isUTM(pid_t pid) {
     return pid > 0 && proc_pidpath(pid, path, sizeof(path)) > 0 && strstr(path, "/UTM.app/") != NULL;
 }
 
+/* debug 0.5.2: name the Objective-C method a return address falls in.  The
+ * shared cache strips C symbols but the runtime still knows every method's
+ * IMP, so take the closest IMP at or below the address in the same image. */
+static NSString *symbolicate(uintptr_t addr) {
+    Dl_info info;
+    if (!dladdr((const void *)addr, &info) || !info.dli_fname) {
+        return [NSString stringWithFormat:@"0x%lx ?", (unsigned long)addr];
+    }
+    const char *base = strrchr(info.dli_fname, '/');
+    base = base ? base + 1 : info.dli_fname;
+    uintptr_t best = 0;
+    NSString *bestName = nil;
+    unsigned int nclasses = 0;
+    const char **names = objc_copyClassNamesForImage(info.dli_fname, &nclasses);
+    for (unsigned int i = 0; i < nclasses; i++) {
+        Class cls = objc_getClass(names[i]);
+        for (int meta = 0; meta < 2 && cls; meta++) {
+            Class c = meta ? object_getClass((id)cls) : cls;
+            unsigned int nm = 0;
+            Method *methods = class_copyMethodList(c, &nm);
+            for (unsigned int m = 0; m < nm; m++) {
+                uintptr_t imp = (uintptr_t)ptrauth_strip((void *)method_getImplementation(methods[m]),
+                                                         ptrauth_key_function_pointer);
+                if (imp <= addr && imp > best) {
+                    best = imp;
+                    bestName = [NSString stringWithFormat:@"%c[%s %s]", meta ? '+' : '-', names[i],
+                                                         sel_getName(method_getName(methods[m]))];
+                }
+            }
+            free(methods);
+        }
+    }
+    free(names);
+    if (bestName && addr - best < 0x10000) {
+        return [NSString stringWithFormat:@"%s %@ +0x%lx", base, bestName, (unsigned long)(addr - best)];
+    }
+    if (info.dli_sname) {
+        return [NSString stringWithFormat:@"%s %s +0x%lx", base, info.dli_sname,
+                                          (unsigned long)(addr - (uintptr_t)info.dli_saddr)];
+    }
+    return [NSString stringWithFormat:@"%s +0x%lx", base, (unsigned long)(addr - (uintptr_t)info.dli_fbase)];
+}
+
 static void hooked_setPolicy(id self, SEL _cmd, id policy) {
     orig_setPolicy(self, _cmd, policy);
     pid_t pid = pidOfFocusTarget(policy);
@@ -242,13 +286,16 @@ static void hooked_setPolicy(id self, SEL _cmd, id policy) {
         id target = [policy respondsToSelector:@selector(keyboardFocusTarget)] ? [policy keyboardFocusTarget] : nil;
         os_log(gLog, "UTMKeys: keyboard focus -> pid %d (%{public}@)", pid, [target description] ?: @"nil");
     }
-    if (pid > 0 && gCapturePid && !isUTM(pid)) {
-        /* debug 0.5.1: who moved focus away from UTM while we were capturing (Spotlight?) */
-        NSArray *bt = [NSThread callStackSymbols];
-        NSString *j = [[bt subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)40, bt.count))] componentsJoinedByString:@"\n"];
-        for (NSUInteger o = 0; o < j.length; o += 900) {
-            os_log(gLog, "UTMKeys: focus stolen bt: %{public}@",
-                   [j substringWithRange:NSMakeRange(o, MIN((NSUInteger)900, j.length - o))]);
+    static int stolenLogged;
+    if (pid > 0 && gCapturePid && !isUTM(pid) && stolenLogged < 3) {
+        /* debug 0.5.2: who moved focus away from UTM while we were capturing
+         * (Spotlight): one line per frame, Objective-C methods named */
+        stolenLogged++;
+        NSArray<NSNumber *> *frames = [NSThread callStackReturnAddresses];
+        NSUInteger n = MIN((NSUInteger)48, frames.count);
+        for (NSUInteger i = 0; i < n; i++) {
+            os_log(gLog, "UTMKeys: steal#%d #%02lu %{public}@", stolenLogged, (unsigned long)i,
+                   symbolicate((uintptr_t)ptrauth_strip((void *)(uintptr_t)frames[i].unsignedLongLongValue, ptrauth_key_return_address)));
         }
     }
     if (pid <= 0) {
