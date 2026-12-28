@@ -164,8 +164,6 @@
 				<integer>0</integer>
 				<integer>1</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 			</array>
 			<key>ExcludeTargets</key>
@@ -432,8 +430,6 @@
 				<integer>0</integer>
 				<integer>1</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 			</array>
 		</dict>
@@ -636,8 +632,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -820,8 +814,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -1004,8 +996,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -1188,8 +1178,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -1372,8 +1360,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -1556,8 +1542,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -1740,8 +1724,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -1924,8 +1906,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -2108,8 +2088,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -2292,8 +2270,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -2476,8 +2452,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -2660,8 +2634,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -2844,8 +2816,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -3028,8 +2998,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
@@ -3212,8 +3180,6 @@
 				<integer>58</integer>
 				<integer>41</integer>
 				<integer>2</integer>
-				<integer>6</integer>
-				<integer>7</integer>
 				<integer>3</integer>
 				<integer>4</integer>
 				<integer>5</integer>
