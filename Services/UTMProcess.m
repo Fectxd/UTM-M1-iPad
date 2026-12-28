@@ -56,6 +56,13 @@ static void *startProcess(void *args) {
     }
     envp[envc] = NULL;
     setenv("TMPDIR", NSFileManager.defaultManager.temporaryDirectory.path.UTF8String, 1);
+    /* UTM fork: DXMT skips reloading render targets a pass's only draw
+     * overwrites (Settings > UTM > Skip Redundant Render Target Reloads). */
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"DXMTElideLoad"]) {
+        setenv("UTM_ELIDE_LOAD", "1", 1);
+    } else {
+        unsetenv("UTM_ELIDE_LOAD");
+    }
     /* UTM fork: native BC textures.  Services/UTMNativeBC.m (iOS targets)
      * installs them when UTM loads and leaves the outcome in the environment;
      * DXMT's winemetal reads UTM_NATIVE_BC_ACTIVE.  Put it in this VM's log. */
@@ -66,10 +73,6 @@ static void *startProcess(void *args) {
             setenv("UTM_NATIVE_BC_ACTIVE", "0", 1);
         }
     }
-    /* UTM fork: Neptune's host profiler (per-ring busy/idle time and per-D3D-call
-     * cost every 10 s in the debug log), for finding where frame time goes */
-    setenv("NPT_DEBUG", "profile", 0);
-    setenv("NPT_PROFILE_PERIOD_MS", "10000", 0);
     
     const char *currentDirectoryPath = self.currentDirectoryUrl.path.UTF8String;
     if (currentDirectoryPath) {

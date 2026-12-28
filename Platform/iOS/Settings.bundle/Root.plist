@@ -237,25 +237,27 @@
 		</dict>
 		<dict>
 			<key>Type</key>
-			<string>PSMultiValueSpecifier</string>
+			<string>PSToggleSwitchSpecifier</string>
 			<key>Title</key>
-			<string>Guest Refresh Rate</string>
+			<string>Vulkan 4K Memory Mapping</string>
 			<key>Key</key>
-			<string>QEMUGuestRefreshRate</string>
+			<string>QEMUVulkan4KGranule</string>
 			<key>DefaultValue</key>
-			<integer>0</integer>
-			<key>Titles</key>
+			<false/>
+			<key>ExcludeTargets</key>
 			<array>
-				<string>Match Screen</string>
-				<string>90 Hz</string>
-				<string>120 Hz</string>
+				<string>iOS-Remote</string>
 			</array>
-			<key>Values</key>
-			<array>
-				<integer>0</integer>
-				<integer>90</integer>
-				<integer>120</integer>
-			</array>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+			<key>Title</key>
+			<string>Skip Redundant Render Target Reloads (Experimental)</string>
+			<key>Key</key>
+			<string>DXMTElideLoad</string>
+			<key>DefaultValue</key>
+			<false/>
 			<key>ExcludeTargets</key>
 			<array>
 				<string>iOS-Remote</string>

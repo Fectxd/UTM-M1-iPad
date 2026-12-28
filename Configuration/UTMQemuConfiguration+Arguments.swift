@@ -654,7 +654,11 @@ import Virtualization // for getting network interfaces
             if isTSOUsed {
                 "tso=on"
             }
-            if isVulkanSupported {
+            // UTM fork: upstream forces the private 4K IPA granule whenever
+            // Vulkan is on; on M1 iPads it can reboot the device.  The 16K
+            // granule works for blobs thanks to the blob-alignment patches,
+            // so keep it unless Settings > UTM > Vulkan 4K Memory Mapping.
+            if isVulkanSupported && UserDefaults.standard.bool(forKey: "QEMUVulkan4KGranule") {
                 "ipa-granule-size=0x1000"
             }
             f()
@@ -952,18 +956,11 @@ import Virtualization // for getting network interfaces
         isSam460ex
     }
     
-    /// UTM fork: refresh rate the virtual display reports to the guest.  The
-    /// Windows display driver derives its emulated vsync from it, and flips
-    /// wait for the next vsync tick, so at 60 Hz a frame that misses a tick
-    /// waits a whole 16.7 ms (onscreen benchmarks settle near 45 fps while
-    /// offscreen runs >100).  A higher rate shortens that wait; the iPad still
-    /// shows at most its own refresh rate.  Settings > UTM > Guest Refresh Rate.
+    /// Refresh rate the virtual display reports to the guest: the host
+    /// screen's.  (A fixed 90/120 Hz override was measured slower in every
+    /// mode and removed.)
     private var guestRefreshRate: Int? {
-        let chosen = UserDefaults.standard.integer(forKey: "QEMUGuestRefreshRate")
-        if chosen > 0 {
-            return chosen
-        }
-        return qemu.hostRefreshRate
+        qemu.hostRefreshRate
     }
 
     @QEMUArgumentBuilder private func driveArgument(for drive: UTMQemuConfigurationDrive, busInterfaceMap: inout [String: Int], disableBootIndex: Bool = false) -> [QEMUArgument] {

@@ -257,7 +257,6 @@ private func utmObserveAppStateForMemlimit() {
         }
     }
 }
-private let memoryDevice = MTLCreateSystemDefaultDevice()
 
 private func logMemory() {
     // UTM fork: RunningBoard re-applies a *fatal* 8192 MB "Hard Active" limit
@@ -265,7 +264,7 @@ private func logMemory() {
     // limit Main sets at launch.  Re-assert it on every tick so crossing 8 GB
     // is no longer an instant per-process jetsam kill (Virtual Mac avoids the
     // same reset by running its VMM as a launchd daemon).
-    let limit = utmReassertMemlimit(reason: "tick")
+    _ = utmReassertMemlimit(reason: "tick")
     var info = task_vm_info_data_t()
     var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
     let kr = withUnsafeMutablePointer(to: &info) {
@@ -274,48 +273,11 @@ private func logMemory() {
         }
     }
     let mb: (UInt64) -> UInt64 = { $0 / 1_048_576 }
-    let metal = mb(UInt64(memoryDevice?.currentAllocatedSize ?? 0))
-    let avail = mb(UInt64(max(0, utmEffectiveHeadroom())))
     if kr != KERN_SUCCESS {
-        logger.error("MEM: task_info failed kr=\(kr) count=\(count); metal \(metal) MB avail \(avail) MB")
+        logger.error("MEM: task_info failed kr=\(kr) count=\(count)")
         return
     }
     utmUpdateLimitGuard(footprintMB: mb(info.phys_footprint))
-    logger.info("MEM: fds \(utmOpenFileCount()) | limit \(limit) MB | footprint \(mb(info.phys_footprint)) MB peak \(mb(UInt64(bitPattern: info.ledger_phys_footprint_peak))) | graphics \(mb(UInt64(bitPattern: info.ledger_tag_graphics_footprint))) | metal \(metal) | internal \(mb(info.internal)) | compressed \(mb(info.compressed)) | avail \(avail) MB")
-}
-
-/// Walk the address space and sum resident+compressed pages by VM user tag
-/// and share mode, so "internal" can be split into guest RAM, malloc,
-/// shared memory blobs, IOKit/Metal, etc.  Logged every 30 s, top 8 groups.
-private var regionTick = 0
-private func logRegions() {
-    var totals: [String: UInt64] = [:]
-    var address: vm_address_t = 0
-    var depth: natural_t = 0
-    while true {
-        var size: vm_size_t = 0
-        var info = vm_region_submap_info_data_64_t()
-        var count = mach_msg_type_number_t(MemoryLayout<vm_region_submap_info_data_64_t>.stride / MemoryLayout<natural_t>.stride)
-        let kr = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                vm_region_recurse_64(mach_task_self_, &address, &size, &depth, $0, &count)
-            }
-        }
-        if kr != KERN_SUCCESS { break }
-        if info.is_submap != 0 {
-            depth += 1
-            continue
-        }
-        let pages = UInt64(info.pages_resident) + UInt64(info.pages_swapped_out)
-        if pages > 0 {
-            let key = "tag\(info.user_tag)/sm\(info.share_mode)"
-            totals[key, default: 0] += pages * UInt64(vm_page_size)
-        }
-        address += size
-    }
-    let top = totals.sorted { $0.value > $1.value }.prefix(8)
-        .map { "\($0.key)=\($0.value / 1_048_576)" }.joined(separator: " ")
-    logger.info("MEM regions (MB): \(top)")
 }
 
 private func startMemoryMonitor() {
@@ -326,10 +288,6 @@ private func startMemoryMonitor() {
     timer.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(3))
     timer.setEventHandler {
         logMemory()
-        regionTick += 1
-        if regionTick % 30 == 0 {
-            logRegions()
-        }
     }
     timer.resume()
     memoryTimer = timer

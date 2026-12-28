@@ -203,6 +203,6 @@
 
 /* UTM fork */
 
-/* UTM fork: refresh rate of the virtual display (Windows paces presents to it) */
-"Guest Refresh Rate" = "虚拟显示器刷新率";
-"Match Screen" = "跟随屏幕";
+/* UTM fork: Vulkan without the private 4K IPA granule (16K + blob alignment) */
+"Vulkan 4K Memory Mapping" = "Vulkan 使用 4K 内存映射（上游行为，可能导致整机重启）";
+"Skip Redundant Render Target Reloads (Experimental)" = "跳过多余的渲染目标读回（实验）";

@@ -1,6 +1,5 @@
-diff -ruN a/src/airconv/airconv_public.h b2/src/airconv/airconv_public.h
---- a/src/airconv/airconv_public.h	2026-12-14 16:14:48.414099854 +0800
-+++ b/src/airconv/airconv_public.h	2026-12-15 16:23:02.638272406 +0800
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
 @@ -257,6 +257,9 @@
     * bit-reinterprets, and Metal rejects the pipeline otherwise). */
    uint32_t uint_output_reg_mask;
@@ -11,9 +10,8 @@ diff -ruN a/src/airconv/airconv_public.h b2/src/airconv/airconv_public.h
  };
  
  struct SM50_IA_INPUT_ELEMENT {
-diff -ruN a/src/airconv/dxbc_converter.cpp b2/src/airconv/dxbc_converter.cpp
---- a/src/airconv/dxbc_converter.cpp	2026-12-14 16:14:49.322118048 +0800
-+++ b/src/airconv/dxbc_converter.cpp	2026-12-15 16:23:02.638441518 +0800
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
 @@ -253,6 +253,7 @@
    uint32_t pso_unorm_output_reg_mask = 0;
    uint32_t pso_uint_output_reg_mask = 0;
@@ -38,9 +36,8 @@ diff -ruN a/src/airconv/dxbc_converter.cpp b2/src/airconv/dxbc_converter.cpp
      for (auto &p : pShaderInternal->signature_handlers) {
        p(sig_ctx);
      }
-diff -ruN a/src/airconv/dxbc_converter.hpp b2/src/airconv/dxbc_converter.hpp
---- a/src/airconv/dxbc_converter.hpp	2026-12-14 16:14:48.818107949 +0800
-+++ b/src/airconv/dxbc_converter.hpp	2026-12-22 00:10:39.933033942 +0800
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
 @@ -275,6 +275,9 @@
  pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element);
  
@@ -68,9 +65,8 @@ diff -ruN a/src/airconv/dxbc_converter.hpp b2/src/airconv/dxbc_converter.hpp
  };
  
  struct MeshOutputContext {
-diff -ruN a/src/airconv/dxbc_converter_basicblock.cpp b2/src/airconv/dxbc_converter_basicblock.cpp
---- a/src/airconv/dxbc_converter_basicblock.cpp	2026-12-14 16:14:50.234136321 +0800
-+++ b/src/airconv/dxbc_converter_basicblock.cpp	2026-12-22 00:10:39.933715870 +0800
+--- a/src/airconv/dxbc_converter_basicblock.cpp
++++ b/src/airconv/dxbc_converter_basicblock.cpp
 @@ -320,6 +320,23 @@
    };
  }
@@ -95,9 +91,8 @@ diff -ruN a/src/airconv/dxbc_converter_basicblock.cpp b2/src/airconv/dxbc_conver
  std::function<IRValue(pvalue)> pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
    return [=](pvalue ret) {
      return make_irvalue_bind([=](context ctx) -> IRValue {
-diff -ruN a/src/airconv/dxbc_signature.cpp b2/src/airconv/dxbc_signature.cpp
---- a/src/airconv/dxbc_signature.cpp	2026-12-14 16:14:49.822128066 +0800
-+++ b/src/airconv/dxbc_signature.cpp	2026-12-22 00:10:39.934129239 +0800
+--- a/src/airconv/dxbc_signature.cpp
++++ b/src/airconv/dxbc_signature.cpp
 @@ -637,6 +637,11 @@
            });
          }
@@ -110,9 +105,8 @@ diff -ruN a/src/airconv/dxbc_signature.cpp b2/src/airconv/dxbc_signature.cpp
              ctx.unorm_output_reg_mask & (1 << reg))
            ctx.epilogue >> pop_output_reg_fix_unorm(reg, mask, assigned_index);
          else
-diff -ruN a/src/d3d11/d3d11_buffer.cpp b2/src/d3d11/d3d11_buffer.cpp
---- a/src/d3d11/d3d11_buffer.cpp	2026-12-20 18:22:49.502508540 +0800
-+++ b/src/d3d11/d3d11_buffer.cpp	2026-12-21 08:45:35.627055168 +0800
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
 @@ -22,6 +22,42 @@
  #include "dxmt_dynamic.hpp"
  #include "dxmt_format.hpp"
@@ -167,9 +161,8 @@ diff -ruN a/src/d3d11/d3d11_buffer.cpp b2/src/d3d11/d3d11_buffer.cpp
    *ppBuffer = reinterpret_cast<ID3D11Buffer *>(ref(new D3D11Buffer(pDesc, pInitialData, pDevice)));
    return S_OK;
  }
-diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
---- a/src/d3d11/d3d11_context_impl.cpp	2026-12-14 16:14:57.598283872 +0800
-+++ b/src/d3d11/d3d11_context_impl.cpp	2026-12-22 02:43:09.135646992 +0800
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
 @@ -20,7 +20,28 @@
   * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
   */
@@ -209,37 +202,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
        TextureViewDescriptor src_desc;
        src_desc.format = format;
        src_desc.type = src->textureType();
-@@ -1552,6 +1576,15 @@
- 
-       auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
-       auto warp_count = (VertexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
-+      {
-+        /* UTM fork diagnostics (utm-gsdraw): the first GS draws, for the
-+         * 3DMark sky/ground speckle bug */
-+        static std::atomic<unsigned> utm_gs_draws{0};
-+        if (utm_gs_draws.fetch_add(1) < 48)
-+          WARN("utm-gsdraw: topo=", unsigned(topo), " verts=", VertexCountPerInstance, " inst=", InstanceCount,
-+               " vpw=", vertex_per_warp, " inc=", vertex_increment_per_wrap, " warps=", warp_count,
-+               " max_tg=", max_object_threadgroups);
-+      }
- 
-       if (warp_count * InstanceCount > max_object_threadgroups) {
-         WARN("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
-@@ -1588,6 +1621,13 @@
-       auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
-       auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
-       auto warp_count = (IndexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
-+      {
-+        static std::atomic<unsigned> utm_gs_idraws{0};
-+        if (utm_gs_idraws.fetch_add(1) < 48)
-+          WARN("utm-gsdraw: indexed topo=", unsigned(topo), " idx=", IndexCountPerInstance, " inst=", InstanceCount,
-+               " vpw=", vertex_per_warp, " inc=", vertex_increment_per_wrap, " warps=", warp_count,
-+               " max_tg=", max_object_threadgroups);
-+      }
- 
-       if (warp_count * InstanceCount > max_object_threadgroups) {
-         WARN("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
-@@ -3949,9 +3989,10 @@
+@@ -3949,9 +3973,10 @@
      UseCopySource(staging_src);
      EmitOP([staging = std::move(staging_src), dst_ = std::move(dst), cmd = std::move(cmd), bc_format, block_x,
              block_y, block_bytes, size](ArgumentEncodingContext &enc) {
@@ -253,19 +216,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
        auto [src, src_sub_offset] = enc.access(staging->buffer(), 0, staging->length, ResourceAccess::Read);
        auto [upload, upload_offset] = enc.queue().AllocateStagingBuffer((uint64_t)bytes_per_image * size.depth, 16);
        const uint8_t *src_cpu = reinterpret_cast<const uint8_t *>(src->mappedMemory(0)) + src_sub_offset;
-@@ -4471,12 +4512,22 @@
-     std::lock_guard<mutex_t> lock(mutex);
- 
-     if (auto dst = GetTexture(cmd.pDst)) {
-+      if (dst->pixelFormat() == WMTPixelFormatA8Unorm && dst->width() <= 512) {
-+        /* UTM fork diagnostics (utm-a8up): do small A8 textures (Direct2D
-+         * masks / ramps, Word shadow bug) ever receive their contents? */
-+        static std::atomic<unsigned> utm_a8up{0};
-+        if (utm_a8up.fetch_add(1) < 64)
-+          WARN("utm-a8up: ", dst->width(), "x", dst->height(), " mip=", cmd.Dst.MipLevel, " slice=", cmd.Dst.ArraySlice,
-+               " size=", cmd.DstSize.width, "x", cmd.DstSize.height, " pitch=", SrcRowPitch,
-+               " data=", pSrcData ? 1 : 0, " first=", pSrcData ? unsigned(*(const uint8_t *)pSrcData) : 0u);
-+      }
+@@ -4474,9 +4499,10 @@
        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
          /* pSrcData is BC blocks (SrcRowPitch = bytes per block row); the
           * Metal texture is uncompressed, so decompress on the way in */
@@ -279,7 +230,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
          uint32_t src_block_rows = (cmd.DstSize.height + 3) / 4;
          /* an app-provided pitch (UpdateSubresource) can be smaller than a
           * tight block row; never read past it */
-@@ -4721,7 +4772,13 @@
+@@ -4721,7 +4747,13 @@
  
      EmitOP([texture = pRenderTargetView->texture(), view = pRenderTargetView->viewId(),
            clear_color = std::move(clear_color), array_length = props.RenderTargetArrayLength](ArgumentEncodingContext &enc) mutable {
@@ -294,7 +245,7 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
      });
    }
  
-@@ -4861,11 +4918,18 @@
+@@ -4861,11 +4893,18 @@
              continue;
            }
            auto &color = info.colors[rtv.RenderTargetIndex];
@@ -315,7 +266,15 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
          };
  
          if (dsv.Texture.ptr()) {
-@@ -5154,7 +5218,23 @@
+@@ -4896,6 +4935,7 @@
+         info.render_target_array_length = render_target_array;
+         info.tile_barrier_pso_key.raster_sample_count = sample_count;
+       });
++      utm_first_draw_pending_ = true;
+     }
+ 
+     cmdbuf_state = CommandBufferState::RenderEncoderActive;
+@@ -5154,7 +5194,26 @@
    template <bool IndexedDraw>
    DrawCallStatus
    FinalizeCurrentRenderPipeline() {
@@ -332,14 +291,17 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
 +    }
      if (state_.ShaderStages[PipelineStage::Hull].Shader) {
 +      if (skip_tess) {
-+        static std::atomic<uint32_t> utm_tess_skipped{0}; static std::atomic<int64_t> utm_tess_last{0};
-+        { uint32_t n = utm_tess_skipped.fetch_add(1) + 1; int64_t now = (int64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); int64_t prev = utm_tess_last.load(); if (now - prev >= 1000 && utm_tess_last.compare_exchange_strong(prev, now)) WARN("utm-tess: skipped tessellation draws, total ", n, " (mesh mode ", mesh_mode, ")"); }
++        static bool utm_tess_warned = false;
++        if (!utm_tess_warned) {
++          utm_tess_warned = true;
++          WARN("utm-tess: skipping tessellation draws (mesh pipeline unsafe on this GPU, mode ", mesh_mode, ")");
++        }
 +        return DrawCallStatus::Invalid;
 +      }
        return FinalizeTessellationRenderPipeline<IndexedDraw>();
      }
      if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
-@@ -5162,6 +5242,11 @@
+@@ -5162,6 +5221,11 @@
      auto GS = GetManagedShader<PipelineStage::Geometry>();
      if (GS) {
        if (GS->reflection().GeometryShader.GSPassThrough == ~0u) {
@@ -351,9 +313,99 @@ diff -ruN a/src/d3d11/d3d11_context_impl.cpp b2/src/d3d11/d3d11_context_impl.cpp
          return FinalizeGeometryRenderPipeline<IndexedDraw>();
        }
      }
-diff -ruN a/src/d3d11/d3d11_device.cpp b2/src/d3d11/d3d11_device.cpp
---- a/src/d3d11/d3d11_device.cpp	2026-12-14 23:04:47.927105991 +0800
-+++ b/src/d3d11/d3d11_device.cpp	2026-12-22 23:22:31.303542116 +0800
+@@ -5203,6 +5267,69 @@
+     return DrawCallStatus::Ordinary;
+   }
+ 
++  /* UTM fork (utm-elide): which bound colour targets the next draw is
++   * guaranteed to overwrite completely if it covers its viewport: the
++   * viewport and scissor cover the target, the target's blend is off with
++   * a full write mask, the pixel shader writes it and can't drop pixels,
++   * and no depth/stencil test runs.  UTM_ELIDE_LOAD=1 enables it. */
++  uint8_t
++  UtmElideMask() {
++    static const bool enabled = [] {
++      const char *v = getenv("UTM_ELIDE_LOAD");
++      bool on = v && v[0] == '1';
++      if (on)
++        WARN("utm-elide: skipping reloads of fully overwritten render targets");
++      return on;
++    }();
++    if (!enabled || state_.OutputMerger.NumRTVs == 0)
++      return 0;
++    auto PS = GetManagedShader<PipelineStage::Pixel>();
++    if (!PS || PS->utm_uses_discard())
++      return 0;
++    if (state_.OutputMerger.DSV) {
++      IMTLD3D11DepthStencilState *ds =
++          state_.OutputMerger.DepthStencilState ? state_.OutputMerger.DepthStencilState : default_depth_stencil_state;
++      if (ds->IsEnabled()) /* the default state tests depth */
++        return 0;
++    }
++    if (state_.OutputMerger.SampleMask != 0xffffffff || state_.Rasterizer.NumViewports != 1)
++      return 0;
++    const auto &vp = state_.Rasterizer.viewports[0];
++    const float w = (float)state_.OutputMerger.RenderTargetWidth, h = (float)state_.OutputMerger.RenderTargetHeight;
++    if (vp.TopLeftX > 0.f || vp.TopLeftY > 0.f || vp.TopLeftX + vp.Width < w || vp.TopLeftY + vp.Height < h)
++      return 0;
++    IMTLD3D11RasterizerState *rs = state_.Rasterizer.RasterizerState ? state_.Rasterizer.RasterizerState : default_rasterizer_state;
++    if (rs->IsScissorEnabled()) {
++      if (state_.Rasterizer.NumScissorRects < 1)
++        return 0;
++      const auto &sr = state_.Rasterizer.scissor_rects[0];
++      if (sr.left > 0 || sr.top > 0 || sr.right < (LONG)w || sr.bottom < (LONG)h)
++        return 0;
++    }
++    D3D11_BLEND_DESC1 bd;
++    if (state_.OutputMerger.BlendState) {
++      state_.OutputMerger.BlendState->GetDesc1(&bd);
++    } else {
++      bd = {};
++      bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
++    }
++    if (bd.AlphaToCoverageEnable)
++      return 0;
++    const uint32_t ps_rts = PS->reflection().PSValidRenderTargets;
++    uint8_t mask = 0;
++    for (unsigned i = 0; i < state_.OutputMerger.NumRTVs && i < 8; i++) {
++      if (!state_.OutputMerger.RTVs[i])
++        continue;
++      const auto &rt = bd.RenderTarget[bd.IndependentBlendEnable ? i : 0];
++      if (rt.BlendEnable || rt.LogicOpEnable || rt.RenderTargetWriteMask != D3D11_COLOR_WRITE_ENABLE_ALL)
++        continue;
++      if (!(ps_rts & (1u << i)))
++        continue;
++      mask |= 1u << i;
++    }
++    return mask;
++  }
++
+   template <bool IndexedDraw>
+   DrawCallStatus
+   PreDraw() {
+@@ -5214,6 +5341,12 @@
+     if (status = FinalizeCurrentRenderPipeline<IndexedDraw>(); status == DrawCallStatus::Invalid) {
+       return status;
+     }
++    if (utm_first_draw_pending_) {
++      utm_first_draw_pending_ = false;
++      uint8_t mask = status == DrawCallStatus::Ordinary ? UtmElideMask() : 0;
++      if (mask)
++        EmitST([mask](ArgumentEncodingContext &enc) { enc.currentRenderEncoder()->utm_elide_mask = mask; });
++    }
+     UpdateVertexBuffer();
+     UpdateSOTargets();
+     if (dirty_state.any(DirtyState::DepthStencilState)) {
+@@ -5477,6 +5610,7 @@
+ protected:
+   MTLD3D11Device *device;
+   CommandBufferState cmdbuf_state = CommandBufferState::Idle;
++  bool utm_first_draw_pending_ = false; /* utm-elide */
+   CommandBufferState previous_render_pipeline_state = CommandBufferState::Idle;
+   ContextInternalState &ctx_state;
+   ContextInternalState::device_mutex_t &mutex;
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
 @@ -44,6 +44,22 @@
  class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory {
  friend class MTLD3D11DXGIDevice;
@@ -387,9 +439,8 @@ diff -ruN a/src/d3d11/d3d11_device.cpp b2/src/d3d11/d3d11_device.cpp
      if (GetMTLDevice().supportsTextureSampleCount(SampleCount)) {
        *pNumQualityLevels = 1; // always 1: in metal there is no concept of
                                // Quality Level (so is it in vulkan iirc)
-diff -ruN a/src/d3d11/d3d11_pipeline.cpp b2/src/d3d11/d3d11_pipeline.cpp
---- a/src/d3d11/d3d11_pipeline.cpp	2026-12-14 16:14:55.038232578 +0800
-+++ b/src/d3d11/d3d11_pipeline.cpp	2026-12-16 11:29:05.066309658 +0800
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
 @@ -43,7 +43,8 @@
            pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
            depth_stencil_format == WMTPixelFormatInvalid,
@@ -408,9 +459,8 @@ diff -ruN a/src/d3d11/d3d11_pipeline.cpp b2/src/d3d11/d3d11_pipeline.cpp
  
      info.input_primitive_topology = topology_class;
      info.raster_sample_count = SampleCount;
-diff -ruN a/src/d3d11/d3d11_pipeline.hpp b2/src/d3d11/d3d11_pipeline.hpp
---- a/src/d3d11/d3d11_pipeline.hpp	2026-12-14 16:14:52.178175273 +0800
-+++ b/src/d3d11/d3d11_pipeline.hpp	2026-12-22 00:10:50.549737174 +0800
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
 @@ -139,9 +139,79 @@
  } // namespace std
  
@@ -491,9 +541,8 @@ diff -ruN a/src/d3d11/d3d11_pipeline.hpp b2/src/d3d11/d3d11_pipeline.hpp
  /* D3D11 leaves color writes undefined when the shader output and RTV
   * component types mismatch; Metal instead fails pipeline creation.
   * Drop only writes a mismatch can actually reach: float-declared
-diff -ruN a/src/d3d11/d3d11_pipeline_gs.cpp b2/src/d3d11/d3d11_pipeline_gs.cpp
---- a/src/d3d11/d3d11_pipeline_gs.cpp	2026-12-14 16:14:56.054252936 +0800
-+++ b/src/d3d11/d3d11_pipeline_gs.cpp	2026-12-21 09:10:52.143111003 +0800
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
 @@ -33,7 +33,7 @@
          depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
          pBlendState(pDesc->BlendState),
@@ -545,9 +594,8 @@ diff -ruN a/src/d3d11/d3d11_pipeline_gs.cpp b2/src/d3d11/d3d11_pipeline_gs.cpp
  
    CompiledShader *VertexShader;
    CompiledShader *PixelShader;
-diff -ruN a/src/d3d11/d3d11_pipeline_ts.cpp b2/src/d3d11/d3d11_pipeline_ts.cpp
---- a/src/d3d11/d3d11_pipeline_ts.cpp	2026-12-14 16:14:56.658265038 +0800
-+++ b/src/d3d11/d3d11_pipeline_ts.cpp	2026-12-20 20:49:22.277085715 +0800
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
 @@ -17,6 +17,26 @@
   */
  
@@ -604,9 +652,8 @@ diff -ruN a/src/d3d11/d3d11_pipeline_ts.cpp b2/src/d3d11/d3d11_pipeline_ts.cpp
  
      info.raster_sample_count = SampleCount;
      // so far it's a fixed constant
-diff -ruN a/src/d3d11/d3d11_resource_helper.cpp b2/src/d3d11/d3d11_resource_helper.cpp
---- a/src/d3d11/d3d11_resource_helper.cpp	2026-12-14 16:14:58.258297097 +0800
-+++ b/src/d3d11/d3d11_resource_helper.cpp	2026-12-22 10:44:18.102528904 +0800
+--- a/src/d3d11/d3d11_resource_helper.cpp
++++ b/src/d3d11/d3d11_resource_helper.cpp
 @@ -360,12 +360,21 @@
            metal_format.PixelFormat == WMTPixelFormatR32Sint ||
            (metal_format.PixelFormat == WMTPixelFormatRG32Uint &&
@@ -657,9 +704,8 @@ diff -ruN a/src/d3d11/d3d11_resource_helper.cpp b2/src/d3d11/d3d11_resource_help
          if (!pDevice->GetMTLDevice().supportsTextureSampleCount(SampleCount)) {
            ERR("CreateMTLTextureDescriptorInternal: sample count ", SampleCount,
                " is not supported.");
-diff -ruN a/src/d3d11/d3d11_shader.cpp b2/src/d3d11/d3d11_shader.cpp
---- a/src/d3d11/d3d11_shader.cpp	2026-12-14 16:14:51.270157079 +0800
-+++ b/src/d3d11/d3d11_shader.cpp	2026-12-15 16:23:02.639945476 +0800
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
 @@ -172,6 +172,7 @@
    h.update(variant.unorm_output_reg_mask);
    h.update(variant.uint_output_reg_mask);
@@ -676,9 +722,8 @@ diff -ruN a/src/d3d11/d3d11_shader.cpp b2/src/d3d11/d3d11_shader.cpp
  
      sm50_bitcode_t compile_result = nullptr;
      sm50_error_t sm50_err = nullptr;
-diff -ruN a/src/d3d11/d3d11_shader.hpp b2/src/d3d11/d3d11_shader.hpp
---- a/src/d3d11/d3d11_shader.hpp	2026-12-14 16:14:50.638144416 +0800
-+++ b/src/d3d11/d3d11_shader.hpp	2026-12-15 16:23:02.640048267 +0800
+--- a/src/d3d11/d3d11_shader.hpp
++++ b/src/d3d11/d3d11_shader.hpp
 @@ -106,8 +106,10 @@
    uint32_t unorm_output_reg_mask;
    uint32_t uint_output_reg_mask;
@@ -690,9 +735,18 @@ diff -ruN a/src/d3d11/d3d11_shader.hpp b2/src/d3d11/d3d11_shader.hpp
             dual_source_blending == rhs.dual_source_blending &&
             disable_depth_output == rhs.disable_depth_output &&
             unorm_output_reg_mask == rhs.unorm_output_reg_mask &&
-diff -ruN a/src/d3d11/d3d11_texture.cpp b2/src/d3d11/d3d11_texture.cpp
---- a/src/d3d11/d3d11_texture.cpp	2026-12-21 20:20:13.359849515 +0800
-+++ b/src/d3d11/d3d11_texture.cpp	2026-12-21 20:20:13.420402428 +0800
+@@ -218,6 +220,9 @@
+   virtual CompiledShader *get_shader(ShaderVariant variant) = 0;
+   virtual const Sha1Digest& sha1() = 0;
+   virtual void dump() = 0;
++  /* UTM fork (utm-elide): true unless the bytecode was scanned and holds no
++   * discard instruction (conservative default). */
++  virtual bool utm_uses_discard() { return true; }
+ 
+   virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &key) = 0;
+   virtual void update_cached_variant(Sha1Digest &key, WMT::DispatchData data) = 0;
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
 @@ -18,9 +18,9 @@
      WMT::Texture target, const MTL_DXGI_FORMAT_DESC &format, uint32_t width, uint32_t height, uint32_t depth,
      uint32_t level, uint32_t slice, const void *data, uint32_t row_pitch, uint32_t slice_pitch
@@ -706,9 +760,8 @@ diff -ruN a/src/d3d11/d3d11_texture.cpp b2/src/d3d11/d3d11_texture.cpp
    size_t src_bytes_per_row = ((width + 3) / 4) * (size_t)BCBlockSize(format.EmulatedBC);
    size_t src_bytes_per_row_valid = std::min<size_t>(row_pitch, src_bytes_per_row);
  
-diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device.cpp
---- a/src/d3d11/d3d11_texture_device.cpp	2026-12-20 18:22:49.498508466 +0800
-+++ b/src/d3d11/d3d11_texture_device.cpp	2026-12-22 21:38:06.305324539 +0800
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
 @@ -17,8 +17,46 @@
   * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
   */
@@ -756,68 +809,23 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device
  #include "d3d11_enumerable.hpp"
  #include "d3d11_view.hpp"
  #include "dxmt_dynamic.hpp"
-@@ -32,6 +70,21 @@
- #endif
- 
- namespace dxmt {
-+/* UTM fork diagnostics (utm-shm): live shm-backed shared textures (each owns
-+ * an fd and a mapping); logged every 32 changes to find the shared-surface
-+ * leak that ends in EMFILE after a few hours. */
-+static std::atomic<int64_t> utm_shm_live{0}, utm_shm_created{0};
-+static void utm_shm_live_changed(int d) {
-+  int64_t now = utm_shm_live += d;
-+  if (d > 0)
-+    utm_shm_created++;
-+  static std::atomic<unsigned> tick{0};
-+  if ((tick.fetch_add(1) & 31) == 0)
-+    WARN("utm-shm: live shared textures ", now, " (created ", utm_shm_created.load(), ")");
-+}
-+} // namespace dxmt
-+
-+namespace dxmt {
- 
- #pragma region DeviceTexture
- 
-@@ -160,6 +213,7 @@
-   ) :
-       TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice),
-       shm_pod_(pod) {
-+    utm_shm_live_changed(+1);
-         this->texture_ = std::move(u_texture);
-       }
- #endif
-@@ -168,6 +222,8 @@
+@@ -168,6 +206,7 @@
  #ifndef _WIN32
      if (shm_pod_.magic == DXN_SHARED_TEXTURE_MAGIC && shm_pod_.fd >= 0)
        close(shm_pod_.fd);
 +    if (shm_pod_.magic == DXN_SHARED_TEXTURE_MAGIC)
-+      utm_shm_live_changed(-1);
  #endif
      if (local_kmt_) {
        D3DKMT_DESTROYALLOCATION destroy = {};
-@@ -397,6 +453,21 @@
+@@ -397,6 +436,7 @@
    MTL_DXGI_FORMAT_DESC format_desc;
    MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
  
-+  {
-+    /* UTM fork diagnostics (utm-tex): small single-channel textures, the
-+     * kind Direct2D uses for masks and gradient ramps (Word shadow bug) */
-+    static std::atomic<unsigned> utm_tex_logged{0};
-+    if ((info.pixel_format == WMTPixelFormatA8Unorm || info.pixel_format == WMTPixelFormatR8Unorm) &&
-+        utm_tex_logged.fetch_add(1) < 96) {
-+      WARN(
-+          "utm-tex: dxgi=", unsigned(finalDesc.Format), " mtl=", unsigned(info.pixel_format), " ", info.width, "x",
-+          info.height, " mips=", unsigned(info.mipmap_level_count), " bind=", unsigned(finalDesc.BindFlags),
-+          " usage=", unsigned(finalDesc.Usage), " cpu=", unsigned(finalDesc.CPUAccessFlags),
-+          " init=", pInitialData ? 1 : 0
-+      );
-+    }
-+  }
 +
    auto &initializer = pDevice->GetDXMTDevice().queue().initializer;
  
    auto initialize = [&](Rc<TextureAllocation> &&allocation) {
-@@ -418,6 +489,20 @@
+@@ -418,6 +458,20 @@
  
    auto shared_flag =
        D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
@@ -838,7 +846,7 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device
  #ifndef _WIN32
    if (finalDesc.MiscFlags & shared_flag) {
      /* Native: no D3DKMT/NT handles; share as a linear texture over
-@@ -456,7 +541,7 @@
+@@ -456,7 +510,7 @@
  
      Flags<TextureAllocationFlag> flags;
      flags.set(TextureAllocationFlag::GpuPrivate);
@@ -847,7 +855,7 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device
        flags.set(TextureAllocationFlag::GpuReadonly);
      if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
        flags.set(TextureAllocationFlag::ShaderReadonly);
-@@ -514,7 +599,7 @@
+@@ -514,7 +568,7 @@
    flags.set(finalDesc.CPUAccessFlags ? TextureAllocationFlag::GpuManaged : TextureAllocationFlag::GpuPrivate);
    if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
      flags.set(TextureAllocationFlag::ShaderReadonly);
@@ -856,9 +864,8 @@ diff -ruN a/src/d3d11/d3d11_texture_device.cpp b2/src/d3d11/d3d11_texture_device
      flags.set(TextureAllocationFlag::GpuReadonly);
    if (single_subresource && (finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
      Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), 32, flags);
-diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b2/src/dxmt/dxmt_bc_emulation.cpp
---- a/src/dxmt/dxmt_bc_emulation.cpp	2026-12-16 21:59:48.567469754 +0800
-+++ b/src/dxmt/dxmt_bc_emulation.cpp	2026-12-21 23:26:03.395498384 +0800
+--- a/src/dxmt/dxmt_bc_emulation.cpp
++++ b/src/dxmt/dxmt_bc_emulation.cpp
 @@ -3,14 +3,73 @@
  #include "bcdec/bcdec.h"
  
@@ -1057,9 +1064,8 @@ diff -ruN a/src/dxmt/dxmt_bc_emulation.cpp b2/src/dxmt/dxmt_bc_emulation.cpp
      }
    }
  }
-diff -ruN a/src/dxmt/dxmt_bc_emulation.hpp b2/src/dxmt/dxmt_bc_emulation.hpp
---- a/src/dxmt/dxmt_bc_emulation.hpp	2026-12-21 16:43:20.242045879 +0800
-+++ b/src/dxmt/dxmt_bc_emulation.hpp	2026-12-21 23:26:03.395777165 +0800
+--- a/src/dxmt/dxmt_bc_emulation.hpp
++++ b/src/dxmt/dxmt_bc_emulation.hpp
 @@ -18,6 +18,23 @@
   *   BC6H             -> RGBA16Float                  8 B/texel
   */
@@ -1084,9 +1090,8 @@ diff -ruN a/src/dxmt/dxmt_bc_emulation.hpp b2/src/dxmt/dxmt_bc_emulation.hpp
  /* Texel size in bytes of the format `bc_format` is emulated as. */
  uint32_t BCEmulatedTexelSize(WMTPixelFormat bc_format);
  
-diff -ruN a/src/dxmt/dxmt_buffer.cpp b2/src/dxmt/dxmt_buffer.cpp
---- a/src/dxmt/dxmt_buffer.cpp	2026-12-16 17:57:23.432540153 +0800
-+++ b/src/dxmt/dxmt_buffer.cpp	2026-12-16 17:57:23.456570790 +0800
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
 @@ -133,7 +133,9 @@
        usage |= WMTTextureUsageShaderWrite;
        if (format == WMTPixelFormatR32Uint || format == WMTPixelFormatR32Sint ||
@@ -1098,9 +1103,8 @@ diff -ruN a/src/dxmt/dxmt_buffer.cpp b2/src/dxmt/dxmt_buffer.cpp
        }
      }
      info.usage = usage;
-diff -ruN a/src/dxmt/dxmt_command.cpp b2/src/dxmt/dxmt_command.cpp
---- a/src/dxmt/dxmt_command.cpp	2026-12-14 18:34:19.266516093 +0800
-+++ b/src/dxmt/dxmt_command.cpp	2026-12-15 16:23:02.640048267 +0800
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
 @@ -144,6 +144,13 @@
    // enforce array render target for now
    view = texture->checkViewUseArray(view, true);
@@ -1129,9 +1133,8 @@ diff -ruN a/src/dxmt/dxmt_command.cpp b2/src/dxmt/dxmt_command.cpp
    setcolor.bytes.set(temp);
    setcolor.length = sizeof(color);
    setcolor.index = kCustomBufferArgumentIndex0;
-diff -ruN a/src/dxmt/dxmt_command.hpp b2/src/dxmt/dxmt_command.hpp
---- a/src/dxmt/dxmt_command.hpp	2026-12-14 18:34:19.270516174 +0800
-+++ b/src/dxmt/dxmt_command.hpp	2026-12-15 16:23:02.640262377 +0800
+--- a/src/dxmt/dxmt_command.hpp
++++ b/src/dxmt/dxmt_command.hpp
 @@ -227,6 +227,7 @@
    std::unordered_map<WMTPixelFormat, WMT::Reference<WMT::RenderPipelineState>> pso_cache_;
    Rc<Texture> clearing_texture_;
@@ -1140,9 +1143,8 @@ diff -ruN a/src/dxmt/dxmt_command.hpp b2/src/dxmt/dxmt_command.hpp
  };
  
  class DepthStencilBlitContext {
-diff -ruN a/src/dxmt/dxmt_format.cpp b2/src/dxmt/dxmt_format.cpp
---- a/src/dxmt/dxmt_format.cpp	2026-12-14 23:04:57.527294624 +0800
-+++ b/src/dxmt/dxmt_format.cpp	2026-12-21 20:20:13.413118294 +0800
+--- a/src/dxmt/dxmt_format.cpp
++++ b/src/dxmt/dxmt_format.cpp
 @@ -1,5 +1,6 @@
  #include "ftl.hpp"
  #include "dxmt_format.hpp"
@@ -1221,9 +1223,8 @@ diff -ruN a/src/dxmt/dxmt_format.cpp b2/src/dxmt/dxmt_format.cpp
      case WMTPixelFormatBC6H_RGBFloat:
        description.PixelFormat = WMTPixelFormatRGBA16Float;
        break;
-diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
---- a/src/dxmt/utm_astc.h	1970-01-01 08:00:00.000000000 +0800
-+++ b/src/dxmt/utm_astc.h	2026-12-22 00:10:07.894184219 +0800
+--- a/src/dxmt/utm_astc.h
++++ b/src/dxmt/utm_astc.h
 @@ -0,0 +1,203 @@
 +/* UTM fork: minimal ASTC 4x4 LDR encoder for transcoding emulated BC blocks.
 + * One partition, CEM 12 (LDR RGBA direct), 8-bit endpoints, 4x4 grid of
@@ -1428,8 +1429,8 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +    }
 +  }
 +}
---- a/src/util/util_win32_compat.h	2026-12-26 17:40:08.319971236 +0800
-+++ b/src/util/util_win32_compat.h	2026-12-26 17:40:08.344328186 +0800
+--- a/src/util/util_win32_compat.h
++++ b/src/util/util_win32_compat.h
 @@ -5,6 +5,10 @@
  #include <windows.h>
  
@@ -1473,8 +1474,8 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
  }
  
  inline HANDLE GetModuleHandle(LPCSTR lpModuleName) {
---- a/src/winemetal/unix/winemetal_unix.c	2026-12-27 02:32:32.999936134 +0800
-+++ b/src/winemetal/unix/winemetal_unix.c	2026-12-27 02:32:39.377143745 +0800
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
 @@ -8,6 +8,7 @@
   * is compiled out below.  The unix call slots stay: both thunk tables are
   * indexed by ordinal, so a removed entry would shift every one after it.
@@ -1528,16 +1529,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
     * pitch says exists */
 --- a/src/dxmt/dxmt_command_queue.hpp
 +++ b/src/dxmt/dxmt_command_queue.hpp
-@@ -34,6 +34,8 @@
- #include "thread.hpp"
- #include "util_cpu_fence.hpp"
- #include <atomic>
-+#include <cstdlib>
-+#include <thread>
- #include <cstddef>
- #include <cstdint>
- #include <cstdlib>
-@@ -117,6 +119,8 @@
+@@ -117,6 +117,8 @@
      attached_cmdbuf = cmdbuf;
      auto t1 = clock::now();
      readback = enc.flushCommands(cmdbuf, chunk_id, chunk_event_id);
@@ -1546,16 +1538,15 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
      auto t2 = clock::now();
      statistics.encode_prepare_interval += (t1 - t0);
      statistics.encode_flush_interval += (t2 - t1);
-@@ -128,6 +132,8 @@
+@@ -128,6 +130,7 @@
    uint64_t signal_frame_latency_fence_;
    QueryReadbacks readback;
    uint64_t resource_initializer_event_id;
 +  std::vector<std::pair<WMT::Reference<WMT::Event>, uint64_t>> utm_signals; /* utm-gpuerr */
-+  uint32_t utm_waits = 0; /* utm-gpu: event waits encoded in this chunk's command buffer */
  
  private:
    CommandQueue *queue;
-@@ -147,6 +153,7 @@
+@@ -147,6 +150,7 @@
      readback = {};
      list_enc.reset();
      ref_tracker.clear();
@@ -1563,171 +1554,9 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
      attached_cmdbuf = nullptr;
    }
  };
-@@ -259,6 +266,7 @@
- 
-   void
-   PresentBoundary() {
-+    utmPace();
-     statistics.compute(frame_count);
-     frame_count++;
-     statistics.at(frame_count).reset();
-@@ -272,6 +280,98 @@
-     statistics.at(frame_count).latency = max_latency_;
-   }
- 
-+  /* UTM fork (utm-pace): Settings > FPS Limit (UTM_FPS_LIMIT) also paces
-+   * the guest's presents, so a game does not render frames the display
-+   * never shows -- the main battery saving on an iPad. */
-+  clock::time_point utm_pace_next_{};
-+  void utmPace() {
-+    static const int limit = [] {
-+      const char *v = getenv("UTM_FPS_LIMIT");
-+      int l = v ? atoi(v) : 0;
-+      if (l > 0)
-+        WARN("utm-pace: limiting presents to ", l, " fps");
-+      return l > 0 && l <= 240 ? l : 0;
-+    }();
-+    if (!limit)
-+      return;
-+    const auto interval = std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(1000000000ll / limit));
-+    auto now = clock::now();
-+    if (utm_pace_next_ > now) {
-+      std::this_thread::sleep_until(utm_pace_next_);
-+      now = utm_pace_next_;
-+    } else if (now - utm_pace_next_ > interval) {
-+      now = clock::now(); /* fell behind (slow frame): do not try to catch up */
-+    }
-+    utm_pace_next_ = now + interval;
-+  }
-+
-+  /* UTM fork (utm-ft): one log line per second, by wall time -- under
-+   * Neptune the guest's presents never reach DXMT's swapchain, so frames
-+   * cannot be the unit.  Called by CommitCurrentChunk. */
-+  clock::time_point utm_ft_t0_ = clock::now();
-+  uint32_t utm_ft_commits_ = 0;
-+  clock::duration utm_ft_commit_{};
-+  uint32_t utm_ft_sync_n_last_ = 0;
-+  clock::duration utm_ft_sync_last_{};
-+  uint32_t utm_ft_syncs_ = 0;
-+  clock::duration utm_ft_sync_{};
-+  uint64_t utm_ft_frame_last_ = 0;
-+  std::atomic<uint64_t> utm_ft_gpu_ns_{0};
-+  std::atomic<uint64_t> utm_ft_gpu_exec_ns_{0};
-+  std::atomic<uint64_t> utm_ft_enc_ns_{0};
-+  std::atomic<uint32_t> utm_ft_chunks_{0};
-+  /* utm-gpu: GPU time of chunks without / with event waits (a wait inside a
-+   * command buffer counts as GPU time), and the queue's idle gaps between
-+   * consecutive command buffers.  Finish thread only writes. */
-+  std::atomic<uint64_t> utm_gpu_exec_plain_ns_{0}, utm_gpu_exec_wait_ns_{0}, utm_gpu_idle_ns_{0};
-+  std::atomic<uint32_t> utm_gpu_chunks_plain_{0}, utm_gpu_chunks_wait_{0};
-+  uint64_t utm_gpu_prev_end_ = 0;
-+  void utmFtTick(const FrameStatistics &f, clock::duration chunk_full_wait) {
-+    utm_ft_commits_++;
-+    utm_ft_commit_ += chunk_full_wait;
-+    /* the statistics of the current frame keep growing while no present
-+     * moves the frame on; a new frame starts them from zero again */
-+    uint32_t dn = f.sync_count >= utm_ft_sync_n_last_ ? f.sync_count - utm_ft_sync_n_last_ : f.sync_count;
-+    clock::duration dt = f.sync_interval >= utm_ft_sync_last_ ? f.sync_interval - utm_ft_sync_last_ : f.sync_interval;
-+    utm_ft_sync_n_last_ = f.sync_count;
-+    utm_ft_sync_last_ = f.sync_interval;
-+    utm_ft_syncs_ += dn;
-+    utm_ft_sync_ += dt;
-+    auto now = clock::now();
-+    auto el = now - utm_ft_t0_;
-+    if (el < std::chrono::seconds(1))
-+      return;
-+    auto ms = [](clock::duration d) { return (double)std::chrono::duration_cast<std::chrono::microseconds>(d).count() / 1000.0; };
-+    double secs = ms(el) / 1000.0;
-+    WARN("utm-ft: per second: commits=", (int)(utm_ft_commits_ / secs), " chunks_done=", (int)(utm_ft_chunks_.exchange(0) / secs),
-+         " presents=", (int)((frame_count - utm_ft_frame_last_) / secs),
-+         " | ms/s: encode=", (double)utm_ft_enc_ns_.exchange(0) / 1e6 / secs,
-+         " gpuwait=", (double)utm_ft_gpu_ns_.exchange(0) / 1e6 / secs,
-+         " gpu_exec=", (double)utm_ft_gpu_exec_ns_.exchange(0) / 1e6 / secs,
-+         " cpu_sync=", ms(utm_ft_sync_) / secs, " (", (int)(utm_ft_syncs_ / secs), "x)",
-+         " queue_full=", ms(utm_ft_commit_) / secs);
-+    {
-+      auto &p = argument_encoding_ctx.utm_pass_;
-+      auto rd = [](std::atomic<uint32_t> &a) { return a.exchange(0, std::memory_order_relaxed); };
-+      double cp = utm_gpu_chunks_plain_.exchange(0), cw = utm_gpu_chunks_wait_.exchange(0);
-+      double ep = utm_gpu_exec_plain_ns_.exchange(0) / 1e6, ew = utm_gpu_exec_wait_ns_.exchange(0) / 1e6;
-+      WARN("utm-gpu: per second: chunks plain=", (int)(cp / secs), " gpu=", ep / secs, "ms (",
-+           cp ? ep / cp : 0.0, "/chunk) | with event waits=", (int)(cw / secs), " gpu=", ew / secs, "ms (",
-+           cw ? ew / cw : 0.0, "/chunk) | queue idle=", (double)utm_gpu_idle_ns_.exchange(0) / 1e6 / secs,
-+           "ms | passes: render=", (int)(rd(p.render) / secs), " (gs=", (int)(rd(p.render_gs) / secs),
-+           " tess=", (int)(rd(p.render_ts) / secs), " reload=", (int)(rd(p.render_load) / secs),
-+           " Mpix=", (double)p.render_pixels.exchange(0, std::memory_order_relaxed) / 1e6 / secs,
-+           ") compute=", (int)(rd(p.compute) / secs), " blit=", (int)(rd(p.blit) / secs),
-+           " clear=", (int)(rd(p.clear) / secs), " resolve=", (int)(rd(p.resolve) / secs),
-+           " present=", (int)(rd(p.present) / secs), " wait=", (int)(rd(p.wait) / secs),
-+           " signal=", (int)(rd(p.signal) / secs));
-+    }
-+    utm_ft_t0_ = now;
-+    utm_ft_frame_last_ = frame_count;
-+    utm_ft_commits_ = utm_ft_syncs_ = 0;
-+    utm_ft_commit_ = utm_ft_sync_ = {};
-+  }
-+
-   uint32_t GetMaxLatency() { return max_latency_; }
- 
-   void SetMaxLatency(uint32_t value) { max_latency_ = value; };
 --- a/src/dxmt/dxmt_command_queue.cpp
 +++ b/src/dxmt/dxmt_command_queue.cpp
-@@ -109,6 +109,7 @@
-   chunk_ongoing.fetch_add(1, std::memory_order_relaxed);
-   auto t1 = clock::now();
-   statistics.commit_interval += (t1 - t0);
-+  utmFtTick(statistics, t1 - t0);
- 
- #else
-   CommitChunkInternal(chunk, ready_for_encode.fetch_add(1, std::memory_order_relaxed));
-@@ -157,7 +158,13 @@
-   if (chunk.resource_initializer_event_id) {
-     cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
-   }
--  chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
-+  {
-+    auto e0 = clock::now();
-+    chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
-+    chunk.utm_waits = (chunk.resource_initializer_event_id ? 1 : 0) + this->argument_encoding_ctx.utm_last_flush_waits_;
-+    utm_ft_enc_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - e0).count(),
-+                             std::memory_order_relaxed);
-+  }
-   cmdbuf.commit();
- 
-   ready_for_commit.fetch_add(1, std::memory_order_release);
-@@ -194,11 +201,55 @@
-     if (stopped.load())
-       break;
-     auto &chunk = chunks[internal_seq % kCommandChunkCount];
--    if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
--      chunk.attached_cmdbuf.waitUntilCompleted();
-+    {
-+      auto w0 = clock::now();
-+      if (chunk.attached_cmdbuf.status() <= WMTCommandBufferStatusScheduled) {
-+        chunk.attached_cmdbuf.waitUntilCompleted();
-+      }
-+      utm_ft_gpu_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - w0).count(),
-+                               std::memory_order_relaxed);
-+      utm_ft_chunks_.fetch_add(1, std::memory_order_relaxed);
-+      /* time the GPU actually executed this command buffer, as opposed to the
-+       * wait above, which also covers waits for events (other contexts, the
-+       * guest) before the GPU could start */
-+      uint64_t g0 = MTLCommandBuffer_property(chunk.attached_cmdbuf.handle, WMTCommandBufferPropertyGPUStartTime);
-+      uint64_t g1 = MTLCommandBuffer_property(chunk.attached_cmdbuf.handle, WMTCommandBufferPropertyGPUEndTime);
-+      if (g1 > g0 && g1 - g0 < 1000000000ull) {
-+        utm_ft_gpu_exec_ns_.fetch_add(g1 - g0, std::memory_order_relaxed);
-+        if (chunk.utm_waits) {
-+          utm_gpu_exec_wait_ns_.fetch_add(g1 - g0, std::memory_order_relaxed);
-+          utm_gpu_chunks_wait_.fetch_add(1, std::memory_order_relaxed);
-+        } else {
-+          utm_gpu_exec_plain_ns_.fetch_add(g1 - g0, std::memory_order_relaxed);
-+          utm_gpu_chunks_plain_.fetch_add(1, std::memory_order_relaxed);
-+        }
-+        if (utm_gpu_prev_end_ && g0 > utm_gpu_prev_end_ && g0 - utm_gpu_prev_end_ < 1000000000ull)
-+          utm_gpu_idle_ns_.fetch_add(g0 - utm_gpu_prev_end_, std::memory_order_relaxed);
-+        if (g1 > utm_gpu_prev_end_)
-+          utm_gpu_prev_end_ = g1;
-+      }
+@@ -199,6 +199,25 @@
      }
      if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
        ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
@@ -1763,7 +1592,18 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
  #include <cassert>
  
  #define DXMT_IMPLEMENT_ME __builtin_unreachable();
-@@ -343,6 +344,26 @@
+@@ -217,6 +218,10 @@
+    * stale while the app pipeline is invalid.  Encoding a draw with no
+    * pipeline bound segfaults inside the Metal driver. */
+   bool pipeline_invalid = 0;
++  /* UTM fork (utm-elide): colour attachments the pass's first draw fully
++   * overwrites (full viewport, no blend, full write mask, no discard, no
++   * depth/stencil test).  Used only if the pass ends up with that one draw. */
++  uint8_t utm_elide_mask = 0;
+ };
+ 
+ struct ComputeEncoderData : EncoderData {
+@@ -343,6 +348,13 @@
    template <PipelineStage stage> void track(GenericAccessTracker &tracker, int flags);
  
  public:
@@ -1773,19 +1613,6 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +   * CPU, so nothing -- other command buffers, the guest's fences -- waits
 +   * forever on them, times the GPU out and gets the process blacklisted. */
 +  std::vector<std::pair<WMT::Reference<WMT::Event>, uint64_t>> utm_signals_;
-+
-+  /* UTM fork (utm-gpu): what the encoded command buffers contain, summed
-+   * per second by CommandQueue::utmFtTick.  Written by the encode thread,
-+   * read and reset by the committing thread. */
-+  struct UtmPassStats {
-+    std::atomic<uint32_t> render{0}, render_gs{0}, render_ts{0}, render_load{0};
-+    std::atomic<uint32_t> compute{0}, blit{0}, clear{0}, resolve{0}, present{0}, wait{0}, signal{0};
-+    std::atomic<uint64_t> render_pixels{0};
-+  } utm_pass_;
-+  uint32_t utm_last_flush_waits_ = 0;
-+  /* utm-pass: per-queue count of heavy command buffers (>= 16 render
-+   * passes); the 300th and 301st are dumped pass by pass. */
-+  uint32_t utm_heavy_flushes_ = 0;
 +
    template <PipelineStage stage>
    void
@@ -1801,211 +1628,59 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
  
  namespace dxmt {
  
-@@ -859,6 +861,136 @@
- 
- constexpr unsigned kEncoderOptimizerThreshold = 64;
- 
-+/* UTM fork (utm-pass): one-shot dump of a heavy frame's passes, to find
-+ * render passes that reload (LoadActionLoad) attachments a draw then
-+ * overwrites completely.  UTM_PASS_DUMP=0 disables it. */
-+static const char *utmLoadName(WMTLoadAction a) {
-+  switch (a) {
-+  case WMTLoadActionDontCare: return "dc";
-+  case WMTLoadActionLoad: return "LOAD";
-+  case WMTLoadActionClear: return "clr";
-+  default: return "?";
-+  }
-+}
-+static const char *utmStoreName(WMTStoreAction a) {
-+  switch (a) {
-+  case WMTStoreActionDontCare: return "dc";
-+  case WMTStoreActionStore: return "st";
-+  case WMTStoreActionMultisampleResolve: return "res";
-+  case WMTStoreActionStoreAndMultisampleResolve: return "st+res";
-+  default: return "?";
-+  }
-+}
-+static unsigned utmTexId(obj_handle_t h) { return (unsigned)(((uint64_t)h >> 4) & 0xfffff); }
-+static bool utmPassDumpEnabled() {
-+  static const bool on = [] {
-+    const char *v = getenv("UTM_PASS_DUMP");
-+    return !(v && v[0] == '0');
-+  }();
-+  return on;
-+}
-+static void utmDumpEncoder(unsigned frame_index, unsigned i, EncoderData *current) {
-+  switch (current->type) {
-+  case EncoderType::Render: {
-+    auto data = static_cast<RenderEncoderData *>(current);
-+    unsigned draws = 0, plain_draws = 0, gs_draws = 0, ts_draws = 0, viewports = 0, psos = 0;
-+    uint64_t vertices = 0, instances = 0;
-+    double vp_w = -1, vp_h = -1;
-+    for (auto *c = (wmtcmd_base *)data->cmd_head.next.get(); c; c = (wmtcmd_base *)c->next.get()) {
-+      switch (c->type) {
-+      case WMTRenderCommandDraw: {
-+        auto d = (wmtcmd_render_draw *)c;
-+        draws++; plain_draws++;
-+        vertices += d->vertex_count * (d->instance_count ? d->instance_count : 1);
-+        instances += d->instance_count;
-+        break;
-+      }
-+      case WMTRenderCommandDrawIndexed:
-+        draws++; plain_draws++; break;
-+      case WMTRenderCommandDrawIndirect: case WMTRenderCommandDrawIndexedIndirect:
-+      case WMTRenderCommandDrawMeshThreadgroups: case WMTRenderCommandDrawMeshThreadgroupsIndirect:
-+        draws++; break;
-+      case WMTRenderCommandDXMTGeometryDraw: case WMTRenderCommandDXMTGeometryDrawIndexed:
-+      case WMTRenderCommandDXMTGeometryDrawIndirect: case WMTRenderCommandDXMTGeometryDrawIndexedIndirect:
-+        draws++; gs_draws++; break;
-+      case WMTRenderCommandDXMTTessellationMeshDraw: case WMTRenderCommandDXMTTessellationMeshDrawIndexed:
-+      case WMTRenderCommandDXMTTessellationMeshDrawIndirect: case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect:
-+        draws++; ts_draws++; break;
-+      case WMTRenderCommandSetViewport: {
-+        auto v = (wmtcmd_render_setviewport *)c;
-+        viewports++;
-+        if (vp_w < 0) { vp_w = v->viewport.width; vp_h = v->viewport.height; }
-+        break;
-+      }
-+      case WMTRenderCommandSetViewports: {
-+        auto v = (wmtcmd_render_setviewports *)c;
-+        viewports++;
-+        if (vp_w < 0 && v->viewport_count) {
-+          auto vp = (WMTViewport *)v->viewports.get();
-+          vp_w = vp[0].width; vp_h = vp[0].height;
-+        }
-+        break;
-+      }
-+      case WMTRenderCommandSetPSO: psos++; break;
-+      default: break;
-+      }
-+    }
-+    std::string att;
-+    for (unsigned k = 0; k < data->colors.size(); k++) {
-+      auto &cd = data->colors[k];
-+      if (!cd.attachment) continue;
-+      auto t = cd.attachment.texture();
-+      att += " c" + std::to_string(k) + "=#" + std::to_string(utmTexId(t.handle)) + "/f" +
-+             std::to_string((int)MTLTexture_pixelFormat(t.handle)) + "/" +
-+             std::to_string(MTLTexture_width(t.handle)) + "x" + std::to_string(MTLTexture_height(t.handle)) +
-+             ":" + utmLoadName(cd.load_action) + ">" + utmStoreName(cd.store_action);
-+      if (cd.level || cd.slice) att += "@l" + std::to_string(cd.level) + "s" + std::to_string(cd.slice);
-+    }
-+    if (data->depth.attachment) {
-+      auto t = data->depth.attachment.texture();
-+      att += " z=#" + std::to_string(utmTexId(t.handle)) + "/f" + std::to_string((int)MTLTexture_pixelFormat(t.handle)) +
-+             ":" + utmLoadName(data->depth.load_action) + ">" + utmStoreName(data->depth.store_action);
-+    }
-+    if (data->stencil.attachment) {
-+      att += std::string(" s:") + utmLoadName(data->stencil.load_action) + ">" + utmStoreName(data->stencil.store_action);
-+    }
-+    WARN("utm-pass: f", frame_index, " #", i, " RENDER ", data->render_target_width, "x", data->render_target_height,
-+         " arr=", data->render_target_array_length, " msaa=", (int)data->default_raster_sample_count,
-+         " draws=", draws, " (plain=", plain_draws, " gs=", gs_draws, " ts=", ts_draws, ") verts=", vertices,
-+         " inst=", instances, " pso=", psos, " vp=", viewports, " first_vp=", (int)vp_w, "x", (int)vp_h,
-+         data->use_visibility_result ? " occl" : "", att);
-+    break;
-+  }
-+  case EncoderType::Compute: {
-+    auto data = static_cast<ComputeEncoderData *>(current);
-+    unsigned n = 0;
-+    for (auto *c = (wmtcmd_base *)data->cmd_head.next.get(); c; c = (wmtcmd_base *)c->next.get())
-+      if (c->type == WMTComputeCommandDispatch || c->type == WMTComputeCommandDispatchIndirect)
-+        n++;
-+    WARN("utm-pass: f", frame_index, " #", i, " COMPUTE dispatches=", n);
-+    break;
-+  }
-+  case EncoderType::Blit: {
-+    auto data = static_cast<BlitEncoderData *>(current);
-+    unsigned n = 0;
-+    for (auto *c = (wmtcmd_base *)data->cmd_head.next.get(); c; c = (wmtcmd_base *)c->next.get())
-+      n++;
-+    WARN("utm-pass: f", frame_index, " #", i, " BLIT cmds=", n);
-+    break;
-+  }
-+  case EncoderType::Clear: {
-+    auto data = static_cast<ClearEncoderData *>(current);
-+    auto t = data->attachment.texture();
-+    WARN("utm-pass: f", frame_index, " #", i, " CLEAR #", utmTexId(t.handle), " ", data->width, "x", data->height,
-+         data->clear_dsv ? " depth/stencil" : " color");
-+    break;
-+  }
-+  default:
-+    WARN("utm-pass: f", frame_index, " #", i, " type=", (int)current->type);
-+    break;
-+  }
-+}
-+
- QueryReadbacks
- ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
-   assert(!encoder_current);
-@@ -915,8 +1047,41 @@
- 
-   readbacks.timestamp = timestamp_state_.flush(cmdbuf);
- 
-+  utm_last_flush_waits_ = 0;
-+  bool utm_dump = false;
-+  unsigned utm_dump_frame = 0, utm_dump_i = 0;
-+  if (utmPassDumpEnabled() && utm_heavy_flushes_ < 302) {
-+    unsigned renders = 0;
-+    for (unsigned k = 0; k < encoder_count; k++)
-+      if (encoders[k]->type == EncoderType::Render)
-+        renders++;
-+    if (renders >= 16) {
-+      utm_heavy_flushes_++;
-+      if (utm_heavy_flushes_ == 300 || utm_heavy_flushes_ == 301) {
-+        utm_dump = true;
-+        utm_dump_frame = utm_heavy_flushes_ - 299;
-+        WARN("utm-pass: --- frame ", utm_dump_frame, " of this queue: ", encoder_count, " encoders, ", renders,
-+             " render passes (load: dc=don't care LOAD=reload clr=clear; store: st=store dc=discard) ---");
-+      }
-+    }
-+  }
-   while (encoder_index) {
-     auto current = encoders[encoder_count - encoder_index];
-+    if (utm_dump)
-+      utmDumpEncoder(utm_dump_frame, utm_dump_i++, current);
-+    switch (current->type) { /* utm-gpu: counted per pass type */
-+    case EncoderType::Compute: utm_pass_.compute.fetch_add(1, std::memory_order_relaxed); break;
-+    case EncoderType::Blit: utm_pass_.blit.fetch_add(1, std::memory_order_relaxed); break;
-+    case EncoderType::Clear: utm_pass_.clear.fetch_add(1, std::memory_order_relaxed); break;
-+    case EncoderType::Resolve: utm_pass_.resolve.fetch_add(1, std::memory_order_relaxed); break;
-+    case EncoderType::Present: utm_pass_.present.fetch_add(1, std::memory_order_relaxed); break;
-+    case EncoderType::SignalEvent: utm_pass_.signal.fetch_add(1, std::memory_order_relaxed); break;
-+    case EncoderType::WaitForEvent:
-+      utm_pass_.wait.fetch_add(1, std::memory_order_relaxed);
-+      utm_last_flush_waits_++;
-+      break;
-+    default: break;
-+    }
+@@ -920,6 +922,51 @@
      switch (current->type) {
      case EncoderType::Render: {
        auto data = static_cast<RenderEncoderData *>(current);
-@@ -971,6 +1136,24 @@
-         assert(readbacks.visibility);
-         render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
-       }
-+      {
-+        /* utm-gpu: render passes, how many are geometry/tessellation
-+         * emulation, how many reload an attachment from memory (a tile
-+         * load on Apple GPUs), and the attachment area they cover */
-+        utm_pass_.render.fetch_add(1, std::memory_order_relaxed);
-+        if (data->use_geometry)
-+          utm_pass_.render_gs.fetch_add(1, std::memory_order_relaxed);
-+        if (data->use_tessellation)
-+          utm_pass_.render_ts.fetch_add(1, std::memory_order_relaxed);
-+        bool loads = data->depth.attachment && data->depth.load_action == WMTLoadActionLoad;
-+        for (unsigned i = 0; i < std::size(data->colors); i++)
-+          if (data->colors[i].attachment && data->colors[i].load_action == WMTLoadActionLoad)
-+            loads = true;
-+        if (loads)
-+          utm_pass_.render_load.fetch_add(1, std::memory_order_relaxed);
-+        utm_pass_.render_pixels.fetch_add((uint64_t)data->render_target_width * data->render_target_height,
-+                                          std::memory_order_relaxed);
++      if (data->utm_elide_mask) {
++        /* utm-elide: the pass is exactly one small (fullscreen triangle /
++         * quad) draw that overwrites these targets: don't reload them. */
++        unsigned draws = 0;
++        bool small = false;
++        for (auto *c = (wmtcmd_base *)data->cmd_head.next.get(); c; c = (wmtcmd_base *)c->next.get()) {
++          if (c->type == WMTRenderCommandDraw) {
++            auto d = (wmtcmd_render_draw *)c;
++            draws++;
++            small = d->vertex_count >= 3 && d->vertex_count <= 6 && d->instance_count <= 1 &&
++                    (d->primitive_type == WMTPrimitiveTypeTriangle || d->primitive_type == WMTPrimitiveTypeTriangleStrip);
++          } else if (c->type == WMTRenderCommandDrawIndexed) {
++            auto d = (wmtcmd_render_draw_indexed *)c;
++            draws++;
++            small = d->index_count >= 3 && d->index_count <= 6 && d->instance_count <= 1 &&
++                    (d->primitive_type == WMTPrimitiveTypeTriangle || d->primitive_type == WMTPrimitiveTypeTriangleStrip);
++          } else {
++            switch (c->type) { /* indirect / mesh / emulated draws: never elide */
++            case WMTRenderCommandDrawIndirect: case WMTRenderCommandDrawIndexedIndirect:
++            case WMTRenderCommandDrawMeshThreadgroups: case WMTRenderCommandDrawMeshThreadgroupsIndirect:
++            case WMTRenderCommandDXMTGeometryDraw: case WMTRenderCommandDXMTGeometryDrawIndexed:
++            case WMTRenderCommandDXMTGeometryDrawIndirect: case WMTRenderCommandDXMTGeometryDrawIndexedIndirect:
++            case WMTRenderCommandDXMTTessellationMeshDraw: case WMTRenderCommandDXMTTessellationMeshDrawIndexed:
++            case WMTRenderCommandDXMTTessellationMeshDrawIndirect:
++            case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect:
++              draws += 2;
++              break;
++            default:
++              break;
++            }
++          }
++        }
++        if (draws == 1 && small) {
++          static std::atomic<uint64_t> utm_elided{0};
++          for (unsigned i = 0; i < 8; i++) {
++            if ((data->utm_elide_mask & (1u << i)) && data->colors[i].attachment &&
++                data->colors[i].load_action == WMTLoadActionLoad) {
++              data->colors[i].load_action = WMTLoadActionDontCare;
++              uint64_t n = utm_elided.fetch_add(1) + 1;
++              if (n == 1 || n % 20000 == 0)
++                WARN("utm-elide: render target reloads skipped so far: ", n);
++            }
++          }
++        }
 +      }
-       auto gpu_buffer_ = data->allocated_argbuf;
-       auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
-       data->fence_wait.forEach(
-@@ -1193,6 +1376,7 @@
+       WMTRenderPassInfo render_pass_info;
+       WMT::InitializeRenderPassInfo(render_pass_info);
+       {
+@@ -1193,6 +1240,7 @@
      case EncoderType::SignalEvent: {
        auto data = static_cast<SignalEventData *>(current);
        cmdbuf.encodeSignalEvent(data->event, data->value);
@@ -2013,7 +1688,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
        data->~SignalEventData();
        break;
      }
-@@ -1272,6 +1456,11 @@
+@@ -1272,6 +1320,11 @@
    encoder_count_ = 0;
  
    cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
@@ -2025,3 +1700,78 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
  
    for (size_t i = cpu_buffer_chunks_.size() - 1; i > current_buffer_chunk_; i--) {
      if (++cpu_buffer_chunks_[i].underused_times > kEncodingContextCPUHeapLifetime) {
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -65,6 +65,55 @@
+   void set_done(ThreadpoolWork *task) { task->SetIsDone(true); }
+ };
+ 
++/* UTM fork (utm-elide): does this DXBC program contain a discard, or write
++ * oMask / oDepth (pixels or samples it may leave untouched)?  Any parse
++ * problem answers yes. */
++static bool UtmDxbcMayDropPixels(const void *code, size_t len) {
++  const uint8_t *p = (const uint8_t *)code;
++  if (len < 32 || memcmp(p, "DXBC", 4) != 0)
++    return true;
++  uint32_t chunks;
++  memcpy(&chunks, p + 28, 4);
++  for (uint32_t c = 0; c < chunks && 32 + 4 * c + 4 <= len; c++) {
++    uint32_t off;
++    memcpy(&off, p + 32 + 4 * c, 4);
++    if ((size_t)off + 8 > len)
++      return true;
++    if (memcmp(p + off, "SHEX", 4) != 0 && memcmp(p + off, "SHDR", 4) != 0)
++      continue;
++    uint32_t size;
++    memcpy(&size, p + off + 4, 4);
++    if ((size_t)off + 8 + size > len || size < 8)
++      return true;
++    const uint32_t *tok = (const uint32_t *)(p + off + 8);
++    uint32_t ntok = size / 4, prog_len = tok[1];
++    if (prog_len > ntok)
++      return true;
++    for (uint32_t i = 2; i < prog_len;) {
++      uint32_t t = tok[i], op = t & 0x7ff, n;
++      if (op == 0x35) { /* customdata: length in the next token */
++        if (i + 1 >= prog_len)
++          return true;
++        n = tok[i + 1];
++      } else {
++        n = (t >> 24) & 0x7f;
++      }
++      if (n == 0)
++        return true;
++      if (op == 0x0d) /* discard */
++        return true;
++      if (op == 0x65 && i + 1 < prog_len) { /* dcl_output: oDepth / oMask */
++        uint32_t optype = (tok[i + 1] >> 12) & 0xff;
++        if (optype == 0x0c || optype == 0x23 || optype == 0x26 || optype == 0x27)
++          return true;
++      }
++      i += n;
++    }
++    return false;
++  }
++  return true;
++}
++
+ class PipelineCache : public MTLD3D11PipelineCacheBase {
+ 
+   class CachedSM50Shader final : public Shader {
+@@ -125,6 +174,8 @@
+       return c.first->second.get();
+     }
+     virtual const Sha1Digest &sha1() { return sha1_; };
++    bool utm_discard_ = true;
++    virtual bool utm_uses_discard() override { return utm_discard_; }
+ 
+ #ifdef DXMT_DEBUG
+     void *bytecode;
+@@ -236,6 +287,7 @@
+       return nullptr;
+     }
+     auto shader = std::make_unique<CachedSM50Shader>(this, sm50, sha1, reflection);
++    shader->utm_discard_ = UtmDxbcMayDropPixels(pBytecode, BytecodeLength);
+     {
+       std::unique_lock<std::shared_mutex> lock(mutex_shares);
+       auto result = shaders_.find(sha1);
