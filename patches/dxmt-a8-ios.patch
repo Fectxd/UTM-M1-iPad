@@ -1546,15 +1546,16 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
      auto t2 = clock::now();
      statistics.encode_prepare_interval += (t1 - t0);
      statistics.encode_flush_interval += (t2 - t1);
-@@ -128,6 +132,7 @@
+@@ -128,6 +132,8 @@
    uint64_t signal_frame_latency_fence_;
    QueryReadbacks readback;
    uint64_t resource_initializer_event_id;
 +  std::vector<std::pair<WMT::Reference<WMT::Event>, uint64_t>> utm_signals; /* utm-gpuerr */
++  uint32_t utm_waits = 0; /* utm-gpu: event waits encoded in this chunk's command buffer */
  
  private:
    CommandQueue *queue;
-@@ -147,6 +152,7 @@
+@@ -147,6 +153,7 @@
      readback = {};
      list_enc.reset();
      ref_tracker.clear();
@@ -1562,7 +1563,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
      attached_cmdbuf = nullptr;
    }
  };
-@@ -259,6 +265,7 @@
+@@ -259,6 +266,7 @@
  
    void
    PresentBoundary() {
@@ -1570,7 +1571,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
      statistics.compute(frame_count);
      frame_count++;
      statistics.at(frame_count).reset();
-@@ -272,6 +279,76 @@
+@@ -272,6 +280,98 @@
      statistics.at(frame_count).latency = max_latency_;
    }
  
@@ -1614,6 +1615,12 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +  std::atomic<uint64_t> utm_ft_gpu_exec_ns_{0};
 +  std::atomic<uint64_t> utm_ft_enc_ns_{0};
 +  std::atomic<uint32_t> utm_ft_chunks_{0};
++  /* utm-gpu: GPU time of chunks without / with event waits (a wait inside a
++   * command buffer counts as GPU time), and the queue's idle gaps between
++   * consecutive command buffers.  Finish thread only writes. */
++  std::atomic<uint64_t> utm_gpu_exec_plain_ns_{0}, utm_gpu_exec_wait_ns_{0}, utm_gpu_idle_ns_{0};
++  std::atomic<uint32_t> utm_gpu_chunks_plain_{0}, utm_gpu_chunks_wait_{0};
++  uint64_t utm_gpu_prev_end_ = 0;
 +  void utmFtTick(const FrameStatistics &f, clock::duration chunk_full_wait) {
 +    utm_ft_commits_++;
 +    utm_ft_commit_ += chunk_full_wait;
@@ -1638,6 +1645,22 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +         " gpu_exec=", (double)utm_ft_gpu_exec_ns_.exchange(0) / 1e6 / secs,
 +         " cpu_sync=", ms(utm_ft_sync_) / secs, " (", (int)(utm_ft_syncs_ / secs), "x)",
 +         " queue_full=", ms(utm_ft_commit_) / secs);
++    {
++      auto &p = argument_encoding_ctx.utm_pass_;
++      auto rd = [](std::atomic<uint32_t> &a) { return a.exchange(0, std::memory_order_relaxed); };
++      double cp = utm_gpu_chunks_plain_.exchange(0), cw = utm_gpu_chunks_wait_.exchange(0);
++      double ep = utm_gpu_exec_plain_ns_.exchange(0) / 1e6, ew = utm_gpu_exec_wait_ns_.exchange(0) / 1e6;
++      WARN("utm-gpu: per second: chunks plain=", (int)(cp / secs), " gpu=", ep / secs, "ms (",
++           cp ? ep / cp : 0.0, "/chunk) | with event waits=", (int)(cw / secs), " gpu=", ew / secs, "ms (",
++           cw ? ew / cw : 0.0, "/chunk) | queue idle=", (double)utm_gpu_idle_ns_.exchange(0) / 1e6 / secs,
++           "ms | passes: render=", (int)(rd(p.render) / secs), " (gs=", (int)(rd(p.render_gs) / secs),
++           " tess=", (int)(rd(p.render_ts) / secs), " reload=", (int)(rd(p.render_load) / secs),
++           " Mpix=", (double)p.render_pixels.exchange(0, std::memory_order_relaxed) / 1e6 / secs,
++           ") compute=", (int)(rd(p.compute) / secs), " blit=", (int)(rd(p.blit) / secs),
++           " clear=", (int)(rd(p.clear) / secs), " resolve=", (int)(rd(p.resolve) / secs),
++           " present=", (int)(rd(p.present) / secs), " wait=", (int)(rd(p.wait) / secs),
++           " signal=", (int)(rd(p.signal) / secs));
++    }
 +    utm_ft_t0_ = now;
 +    utm_ft_frame_last_ = frame_count;
 +    utm_ft_commits_ = utm_ft_syncs_ = 0;
@@ -1657,7 +1680,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
  
  #else
    CommitChunkInternal(chunk, ready_for_encode.fetch_add(1, std::memory_order_relaxed));
-@@ -157,7 +158,12 @@
+@@ -157,7 +158,13 @@
    if (chunk.resource_initializer_event_id) {
      cmdbuf.encodeWaitForEvent(initializer.event(), chunk.resource_initializer_event_id);
    }
@@ -1665,13 +1688,14 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +  {
 +    auto e0 = clock::now();
 +    chunk.encode(chunk.attached_cmdbuf, this->argument_encoding_ctx);
++    chunk.utm_waits = (chunk.resource_initializer_event_id ? 1 : 0) + this->argument_encoding_ctx.utm_last_flush_waits_;
 +    utm_ft_enc_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - e0).count(),
 +                             std::memory_order_relaxed);
 +  }
    cmdbuf.commit();
  
    ready_for_commit.fetch_add(1, std::memory_order_release);
-@@ -194,11 +200,43 @@
+@@ -194,11 +201,55 @@
      if (stopped.load())
        break;
      auto &chunk = chunks[internal_seq % kCommandChunkCount];
@@ -1690,8 +1714,20 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +       * guest) before the GPU could start */
 +      uint64_t g0 = MTLCommandBuffer_property(chunk.attached_cmdbuf.handle, WMTCommandBufferPropertyGPUStartTime);
 +      uint64_t g1 = MTLCommandBuffer_property(chunk.attached_cmdbuf.handle, WMTCommandBufferPropertyGPUEndTime);
-+      if (g1 > g0 && g1 - g0 < 1000000000ull)
++      if (g1 > g0 && g1 - g0 < 1000000000ull) {
 +        utm_ft_gpu_exec_ns_.fetch_add(g1 - g0, std::memory_order_relaxed);
++        if (chunk.utm_waits) {
++          utm_gpu_exec_wait_ns_.fetch_add(g1 - g0, std::memory_order_relaxed);
++          utm_gpu_chunks_wait_.fetch_add(1, std::memory_order_relaxed);
++        } else {
++          utm_gpu_exec_plain_ns_.fetch_add(g1 - g0, std::memory_order_relaxed);
++          utm_gpu_chunks_plain_.fetch_add(1, std::memory_order_relaxed);
++        }
++        if (utm_gpu_prev_end_ && g0 > utm_gpu_prev_end_ && g0 - utm_gpu_prev_end_ < 1000000000ull)
++          utm_gpu_idle_ns_.fetch_add(g0 - utm_gpu_prev_end_, std::memory_order_relaxed);
++        if (g1 > utm_gpu_prev_end_)
++          utm_gpu_prev_end_ = g1;
++      }
      }
      if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
        ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
@@ -1719,7 +1755,15 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
        for (auto &log : logs.elements()) {
 --- a/src/dxmt/dxmt_context.hpp
 +++ b/src/dxmt/dxmt_context.hpp
-@@ -343,6 +343,13 @@
+@@ -33,6 +33,7 @@
+ #include "log/log.hpp"
+ #include "rc/util_rc_ptr.hpp"
+ #include "airconv_public.h"
++#include <atomic>
+ #include <cassert>
+ 
+ #define DXMT_IMPLEMENT_ME __builtin_unreachable();
+@@ -343,6 +344,23 @@
    template <PipelineStage stage> void track(GenericAccessTracker &tracker, int flags);
  
  public:
@@ -1730,12 +1774,70 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +   * forever on them, times the GPU out and gets the process blacklisted. */
 +  std::vector<std::pair<WMT::Reference<WMT::Event>, uint64_t>> utm_signals_;
 +
++  /* UTM fork (utm-gpu): what the encoded command buffers contain, summed
++   * per second by CommandQueue::utmFtTick.  Written by the encode thread,
++   * read and reset by the committing thread. */
++  struct UtmPassStats {
++    std::atomic<uint32_t> render{0}, render_gs{0}, render_ts{0}, render_load{0};
++    std::atomic<uint32_t> compute{0}, blit{0}, clear{0}, resolve{0}, present{0}, wait{0}, signal{0};
++    std::atomic<uint64_t> render_pixels{0};
++  } utm_pass_;
++  uint32_t utm_last_flush_waits_ = 0;
++
    template <PipelineStage stage>
    void
    trackBuffer(BufferAllocation *allocation, int flags) {
 --- a/src/dxmt/dxmt_context.cpp
 +++ b/src/dxmt/dxmt_context.cpp
-@@ -1193,6 +1193,7 @@
+@@ -915,8 +915,22 @@
+ 
+   readbacks.timestamp = timestamp_state_.flush(cmdbuf);
+ 
++  utm_last_flush_waits_ = 0;
+   while (encoder_index) {
+     auto current = encoders[encoder_count - encoder_index];
++    switch (current->type) { /* utm-gpu: counted per pass type */
++    case EncoderType::Compute: utm_pass_.compute.fetch_add(1, std::memory_order_relaxed); break;
++    case EncoderType::Blit: utm_pass_.blit.fetch_add(1, std::memory_order_relaxed); break;
++    case EncoderType::Clear: utm_pass_.clear.fetch_add(1, std::memory_order_relaxed); break;
++    case EncoderType::Resolve: utm_pass_.resolve.fetch_add(1, std::memory_order_relaxed); break;
++    case EncoderType::Present: utm_pass_.present.fetch_add(1, std::memory_order_relaxed); break;
++    case EncoderType::SignalEvent: utm_pass_.signal.fetch_add(1, std::memory_order_relaxed); break;
++    case EncoderType::WaitForEvent:
++      utm_pass_.wait.fetch_add(1, std::memory_order_relaxed);
++      utm_last_flush_waits_++;
++      break;
++    default: break;
++    }
+     switch (current->type) {
+     case EncoderType::Render: {
+       auto data = static_cast<RenderEncoderData *>(current);
+@@ -971,6 +985,24 @@
+         assert(readbacks.visibility);
+         render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
+       }
++      {
++        /* utm-gpu: render passes, how many are geometry/tessellation
++         * emulation, how many reload an attachment from memory (a tile
++         * load on Apple GPUs), and the attachment area they cover */
++        utm_pass_.render.fetch_add(1, std::memory_order_relaxed);
++        if (data->use_geometry)
++          utm_pass_.render_gs.fetch_add(1, std::memory_order_relaxed);
++        if (data->use_tessellation)
++          utm_pass_.render_ts.fetch_add(1, std::memory_order_relaxed);
++        bool loads = data->depth.attachment && data->depth.load_action == WMTLoadActionLoad;
++        for (unsigned i = 0; i < std::size(data->colors); i++)
++          if (data->colors[i].attachment && data->colors[i].load_action == WMTLoadActionLoad)
++            loads = true;
++        if (loads)
++          utm_pass_.render_load.fetch_add(1, std::memory_order_relaxed);
++        utm_pass_.render_pixels.fetch_add((uint64_t)data->render_target_width * data->render_target_height,
++                                          std::memory_order_relaxed);
++      }
+       auto gpu_buffer_ = data->allocated_argbuf;
+       auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+       data->fence_wait.forEach(
+@@ -1193,6 +1225,7 @@
      case EncoderType::SignalEvent: {
        auto data = static_cast<SignalEventData *>(current);
        cmdbuf.encodeSignalEvent(data->event, data->value);
@@ -1743,7 +1845,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
        data->~SignalEventData();
        break;
      }
-@@ -1272,6 +1273,11 @@
+@@ -1272,6 +1305,11 @@
    encoder_count_ = 0;
  
    cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
