@@ -1763,7 +1763,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
  #include <cassert>
  
  #define DXMT_IMPLEMENT_ME __builtin_unreachable();
-@@ -343,6 +344,23 @@
+@@ -343,6 +344,26 @@
    template <PipelineStage stage> void track(GenericAccessTracker &tracker, int flags);
  
  public:
@@ -1783,19 +1783,187 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
 +    std::atomic<uint64_t> render_pixels{0};
 +  } utm_pass_;
 +  uint32_t utm_last_flush_waits_ = 0;
++  /* utm-pass: per-queue count of heavy command buffers (>= 16 render
++   * passes); the 300th and 301st are dumped pass by pass. */
++  uint32_t utm_heavy_flushes_ = 0;
 +
    template <PipelineStage stage>
    void
    trackBuffer(BufferAllocation *allocation, int flags) {
 --- a/src/dxmt/dxmt_context.cpp
 +++ b/src/dxmt/dxmt_context.cpp
-@@ -915,8 +915,22 @@
+@@ -26,6 +26,8 @@
+ #include "wsi_platform.hpp"
+ #include <cstdint>
+ #include <cfloat>
++#include <cstdlib>
++#include <string>
+ 
+ namespace dxmt {
+ 
+@@ -859,6 +861,136 @@
+ 
+ constexpr unsigned kEncoderOptimizerThreshold = 64;
+ 
++/* UTM fork (utm-pass): one-shot dump of a heavy frame's passes, to find
++ * render passes that reload (LoadActionLoad) attachments a draw then
++ * overwrites completely.  UTM_PASS_DUMP=0 disables it. */
++static const char *utmLoadName(WMTLoadAction a) {
++  switch (a) {
++  case WMTLoadActionDontCare: return "dc";
++  case WMTLoadActionLoad: return "LOAD";
++  case WMTLoadActionClear: return "clr";
++  default: return "?";
++  }
++}
++static const char *utmStoreName(WMTStoreAction a) {
++  switch (a) {
++  case WMTStoreActionDontCare: return "dc";
++  case WMTStoreActionStore: return "st";
++  case WMTStoreActionMultisampleResolve: return "res";
++  case WMTStoreActionStoreAndMultisampleResolve: return "st+res";
++  default: return "?";
++  }
++}
++static unsigned utmTexId(obj_handle_t h) { return (unsigned)(((uint64_t)h >> 4) & 0xfffff); }
++static bool utmPassDumpEnabled() {
++  static const bool on = [] {
++    const char *v = getenv("UTM_PASS_DUMP");
++    return !(v && v[0] == '0');
++  }();
++  return on;
++}
++static void utmDumpEncoder(unsigned frame_index, unsigned i, EncoderData *current) {
++  switch (current->type) {
++  case EncoderType::Render: {
++    auto data = static_cast<RenderEncoderData *>(current);
++    unsigned draws = 0, plain_draws = 0, gs_draws = 0, ts_draws = 0, viewports = 0, psos = 0;
++    uint64_t vertices = 0, instances = 0;
++    double vp_w = -1, vp_h = -1;
++    for (auto *c = (wmtcmd_base *)data->cmd_head.next.get(); c; c = (wmtcmd_base *)c->next.get()) {
++      switch (c->type) {
++      case WMTRenderCommandDraw: {
++        auto d = (wmtcmd_render_draw *)c;
++        draws++; plain_draws++;
++        vertices += d->vertex_count * (d->instance_count ? d->instance_count : 1);
++        instances += d->instance_count;
++        break;
++      }
++      case WMTRenderCommandDrawIndexed:
++        draws++; plain_draws++; break;
++      case WMTRenderCommandDrawIndirect: case WMTRenderCommandDrawIndexedIndirect:
++      case WMTRenderCommandDrawMeshThreadgroups: case WMTRenderCommandDrawMeshThreadgroupsIndirect:
++        draws++; break;
++      case WMTRenderCommandDXMTGeometryDraw: case WMTRenderCommandDXMTGeometryDrawIndexed:
++      case WMTRenderCommandDXMTGeometryDrawIndirect: case WMTRenderCommandDXMTGeometryDrawIndexedIndirect:
++        draws++; gs_draws++; break;
++      case WMTRenderCommandDXMTTessellationMeshDraw: case WMTRenderCommandDXMTTessellationMeshDrawIndexed:
++      case WMTRenderCommandDXMTTessellationMeshDrawIndirect: case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect:
++        draws++; ts_draws++; break;
++      case WMTRenderCommandSetViewport: {
++        auto v = (wmtcmd_render_setviewport *)c;
++        viewports++;
++        if (vp_w < 0) { vp_w = v->viewport.width; vp_h = v->viewport.height; }
++        break;
++      }
++      case WMTRenderCommandSetViewports: {
++        auto v = (wmtcmd_render_setviewports *)c;
++        viewports++;
++        if (vp_w < 0 && v->viewport_count) {
++          auto vp = (WMTViewport *)v->viewports.get();
++          vp_w = vp[0].width; vp_h = vp[0].height;
++        }
++        break;
++      }
++      case WMTRenderCommandSetPSO: psos++; break;
++      default: break;
++      }
++    }
++    std::string att;
++    for (unsigned k = 0; k < data->colors.size(); k++) {
++      auto &cd = data->colors[k];
++      if (!cd.attachment) continue;
++      auto t = cd.attachment.texture();
++      att += " c" + std::to_string(k) + "=#" + std::to_string(utmTexId(t.handle)) + "/f" +
++             std::to_string((int)MTLTexture_pixelFormat(t.handle)) + "/" +
++             std::to_string(MTLTexture_width(t.handle)) + "x" + std::to_string(MTLTexture_height(t.handle)) +
++             ":" + utmLoadName(cd.load_action) + ">" + utmStoreName(cd.store_action);
++      if (cd.level || cd.slice) att += "@l" + std::to_string(cd.level) + "s" + std::to_string(cd.slice);
++    }
++    if (data->depth.attachment) {
++      auto t = data->depth.attachment.texture();
++      att += " z=#" + std::to_string(utmTexId(t.handle)) + "/f" + std::to_string((int)MTLTexture_pixelFormat(t.handle)) +
++             ":" + utmLoadName(data->depth.load_action) + ">" + utmStoreName(data->depth.store_action);
++    }
++    if (data->stencil.attachment) {
++      att += std::string(" s:") + utmLoadName(data->stencil.load_action) + ">" + utmStoreName(data->stencil.store_action);
++    }
++    WARN("utm-pass: f", frame_index, " #", i, " RENDER ", data->render_target_width, "x", data->render_target_height,
++         " arr=", data->render_target_array_length, " msaa=", (int)data->default_raster_sample_count,
++         " draws=", draws, " (plain=", plain_draws, " gs=", gs_draws, " ts=", ts_draws, ") verts=", vertices,
++         " inst=", instances, " pso=", psos, " vp=", viewports, " first_vp=", (int)vp_w, "x", (int)vp_h,
++         data->use_visibility_result ? " occl" : "", att);
++    break;
++  }
++  case EncoderType::Compute: {
++    auto data = static_cast<ComputeEncoderData *>(current);
++    unsigned n = 0;
++    for (auto *c = (wmtcmd_base *)data->cmd_head.next.get(); c; c = (wmtcmd_base *)c->next.get())
++      if (c->type == WMTComputeCommandDispatch || c->type == WMTComputeCommandDispatchIndirect)
++        n++;
++    WARN("utm-pass: f", frame_index, " #", i, " COMPUTE dispatches=", n);
++    break;
++  }
++  case EncoderType::Blit: {
++    auto data = static_cast<BlitEncoderData *>(current);
++    unsigned n = 0;
++    for (auto *c = (wmtcmd_base *)data->cmd_head.next.get(); c; c = (wmtcmd_base *)c->next.get())
++      n++;
++    WARN("utm-pass: f", frame_index, " #", i, " BLIT cmds=", n);
++    break;
++  }
++  case EncoderType::Clear: {
++    auto data = static_cast<ClearEncoderData *>(current);
++    auto t = data->attachment.texture();
++    WARN("utm-pass: f", frame_index, " #", i, " CLEAR #", utmTexId(t.handle), " ", data->width, "x", data->height,
++         data->clear_dsv ? " depth/stencil" : " color");
++    break;
++  }
++  default:
++    WARN("utm-pass: f", frame_index, " #", i, " type=", (int)current->type);
++    break;
++  }
++}
++
+ QueryReadbacks
+ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
+   assert(!encoder_current);
+@@ -915,8 +1047,41 @@
  
    readbacks.timestamp = timestamp_state_.flush(cmdbuf);
  
 +  utm_last_flush_waits_ = 0;
++  bool utm_dump = false;
++  unsigned utm_dump_frame = 0, utm_dump_i = 0;
++  if (utmPassDumpEnabled() && utm_heavy_flushes_ < 302) {
++    unsigned renders = 0;
++    for (unsigned k = 0; k < encoder_count; k++)
++      if (encoders[k]->type == EncoderType::Render)
++        renders++;
++    if (renders >= 16) {
++      utm_heavy_flushes_++;
++      if (utm_heavy_flushes_ == 300 || utm_heavy_flushes_ == 301) {
++        utm_dump = true;
++        utm_dump_frame = utm_heavy_flushes_ - 299;
++        WARN("utm-pass: --- frame ", utm_dump_frame, " of this queue: ", encoder_count, " encoders, ", renders,
++             " render passes (load: dc=don't care LOAD=reload clr=clear; store: st=store dc=discard) ---");
++      }
++    }
++  }
    while (encoder_index) {
      auto current = encoders[encoder_count - encoder_index];
++    if (utm_dump)
++      utmDumpEncoder(utm_dump_frame, utm_dump_i++, current);
 +    switch (current->type) { /* utm-gpu: counted per pass type */
 +    case EncoderType::Compute: utm_pass_.compute.fetch_add(1, std::memory_order_relaxed); break;
 +    case EncoderType::Blit: utm_pass_.blit.fetch_add(1, std::memory_order_relaxed); break;
@@ -1812,7 +1980,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
      switch (current->type) {
      case EncoderType::Render: {
        auto data = static_cast<RenderEncoderData *>(current);
-@@ -971,6 +985,24 @@
+@@ -971,6 +1136,24 @@
          assert(readbacks.visibility);
          render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
        }
@@ -1837,7 +2005,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
        auto gpu_buffer_ = data->allocated_argbuf;
        auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
        data->fence_wait.forEach(
-@@ -1193,6 +1225,7 @@
+@@ -1193,6 +1376,7 @@
      case EncoderType::SignalEvent: {
        auto data = static_cast<SignalEventData *>(current);
        cmdbuf.encodeSignalEvent(data->event, data->value);
@@ -1845,7 +2013,7 @@ diff -ruN a/src/dxmt/utm_astc.h b2/src/dxmt/utm_astc.h
        data->~SignalEventData();
        break;
      }
-@@ -1272,6 +1305,11 @@
+@@ -1272,6 +1456,11 @@
    encoder_count_ = 0;
  
    cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
