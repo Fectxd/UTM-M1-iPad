@@ -1,0 +1,92 @@
+Subject: usb-redir: hide UAS when the host side cannot do bulk streams
+
+UTM fork (iPad).  A USB 3 drive redirected to the VM shows up on the
+USB 2.0 (EHCI) controller but never on USB 3.0 (XHCI).  At SuperSpeed
+Windows binds a USB Attached SCSI drive to UASPStor, which allocates bulk
+streams; the iPad's usbredir host side cannot, so usbredir_alloc_streams()
+rejects ("streams are not available, disconnecting") and the device is
+unplugged.  On EHCI UAS uses no streams, so it works there.
+
+Most UAS drives also offer Bulk-Only Transport as alternate setting 0.
+When the peer lacks usb_redir_cap_bulk_streams, mark the UAS alternate
+settings (class 08, protocol 62, alt != 0) of a SuperSpeed device's
+configuration descriptor vendor-specific; the guest then uses its
+bulk-only mass storage driver at SuperSpeed.  Descriptor lengths are
+unchanged.  UAS-only devices and hosts with streams are untouched; a
+warning names the device when it applies.
+
+Status: diagnosis from the symptoms (2.0 works, 3.0 does not); the
+descriptor rewrite was unit-tested off-target.  Not yet verified on the
+iPad.
+
+diff --git a/hw/usb/redirect.c b/hw/usb/redirect.c
+index f521011..38beb08 100644
+--- a/hw/usb/redirect.c
++++ b/hw/usb/redirect.c
+@@ -2018,6 +2018,50 @@ static void usbredir_bulk_receiving_status(void *priv, uint64_t id,
+     }
+ }
+ 
++/*
++ * UTM fork: a USB Attached SCSI interface needs bulk streams at SuperSpeed.
++ * When the host side of the redirection cannot allocate them, the guest's
++ * alloc_streams makes us reject the device, so a USB 3 drive attached to an
++ * XHCI port never shows up (it works on EHCI, where UAS uses no streams).
++ * Most such drives also offer Bulk-Only Transport as alternate setting 0:
++ * turn their UAS alternate settings into vendor-specific ones, so the guest
++ * binds its mass storage driver to the BOT setting instead.  Descriptor
++ * lengths are unchanged.
++ */
++static void usbredir_hide_uas_alt_settings(USBRedirDevice *dev,
++                                           uint8_t *desc, int len)
++{
++    int i = 0;
++    bool has_bot = false;
++
++    /* only if a mass storage setting other than UAS exists */
++    while (i + 2 <= len && desc[i] >= 2 && i + desc[i] <= len) {
++        if (desc[i + 1] == USB_DT_INTERFACE && desc[i] >= 9 &&
++            desc[i + 5] == 0x08 && desc[i + 7] != 0x62) {
++            has_bot = true;
++        }
++        i += desc[i];
++    }
++    if (!has_bot) {
++        return;
++    }
++    i = 0;
++    while (i + 2 <= len && desc[i] >= 2 && i + desc[i] <= len) {
++        if (desc[i + 1] == USB_DT_INTERFACE && desc[i] >= 9 &&
++            desc[i + 3] != 0 && desc[i + 5] == 0x08 && desc[i + 7] == 0x62) {
++            warn_report("usb-redir: %04x:%04x: host cannot do bulk streams, "
++                        "hiding UAS (interface %d alt %d), the guest uses "
++                        "bulk-only transport",
++                        dev->device_info.vendor_id,
++                        dev->device_info.product_id, desc[i + 2], desc[i + 3]);
++            desc[i + 5] = 0xff; /* bInterfaceClass: vendor specific */
++            desc[i + 6] = 0xff;
++            desc[i + 7] = 0xff;
++        }
++        i += desc[i];
++    }
++}
++
+ static void usbredir_control_packet(void *priv, uint64_t id,
+     struct usb_redir_control_packet_header *control_packet,
+     uint8_t *data, int data_len)
+@@ -2073,6 +2117,15 @@ static void usbredir_control_packet(void *priv, uint64_t id,
+                     dev->device_info.product_id);
+                 dev->dev.data_buf[7] &= ~USB_CFG_ATT_WAKEUP;
+             }
++        if (dev->dev.speed == USB_SPEED_SUPER &&
++            !usbredirparser_peer_has_cap(dev->parser,
++                                         usb_redir_cap_bulk_streams) &&
++            control_packet->requesttype == USB_DIR_IN &&
++            control_packet->request == USB_REQ_GET_DESCRIPTOR &&
++            (control_packet->value >> 8) == USB_DT_CONFIG) {
++            usbredir_hide_uas_alt_settings(dev, dev->dev.data_buf,
++                                           MIN(len, data_len));
++        }
+         usb_generic_async_ctrl_complete(&dev->dev, p);
+     }
+     free(data);

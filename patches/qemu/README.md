@@ -13,3 +13,4 @@ touches different files, so the order does not matter.
 | 0104-utm-virtio-multitouch-windows | — |
 | 0105-utm-spice-async-present | `UTM_SPICE_SYNC=1` restores the blocking path |
 | 0106-utm-hvf-halt-poll | `UTM_HALT_POLL_US` (Settings, default 0) |
+| 0107-utm-usbredir-uas-without-streams | — (USB 3 drives on the USB 3.0 controller) |
