@@ -1177,6 +1177,114 @@ export ac_cv_func_dup3=no
 check_env
 echo "${GREEN}Starting build for ${PLATFORM_FAMILY_NAME} ${ARCH} [${NCPU} jobs]${NC}"
 
+# UTM fork: rebuild only DXMT (dxmt-native) on top of an existing (prebuilt) sysroot
+if [ -n "$DXMT_ONLY" ]; then
+    echo "${GREEN}DXMT_ONLY: rebuilding DXMT into the existing sysroot${NC}"
+    [ -d "$BUILD_DIR" ] || mkdir -p "$BUILD_DIR"
+    # the prebuilt sysroot's host tools are built for the machine that made it
+    if ! "$PREFIX/host/bin/pkg-config" --version >/dev/null 2>&1; then
+        echo "${GREEN}DXMT_ONLY: host pkg-config not runnable here, rebuilding it${NC}"
+        download $PKG_CONFIG_SRC
+        build_pkg_config
+    fi
+    export PATH="$PREFIX/host/bin:$PATH"
+    export PKG_CONFIG="$PREFIX/host/bin/pkg-config"
+    if ! ls "$PREFIX"/lib/libLLVMCore.a >/dev/null 2>&1; then
+        echo "${GREEN}DXMT_ONLY: LLVM 15 not in sysroot, building it${NC}"
+        download $LLVM15_SRC
+        LLVM15_NAME=$(basename "${LLVM15_SRC%.tar.*}")
+        cmake_build "$BUILD_DIR/$LLVM15_NAME/llvm" -DLLVM_ENABLE_ZSTD=Off -DLLVM_TARGETS_TO_BUILD="" -DLLVM_BUILD_TOOLS=Off -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off -DLLVM_ENABLE_TERMINFO=Off
+    fi
+    clone $DXMT_REPO $DXMT_COMMIT
+    # patch series on the pinned commit: patches/dxmt/README.md
+    DXMT_SRC_DIR="$BUILD_DIR/$(basename $DXMT_REPO)"
+    git -C "$DXMT_SRC_DIR" reset -q --hard "$DXMT_COMMIT" && git -C "$DXMT_SRC_DIR" clean -fdq || exit 1
+    for p in "$PATCHES_DIR"/dxmt/*.patch; do
+        [ -f "$p" ] || continue
+        echo "${GREEN}Patching DXMT with $(basename "$p")${NC}"
+        git -C "$DXMT_SRC_DIR" apply "$p" || exit 1
+    done
+    if [ -n "$UTM_DEBUG_PATCHES" ]; then
+        echo "${GREEN}Patching DXMT with debug/dxmt-diagnostics.patch${NC}"
+        git -C "$DXMT_SRC_DIR" apply "$PATCHES_DIR/debug/dxmt-diagnostics.patch" || exit 1
+    fi
+    rm -rf "$PREFIX/Frameworks/"dxmt-native.framework
+    (
+        DXMT_SDKMINVER="16.0"
+        DXMT_CFLAGS_TARGET="${CFLAGS_TARGET/$SDKMINVER/$DXMT_SDKMINVER}"
+        CC="${CC/$CFLAGS_TARGET/$DXMT_CFLAGS_TARGET}"
+        CPPFLAGS="${CPPFLAGS/$CFLAGS_TARGET/$DXMT_CFLAGS_TARGET}"
+        CXXFLAGS="${CXXFLAGS/$CFLAGS_TARGET/$DXMT_CFLAGS_TARGET}"
+        OBJCFLAGS="${OBJCFLAGS/$CFLAGS_TARGET/$DXMT_CFLAGS_TARGET}"
+        LDFLAGS="${LDFLAGS/$CFLAGS_TARGET/$DXMT_CFLAGS_TARGET}"
+        MESON_CROSS_SUFFIX="-dxmt"
+        meson_darwin_build $DXMT_REPO -Dnative_llvm_path="$PREFIX"
+    )
+    OLDIFS=$IFS
+    IFS=$'\n'
+    FILES=$(find "$SYSROOT_DIR/lib" -type f -maxdepth 1 -name "*dxmt*.dylib")
+    echo "${GREEN}Wrapping: $FILES${NC}"
+    "$BASEDIR/fixup.sh" -p "$PLATFORM" -s "$PREFIX" -m "$SDKMINVER" $FILES
+    IFS=$OLDIFS
+    ls -la "$PREFIX/Frameworks/"dxmt-native.framework
+    echo "${GREEN}DXMT_ONLY done${NC}"
+    exit 0
+fi
+
+# UTM fork: rebuild only QEMU on top of an existing (prebuilt) sysroot
+if [ -n "$QEMU_ONLY" ]; then
+    echo "${GREEN}QEMU_ONLY: rebuilding QEMU into the existing sysroot${NC}"
+    [ -d "$BUILD_DIR" ] || mkdir -p "$BUILD_DIR"
+    download $QEMU_SRC
+    QEMU_SRC_DIR="$BUILD_DIR/$(basename $QEMU_SRC)"; QEMU_SRC_DIR="${QEMU_SRC_DIR%.tar.*}"
+    # patch series on the pinned tarball: patches/qemu/README.md
+    for p in "$PATCHES_DIR"/qemu/*.patch; do
+        [ -f "$p" ] || continue
+        echo "${GREEN}Patching QEMU with $(basename $p)${NC}"
+        patch -d "$QEMU_SRC_DIR" -p1 < "$p" || exit 1
+    done
+    if [ -n "$UTM_DEBUG_PATCHES" ]; then
+        echo "${GREEN}Patching QEMU with debug/qemu-diagnostics.patch${NC}"
+        patch -d "$QEMU_SRC_DIR" -p1 < "$PATCHES_DIR/debug/qemu-diagnostics.patch" || exit 1
+    fi
+    if ! "$PREFIX/host/bin/pkg-config" --version >/dev/null 2>&1; then
+        download $PKG_CONFIG_SRC
+        build_pkg_config
+    fi
+    export PATH="$PREFIX/host/bin:$PATH"
+    export PKG_CONFIG="$PREFIX/host/bin/pkg-config"
+    export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+    # UTM fork: rebuild virglrenderer (Neptune) too when there are patches for it
+    if ls "$PATCHES_DIR"/virglrenderer/*.patch >/dev/null 2>&1; then
+        clone $VIRGLRENDERER_REPO $VIRGLRENDERER_COMMIT
+        VIRGL_SRC_DIR="$BUILD_DIR/$(basename $VIRGLRENDERER_REPO .git)"
+        [ -d "$VIRGL_SRC_DIR" ] || VIRGL_SRC_DIR="$BUILD_DIR/$(basename $VIRGLRENDERER_REPO)"
+        # patch series on the pinned commit: patches/virglrenderer/README.md
+        git -C "$VIRGL_SRC_DIR" reset -q --hard "$VIRGLRENDERER_COMMIT" && git -C "$VIRGL_SRC_DIR" clean -fdq || exit 1
+        for p in "$PATCHES_DIR"/virglrenderer/*.patch; do
+            echo "${GREEN}Patching virglrenderer with $(basename $p)${NC}"
+            git -C "$VIRGL_SRC_DIR" apply "$p" || exit 1
+        done
+        if [ -n "$UTM_DEBUG_PATCHES" ]; then
+            echo "${GREEN}Patching virglrenderer with debug/virglrenderer-diagnostics.patch${NC}"
+            git -C "$VIRGL_SRC_DIR" apply "$PATCHES_DIR/debug/virglrenderer-diagnostics.patch" || exit 1
+        fi
+        rm -rf "$PREFIX/Frameworks/"virglrenderer*.framework
+        meson_darwin_build $VIRGLRENDERER_REPO -Dtests=false -Dcheck-gl-errors=false -Dvenus=true -Dneptune=true -Dvulkan-dload=false -Drender-server-mode="thread"
+    fi
+    rm -rf "$PREFIX/Frameworks/"qemu-*.framework
+    build $QEMU_DIR --cross-prefix="" $QEMU_PLATFORM_BUILD_FLAGS $QEMU_DEBUG_FLAGS
+    OLDIFS=$IFS
+    IFS=$'\n'
+    FILES=$(find "$SYSROOT_DIR/lib" -type f -maxdepth 1 \( -name "libqemu*.dylib" -o -name "libvirglrenderer*.dylib" \))
+    echo "${GREEN}Wrapping: $FILES${NC}"
+    "$BASEDIR/fixup.sh" -p "$PLATFORM" -s "$PREFIX" -m "$SDKMINVER" $FILES
+    IFS=$OLDIFS
+    ls -d "$PREFIX/Frameworks/"qemu-*.framework
+    echo "${GREEN}QEMU_ONLY done${NC}"
+    exit 0
+fi
+
 if [ ! -f "$BUILD_DIR/BUILD_SUCCESS" ]; then
     if [ ! -z "$REBUILD" ]; then
         echo "${RED}Error, no previous successful build found.${NC}"

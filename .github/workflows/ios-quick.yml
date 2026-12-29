@@ -1,0 +1,180 @@
+name: iOS quick build (prebuilt upstream sysroot)
+on:
+  push:
+    branches:
+      - 'ios-atomic'
+  workflow_dispatch:
+    inputs:
+      sysroot_artifact_id:
+        description: 'utmapp/UTM artifact id of Sysroot-ios-arm64 (v5.0.9-2 = 14412813611)'
+        required: true
+        default: '14412813611'
+      debug:
+        description: 'Debug build: also apply patches/debug (diagnostic logs, see patches/debug/README.md)'
+        type: boolean
+        default: false
+concurrency:
+  group: ios-quick-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    name: Build and package iOS
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-15-intel]
+    timeout-minutes: 300
+    env:
+      # patches/debug: build_dependencies.sh applies the diagnostics when set
+      UTM_DEBUG_PATCHES: ${{ inputs.debug && '1' || '' }}
+      IPA_SUFFIX: ${{ inputs.debug && '-debug' || '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Setup Xcode (newest installed)
+        run: |
+          ls -d /Applications/Xcode*.app
+          XC=$(ls -d /Applications/Xcode_27*.app /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$XC" ] || XC=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "Using $XC"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos
+          xcodebuild -downloadComponent MetalToolchain || sudo xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk iphoneos metal --version
+      - name: Download upstream sysroot
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -o sysroot.zip "https://api.github.com/repos/utmapp/UTM/actions/artifacts/${{ github.event.inputs.sysroot_artifact_id || '14412813611' }}/zip"
+          unzip -q sysroot.zip
+          tar -xf sysroot.tgz
+          rm -f sysroot.zip sysroot.tgz
+          ls -d sysroot*
+      - name: Inspect sysroot
+        run: |
+          S=sysroot-ios-arm64
+          ls $S; ls $S/host/bin 2>/dev/null | head; ls $S/lib | head -50; ls $S/lib/pkgconfig 2>/dev/null | head -80; ls $S/lib | grep -ciE 'libLLVM' || true; ls -d $S/include/llvm $S/Frameworks/dxmt-native.framework 2>/dev/null || true
+      - name: Restore rebuilt DXMT
+        id: dxmt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: dxmt-native.framework
+          key: dxmt-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/dxmt-*.patch') }}
+      - name: Use cached DXMT
+        if: steps.dxmt-cache.outputs.cache-hit == 'true'
+        run: |
+          rm -rf sysroot-ios-arm64/Frameworks/dxmt-native.framework
+          cp -R dxmt-native.framework sysroot-ios-arm64/Frameworks/
+      - name: Rebuild DXMT only (A8Unorm render target emulation)
+        if: steps.dxmt-cache.outputs.cache-hit != 'true'
+        run: |
+          brew install bison pkg-config gettext glib-utils meson ninja cmake || true
+          pip3 install --break-system-packages --user six pyparsing pyyaml setuptools distlib mako || true
+          rm -f /usr/local/lib/pkgconfig/*.pc
+          export PATH="$(brew --prefix bison)/bin:$PATH"
+          ls sysroot-ios-arm64/lib | grep -i -E "llvm|dxmt|airconv" | head -20 || true
+          # a failed patch or build must fail the job (the sysroot still holds
+          # upstream's DXMT, which would otherwise be shipped and cached)
+          DXMT_ONLY=1 ./scripts/build_dependencies.sh -p ios -a arm64 > dxmt-build.log 2>&1 || { tail -150 dxmt-build.log; exit 1; }
+          grep -E "error:|Error |DXMT_ONLY|Wrapping|Patching|FAILED" dxmt-build.log || true
+          tail -80 dxmt-build.log
+          ls sysroot-ios-arm64/Frameworks/dxmt-native.framework/dxmt-native
+      - name: Save rebuilt DXMT
+        if: steps.dxmt-cache.outputs.cache-hit != 'true'
+        run: cp -R sysroot-ios-arm64/Frameworks/dxmt-native.framework dxmt-native.framework
+      - name: Cache rebuilt DXMT
+        if: steps.dxmt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: dxmt-native.framework
+          key: dxmt-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/dxmt-*.patch') }}
+      - name: Upload DXMT build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dxmt-build-log-${{ matrix.runner }}
+          path: dxmt-build.log
+          if-no-files-found: ignore
+      - name: Restore rebuilt QEMU
+        id: qemu-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: qemu-frameworks
+          key: qemu-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
+      - name: Use cached QEMU
+        if: steps.qemu-cache.outputs.cache-hit == 'true'
+        run: |
+          rm -rf sysroot-ios-arm64/Frameworks/qemu-*.framework
+          if ls qemu-frameworks/virglrenderer*.framework >/dev/null 2>&1; then rm -rf sysroot-ios-arm64/Frameworks/virglrenderer*.framework; fi
+          cp -R qemu-frameworks/* sysroot-ios-arm64/Frameworks/
+      - name: Rebuild QEMU only (hvf 16K + virtio-gpu blob alignment)
+        if: steps.qemu-cache.outputs.cache-hit != 'true'
+        run: |
+          brew install bison pkg-config gettext glib-utils meson ninja cmake || true
+          pip3 install --break-system-packages --user six pyparsing pyyaml setuptools distlib mako tomli || true
+          rm -f /usr/local/lib/pkgconfig/*.pc
+          export PATH="$(brew --prefix bison)/bin:$PATH"
+          # the upstream sysroot's .pc files point at the upstream runner path
+          find sysroot-ios-arm64/lib/pkgconfig sysroot-ios-arm64/share/pkgconfig -type f -name '*.pc' 2>/dev/null | \
+            xargs grep -l "sysroot-iOS-arm64" | xargs sed -i '' -E "s#/Users/runner/[^ ]*/sysroot-iOS-arm64#$PWD/sysroot-ios-arm64#g"
+          grep -h "^prefix" sysroot-ios-arm64/lib/pkgconfig/glib-2.0.pc
+          set -o pipefail
+          QEMU_ONLY=1 ./scripts/build_dependencies.sh -p ios -a arm64 > qemu-build.log 2>&1 || { tail -150 qemu-build.log; exit 1; }
+          grep -E "Patching|QEMU_ONLY|Wrapping" qemu-build.log; tail -30 qemu-build.log
+      - name: Save rebuilt QEMU
+        if: steps.qemu-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p qemu-frameworks
+          cp -R sysroot-ios-arm64/Frameworks/qemu-*.framework qemu-frameworks/
+          cp -R sysroot-ios-arm64/Frameworks/virglrenderer*.framework qemu-frameworks/ 2>/dev/null || true
+      - name: Cache rebuilt QEMU
+        if: steps.qemu-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: qemu-frameworks
+          key: qemu-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
+      - name: Upload QEMU build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-build-log-${{ matrix.runner }}
+          path: qemu-build.log
+          if-no-files-found: ignore
+      - name: Apply app diagnostics (debug build)
+        if: inputs.debug
+        run: git apply patches/debug/utm-app-diagnostics.patch
+      - name: Build UTM (iOS)
+        env:
+          # the runner has no Xcode 27: skip the few iOS 27 SDK-only SwiftUI calls
+          UTM_SWIFT_CONDITIONS: UTM_OLD_SDK
+        run: ./scripts/build_utm.sh -k iphoneos -s iOS -a arm64 -o UTM
+      - name: Install ldid
+        run: |
+          case "$(uname -m)" in x86_64) A=x86_64 ;; *) A=arm64 ;; esac
+          mkdir -p "$HOME/bin"
+          curl -fL --retry 3 -o "$HOME/bin/ldid" "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_$A"
+          chmod +x "$HOME/bin/ldid"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/ldid" 2>&1 | head -3 || true
+      - name: Package IPA (JIT) and IPA (HV)
+        run: |
+          mkdir -p out/ipa out/hv
+          ./scripts/package.sh ipa UTM.xcarchive out/ipa
+          ./scripts/package.sh ipa-hv UTM.xcarchive out/hv
+          mv out/ipa/UTM.ipa UTM-mem$IPA_SUFFIX.ipa
+          mv out/hv/UTM.ipa UTM-HV-mem$IPA_SUFFIX.ipa
+      - name: Upload UTM-mem.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: UTM-mem${{ env.IPA_SUFFIX }}-${{ matrix.runner }}.ipa
+          path: UTM-mem${{ env.IPA_SUFFIX }}.ipa
+      - name: Upload UTM-HV-mem.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: UTM-HV-mem${{ env.IPA_SUFFIX }}-${{ matrix.runner }}.ipa
+          path: UTM-HV-mem${{ env.IPA_SUFFIX }}.ipa
