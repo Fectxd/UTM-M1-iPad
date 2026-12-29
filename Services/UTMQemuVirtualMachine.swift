@@ -920,6 +920,21 @@ extension UTMQemuVirtualMachine {
         }
     }
 
+    func sendTouchEvents(_ events: [[String: Any]]) {
+        // no "device": it names a display console, not the input device; mtt events
+        // reach the multitouch handler by their kind
+        let args: [String: Any] = ["events": events]
+        if let monitor = UTMTouchMonitorCache.monitors.object(forKey: self) {
+            monitor.qmpExecute("input-send-event", arguments: args, withCompletion: UTMTouchMonitorCache.report)
+            return
+        }
+        Task {
+            guard let monitor = await monitor else { return }
+            UTMTouchMonitorCache.monitors.setObject(monitor, forKey: self)
+            monitor.qmpExecute("input-send-event", arguments: args, withCompletion: UTMTouchMonitorCache.report)
+        }
+    }
+
     func requestInputTablet(_ tablet: Bool) {
         guard !changeCursorRequestInProgress else {
             return
@@ -1205,6 +1220,23 @@ extension UTMQemuVirtualMachineError: LocalizedError {
         }
     }
 }
+
+/// Caches the QMP monitor so touch events go out in order on its serial queue.
+private enum UTMTouchMonitorCache {
+    static let monitors = NSMapTable<UTMQemuVirtualMachine, QEMUMonitor>.weakToWeakObjects()
+    static var reported = 0
+    static let report: (Error?) -> Void = { error in
+        // log the first few results so a rejected command shows up in debug.log
+        guard reported < 3 else { return }
+        reported += 1
+        if let error = error {
+            logger.error("touch: input-send-event failed: \(error)")
+        } else {
+            logger.info("touch: input-send-event ok")
+        }
+    }
+}
+
 #if os(iOS)
 // MARK: - Auto balloon (UTM fork)
 /// The Windows balloon driver cannot report free pages, so poll its memory

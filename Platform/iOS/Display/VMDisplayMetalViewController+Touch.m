@@ -26,6 +26,13 @@
 #import "UTMSpiceIO.h"
 #import "UTMLogging.h"
 #import "UTM-Swift.h"
+#import <objc/runtime.h>
+
+static const void *kNativeTouchSlotsKey = &kNativeTouchSlotsKey;
+static const void *kNativeTouchTimerKey = &kNativeTouchTimerKey;
+static const void *kNativeTouchAnchorKey = &kNativeTouchAnchorKey;
+static CGPoint gNativeLastTapPoint;
+static NSTimeInterval gNativeLastTapTime;
 
 const CGFloat kScrollSpeedReduction = 100.0f;
 const CGFloat kCursorResistance = 50.0f;
@@ -683,6 +690,11 @@ static CGRect CGRectClipToBounds(CGRect rect1, CGRect rect2) {
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if ([self isNativeTouchscreen]) {
+        // UTM fork: fingers go straight to the guest touchscreen; keep only the
+        // three finger swipes that toggle the keyboard/toolbar
+        return gestureRecognizer == self.swipeUp || gestureRecognizer == self.swipeDown;
+    }
     if (gestureRecognizer == self.pinch) {
         // before iOS 18 a pinch begins with two of three fingers and takes them from the three finger gestures
         return self.threePan.numberOfTouches < 3;
@@ -782,7 +794,187 @@ static CGRect CGRectClipToBounds(CGRect rect1, CGRect rect2) {
     }];
 }
 
+
+#pragma mark - Native touchscreen (UTM fork)
+
+- (BOOL)isNativeTouchscreen {
+    return [NSUserDefaults.standardUserDefaults boolForKey:@"NativeTouchscreen"];
+}
+
+- (NSMapTable<UITouch *, NSNumber *> *)nativeTouchSlots {
+    NSMapTable *slots = objc_getAssociatedObject(self, kNativeTouchSlotsKey);
+    if (!slots) {
+        slots = [NSMapTable strongToStrongObjectsMapTable];
+        objc_setAssociatedObject(self, kNativeTouchSlotsKey, slots, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return slots;
+}
+
+- (NSDictionary *)nativeTouchEvent:(NSString *)type slot:(NSInteger)slot tracking:(NSInteger)tracking axis:(NSString *)axis value:(NSInteger)value {
+    return @{@"type": @"mtt",
+             @"data": @{@"type": type, @"slot": @(slot), @"tracking-id": @(tracking), @"axis": axis, @"value": @(value)}};
+}
+
+/// phase is one of the QMP InputMultiTouchType names: begin, update, end
+- (void)sendNativeTouches:(NSSet<UITouch *> *)touches phase:(NSString *)phase {
+    NSMapTable<UITouch *, NSNumber *> *slots = [self nativeTouchSlots];
+    CGSize displaySize = self.vmDisplay.displaySize;
+    if (displaySize.width <= 0 || displaySize.height <= 0) {
+        return;
+    }
+    BOOL ending = [phase isEqualToString:@"end"];
+    NSMutableArray *events = [NSMutableArray array];
+    for (UITouch *touch in touches) {
+        NSNumber *slotNumber = [slots objectForKey:touch];
+        if ([phase isEqualToString:@"begin"]) {
+            if (slotNumber) {
+                continue;
+            }
+            NSMutableIndexSet *used = [NSMutableIndexSet indexSet];
+            for (NSNumber *n in slots.objectEnumerator) {
+                [used addIndex:n.unsignedIntegerValue % 16];
+            }
+            NSUInteger slot = 0;
+            while (slot < 10 && [used containsIndex:slot]) {
+                slot++;
+            }
+            if (slot >= 10) {
+                continue;
+            }
+            // a fresh tracking id per contact: reusing the slot number made a
+            // quick second tap look like the same finger to Windows
+            static NSUInteger nextTrackingId = 1;
+            NSUInteger tracking = nextTrackingId;
+            nextTrackingId = (nextTrackingId % 0x7fff) + 1;
+            slotNumber = @(tracking * 16 + slot);
+            [slots setObject:slotNumber forKey:touch];
+        } else if (!slotNumber) {
+            continue;
+        }
+        NSInteger slot = slotNumber.integerValue % 16;
+        NSInteger tracking = slotNumber.integerValue / 16;
+        NSMapTable<UITouch *, NSArray<NSValue *> *> *anchors = objc_getAssociatedObject(self, kNativeTouchAnchorKey);
+        if (!anchors) {
+            anchors = [NSMapTable strongToStrongObjectsMapTable];
+            objc_setAssociatedObject(self, kNativeTouchAnchorKey, anchors, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        CGPoint pos = [touch locationInView:self.mtkView];
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if ([phase isEqualToString:@"begin"]) {
+            // a finger never lands on the same spot twice; Windows only counts
+            // a double tap when both taps are close, so pin a quick second tap
+            // to where the first one was (same idea as the mouse mode)
+            CGPoint anchor = pos;
+            if (now - gNativeLastTapTime < kRepeatTapInterval &&
+                hypot(pos.x - gNativeLastTapPoint.x, pos.y - gNativeLastTapPoint.y) < kRepeatTapDistance) {
+                anchor = gNativeLastTapPoint;
+            }
+            [anchors setObject:@[[NSValue valueWithCGPoint:pos], [NSValue valueWithCGPoint:anchor]] forKey:touch];
+        }
+        NSArray<NSValue *> *pinned = [anchors objectForKey:touch];
+        BOOL stillTap = NO;
+        if (pinned) {
+            CGPoint start = pinned[0].CGPointValue;
+            if (hypot(pos.x - start.x, pos.y - start.y) < kRepeatTapDistance) {
+                stillTap = YES;
+                pos = pinned[1].CGPointValue;
+            } else {
+                [anchors removeObjectForKey:touch]; // it is a drag now
+            }
+        }
+        if (ending) {
+            if (stillTap) {
+                gNativeLastTapPoint = pos;
+                gNativeLastTapTime = now;
+            }
+            [anchors removeObjectForKey:touch];
+            [events addObject:[self nativeTouchEvent:@"end" slot:slot tracking:-1 axis:@"x" value:0]];
+            [slots removeObjectForKey:touch];
+            continue;
+        }
+        pos.x = CGPointToPixel(self.view, pos.x);
+        pos.y = CGPointToPixel(self.view, pos.y);
+        pos = [self clipCursorToDisplay:pos];
+        NSInteger x = (NSInteger)(pos.x / displaySize.width * 0x7fff);
+        NSInteger y = (NSInteger)(pos.y / displaySize.height * 0x7fff);
+        [events addObject:[self nativeTouchEvent:phase slot:slot tracking:tracking axis:@"x" value:0]];
+        [events addObject:[self nativeTouchEvent:@"data" slot:slot tracking:tracking axis:@"x" value:x]];
+        [events addObject:[self nativeTouchEvent:@"data" slot:slot tracking:tracking axis:@"y" value:y]];
+    }
+    if (events.count == 0) {
+        return;
+    }
+    // no BTN_TOUCH event: without a device it would be routed to the USB tablet;
+    // the contact state is carried by ABS_MT_TRACKING_ID
+    id delegate = self.delegate;
+    static int logged = 0;
+    if (logged < 3) {
+        logged++;
+        UTMLog(@"touch: native %@ %lu events (delegate %s)", phase, (unsigned long)events.count, [delegate respondsToSelector:@selector(sendTouchEvents:)] ? "ok" : "missing");
+    }
+    if ([delegate respondsToSelector:@selector(sendTouchEvents:)]) {
+        [delegate sendTouchEvents:events];
+    }
+}
+
+/// Real digitizers keep reporting a finger that is held still; without that
+/// Windows never sees a press-and-hold and turns it into a tap.  While any
+/// finger is down, re-send its position every 50 ms.
+- (void)updateNativeTouchRepeat {
+    NSTimer *timer = objc_getAssociatedObject(self, kNativeTouchTimerKey);
+    NSMapTable<UITouch *, NSNumber *> *slots = [self nativeTouchSlots];
+    if (slots.count > 0 && timer == nil) {
+        __weak typeof(self) weakSelf = self;
+        timer = [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *t) {
+            typeof(self) strongSelf = weakSelf;
+            NSMapTable *active = [strongSelf nativeTouchSlots];
+            if (!strongSelf || active.count == 0) {
+                [t invalidate];
+                if (strongSelf) {
+                    objc_setAssociatedObject(strongSelf, kNativeTouchTimerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+                return;
+            }
+            NSMutableSet<UITouch *> *touches = [NSMutableSet set];
+            for (UITouch *touch in active.keyEnumerator) {
+                [touches addObject:touch];
+            }
+            [strongSelf sendNativeTouches:touches phase:@"update"];
+        }];
+        objc_setAssociatedObject(self, kNativeTouchTimerKey, timer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if (slots.count == 0 && timer != nil) {
+        [timer invalidate];
+        objc_setAssociatedObject(self, kNativeTouchTimerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+/// Returns YES when the touches were consumed by the native touchscreen
+- (BOOL)handleNativeTouches:(NSSet<UITouch *> *)touches phase:(NSString *)phase {
+    BOOL native = [self isNativeTouchscreen];
+    // UIView delivers only the first finger unless multipleTouchEnabled is set
+    if (self.mtkView.multipleTouchEnabled != native) {
+        self.mtkView.multipleTouchEnabled = native;
+    }
+    if (!native) {
+        return NO;
+    }
+    // fingers go to the multi-touch screen; trackpad/mouse keep driving the cursor
+    NSSet<UITouch *> *displayTouches = [[self displayTouches:touches] objectsPassingTest:^BOOL(UITouch *touch, BOOL *stop) {
+        return touch.type == UITouchTypeDirect;
+    }];
+    if (displayTouches.count == 0) {
+        return NO;
+    }
+    [self sendNativeTouches:displayTouches phase:phase];
+    [self updateNativeTouchRepeat];
+    return YES;
+}
+
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if ([self handleNativeTouches:touches phase:@"begin"]) {
+        [super touchesBegan:touches withEvent:event];
+        return;
+    }
     NSSet<UITouch *> *displayTouches = [self displayTouches:touches];
     if (displayTouches.count == 0) {
         [super touchesBegan:touches withEvent:event];
@@ -844,6 +1036,10 @@ static CGRect CGRectClipToBounds(CGRect rect1, CGRect rect2) {
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if ([self handleNativeTouches:touches phase:@"update"]) {
+        [super touchesMoved:touches withEvent:event];
+        return;
+    }
     // move cursor in client mode, in server mode we handle in gesturePan
     if (!self.delegate.qemuInputLegacy && !self.vmInput.serverModeCursor && !self.isTouchScrolling) {
         for (UITouch *touch in [self displayTouches:touches]) {
@@ -855,6 +1051,10 @@ static CGRect CGRectClipToBounds(CGRect rect1, CGRect rect2) {
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if ([self handleNativeTouches:touches phase:@"end"]) {
+        [super touchesCancelled:touches withEvent:event];
+        return;
+    }
     // release click in client mode, in server mode we handle in gesturePan
     if (!self.delegate.qemuInputLegacy && !self.vmInput.serverModeCursor && !self.isTouchScrolling && [self displayTouches:touches].count > 0) {
         [self dragCursor:UIGestureRecognizerStateEnded primary:YES secondary:YES middle:YES];
@@ -863,6 +1063,10 @@ static CGRect CGRectClipToBounds(CGRect rect1, CGRect rect2) {
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if ([self handleNativeTouches:touches phase:@"end"]) {
+        [super touchesEnded:touches withEvent:event];
+        return;
+    }
     // release click in client mode, in server mode we handle in gesturePan
     if (!self.delegate.qemuInputLegacy && !self.vmInput.serverModeCursor && !self.isTouchScrolling && [self displayTouches:touches].count > 0) {
         [self dragCursor:UIGestureRecognizerStateEnded primary:YES secondary:YES middle:YES];
