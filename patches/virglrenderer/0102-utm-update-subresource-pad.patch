@@ -1,3 +1,13 @@
+Subject: neptune: hand UpdateSubresource payloads to the backend zero-padded
+
+UTM fork.  The guest's payload is byte_size bytes, but D3D's
+UpdateSubresource takes no size: the backend reads rows * row_pitch.  When
+the guest packed fewer bytes (block-compressed uploads, tight last rows)
+DXMT's BC path read past the mapping and crashed in the npt-ring thread
+(bcdec).  Copy into a zero-padded buffer (row_pitch * 8 + 64 KiB).
+
+In UTM builds since 8109662 (2026-12-23).
+
 --- a/src/neptune/npt_resource.c	2026-12-23 11:59:00.725943862 +0800
 +++ b/src/neptune/npt_resource.c	2026-12-23 11:59:00.753081457 +0800
 @@ -24,8 +24,8 @@

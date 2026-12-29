@@ -1,3 +1,12 @@
+Subject: hvf: round 16K-aligned RAM sections up to the host page
+
+UTM fork (16K IPA granule).  virtio-gpu blobs are sized in 4K units by
+the guest.  When a section starts 16K aligned and its host pointer is page
+aligned, round the mapping up to the host page so the blob can be mapped
+without the private 4K IPA granule API.
+
+In UTM builds since 8fc4e7c (2026-12-15).
+
 --- a/accel/hvf/hvf-accel-ops.c
 +++ b/accel/hvf/hvf-accel-ops.c
 @@ -186,7 +186,27 @@

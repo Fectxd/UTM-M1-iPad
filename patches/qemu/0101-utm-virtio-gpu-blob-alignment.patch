@@ -1,3 +1,12 @@
+Subject: virtio-gpu: offer VIRTIO_GPU_F_BLOB_ALIGNMENT on 16K-page hosts
+
+UTM fork (Apple silicon).  The hostmem BAR is mapped in 16K host pages,
+so blobs must start and end on 16K boundaries.  Offer the VIRTIO 1.4
+feature bit and report blob_alignment = host page size when blobs are
+enabled on a >4K-page host.  Guest side: patches/viogpu3d 0001 (PR #25).
+
+In UTM builds since 02d8aa3 (2026-12-15); the guest driver relies on it.
+
 diff -ru a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
 --- a/hw/display/virtio-gpu-base.c
 +++ b/hw/display/virtio-gpu-base.c

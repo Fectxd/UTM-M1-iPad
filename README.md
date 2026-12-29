@@ -134,8 +134,10 @@ writing the patches and letting GitHub Actions build.
   (utmapp/dxmt, utmapp/virglrenderer, utmapp/qemu, utmapp/viogpu-wddm) and your `debug.log`,
   panic `.ips` or `oslog` capture.
 - No Mac needed: fork, push, and the `ios-quick` workflow builds the IPA (DXMT and QEMU are cached).
-- Send a pull request against `ios-atomic` or open an issue with logs. Patches to DXMT, QEMU and
-  virglrenderer live in `patches/*.patch`; say what you tested on which device and iPadOS version.
+- Send a pull request against `ios-atomic` or open an issue with logs. Changes to DXMT, QEMU,
+  virglrenderer and the Windows GPU driver are patch series on pinned upstream sources
+  (`patches/<component>/`, see `patches/README.md`): one feature per patch. Say what you tested
+  on which device and iPadOS version.
 
 Reports from other M1/M2 iPads and other iPadOS versions are especially welcome.
 
@@ -270,8 +272,9 @@ UTM 原版的 3D 方案（QEMU virtio-gpu + virglrenderer **Neptune** + **DXMT**
 - 把这个仓库、上游项目（utmapp/dxmt、utmapp/virglrenderer、utmapp/qemu、utmapp/viogpu-wddm）
   和你的 `debug.log`、崩溃 `.ips` 或 `oslog` 记录交给你的助手（Claude Code、Codex、Cursor 等）。
 - 不需要 Mac：fork 之后推送，`ios-quick` 工作流会帮你编出 IPA（DXMT 和 QEMU 有缓存）。
-- 向 `ios-atomic` 分支提 PR，或者带上日志开 issue。DXMT、QEMU 和 virglrenderer 的补丁在
-  `patches/*.patch`；请说明你在哪台设备、哪个 iPadOS 版本上测过什么。
+- 向 `ios-atomic` 分支提 PR，或者带上日志开 issue。DXMT、QEMU、virglrenderer 和 Windows 显卡驱动的
+  改动都是「固定版本的上游源码 + 补丁序列」，放在 `patches/<组件>/`（见 `patches/README.md`），
+  一个功能一个补丁。请说明你在哪台设备、哪个 iPadOS 版本上测过什么。
 
 特别欢迎其他 M1/M2 iPad 和其他 iPadOS 版本的测试报告。
 

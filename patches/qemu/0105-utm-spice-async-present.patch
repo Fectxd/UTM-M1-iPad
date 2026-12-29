@@ -1,3 +1,14 @@
+Subject: spice-display: asynchronous Metal present
+
+UTM fork.  The guest was blocked while the display copied a frame.  Start
+the blit and return; flushes that arrive meanwhile merge into one pending
+rect, copied from the newest scanout when the client reports
+gl-draw-done.  SPICE allows one gl_draw in flight, so a silent client (UTM
+in the background) is waited for, with one warning.  UTM_SPICE_SYNC=1
+restores the blocking path.
+
+In UTM builds since 713a7ca (2026-12-25).
+
 diff --git a/include/ui/spice-display.h b/include/ui/spice-display.h
 index 965e248..026583e 100644
 --- a/include/ui/spice-display.h

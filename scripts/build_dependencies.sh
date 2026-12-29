@@ -1196,10 +1196,13 @@ if [ -n "$DXMT_ONLY" ]; then
         cmake_build "$BUILD_DIR/$LLVM15_NAME/llvm" -DLLVM_ENABLE_ZSTD=Off -DLLVM_TARGETS_TO_BUILD="" -DLLVM_BUILD_TOOLS=Off -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off -DLLVM_ENABLE_TERMINFO=Off
     fi
     clone $DXMT_REPO $DXMT_COMMIT
-    for p in "$PATCHES_DIR"/dxmt-*.patch; do
+    # patch series on the pinned commit: patches/dxmt/README.md
+    DXMT_SRC_DIR="$BUILD_DIR/$(basename $DXMT_REPO)"
+    git -C "$DXMT_SRC_DIR" reset -q --hard "$DXMT_COMMIT" && git -C "$DXMT_SRC_DIR" clean -fdq || exit 1
+    for p in "$PATCHES_DIR"/dxmt/*.patch; do
         [ -f "$p" ] || continue
         echo "${GREEN}Patching DXMT with $(basename "$p")${NC}"
-        patch -d "$BUILD_DIR/$(basename $DXMT_REPO)" -p1 < "$p"
+        git -C "$DXMT_SRC_DIR" apply "$p" || exit 1
     done
     rm -rf "$PREFIX/Frameworks/"dxmt-native.framework
     (
@@ -1230,7 +1233,8 @@ if [ -n "$QEMU_ONLY" ]; then
     [ -d "$BUILD_DIR" ] || mkdir -p "$BUILD_DIR"
     download $QEMU_SRC
     QEMU_SRC_DIR="$BUILD_DIR/$(basename $QEMU_SRC)"; QEMU_SRC_DIR="${QEMU_SRC_DIR%.tar.*}"
-    for p in "$PATCHES_DIR"/qemu-extra-*.patch; do
+    # patch series on the pinned tarball: patches/qemu/README.md
+    for p in "$PATCHES_DIR"/qemu/*.patch; do
         [ -f "$p" ] || continue
         echo "${GREEN}Patching QEMU with $(basename $p)${NC}"
         patch -d "$QEMU_SRC_DIR" -p1 < "$p" || exit 1
@@ -1243,13 +1247,15 @@ if [ -n "$QEMU_ONLY" ]; then
     export PKG_CONFIG="$PREFIX/host/bin/pkg-config"
     export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
     # UTM fork: rebuild virglrenderer (Neptune) too when there are patches for it
-    if ls "$PATCHES_DIR"/virgl-*.patch >/dev/null 2>&1; then
+    if ls "$PATCHES_DIR"/virglrenderer/*.patch >/dev/null 2>&1; then
         clone $VIRGLRENDERER_REPO $VIRGLRENDERER_COMMIT
         VIRGL_SRC_DIR="$BUILD_DIR/$(basename $VIRGLRENDERER_REPO .git)"
         [ -d "$VIRGL_SRC_DIR" ] || VIRGL_SRC_DIR="$BUILD_DIR/$(basename $VIRGLRENDERER_REPO)"
-        for p in "$PATCHES_DIR"/virgl-*.patch; do
+        # patch series on the pinned commit: patches/virglrenderer/README.md
+        git -C "$VIRGL_SRC_DIR" reset -q --hard "$VIRGLRENDERER_COMMIT" && git -C "$VIRGL_SRC_DIR" clean -fdq || exit 1
+        for p in "$PATCHES_DIR"/virglrenderer/*.patch; do
             echo "${GREEN}Patching virglrenderer with $(basename $p)${NC}"
-            patch -d "$VIRGL_SRC_DIR" -p1 < "$p" || exit 1
+            git -C "$VIRGL_SRC_DIR" apply "$p" || exit 1
         done
         rm -rf "$PREFIX/Frameworks/"virglrenderer*.framework
         meson_darwin_build $VIRGLRENDERER_REPO -Dtests=false -Dcheck-gl-errors=false -Dvenus=true -Dneptune=true -Dvulkan-dload=false -Drender-server-mode="thread"

@@ -1,3 +1,11 @@
+Subject: physmem: release ballooned pages with MADV_FREE_REUSABLE on Darwin
+
+UTM fork (iOS).  MADV_DONTNEED does not lower the task footprint on
+Darwin, so ballooned pages still counted against the iOS per-process
+memory limit.  Use MADV_FREE_REUSABLE where available.
+
+In UTM builds since 5d12788 (2026-12-16).
+
 diff -ru a/system/physmem.c b/system/physmem.c
 --- a/system/physmem.c
 +++ b/system/physmem.c

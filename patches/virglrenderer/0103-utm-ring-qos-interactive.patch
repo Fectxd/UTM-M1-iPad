@@ -1,3 +1,13 @@
+Subject: neptune: NPT_RING_QOS=interactive keeps every ring on the P-cores
+
+UTM fork.  Upstream demotes the rings of multi-ring contexts to UTILITY
+QoS, so multi-threaded D3D11 games decode their command streams on the
+efficiency cores.  NPT_RING_QOS=interactive (Settings > UTM > Neptune
+Rings on Performance Cores) keeps them USER_INTERACTIVE.  Idea from
+SteamAC's compile-QoS work; our implementation.
+
+Added in d02e868 (2026-12-29), off by default; not yet built or measured.
+
 diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
 index 0f56d73..d9ad264 100644
 --- a/src/neptune/npt_ring.c

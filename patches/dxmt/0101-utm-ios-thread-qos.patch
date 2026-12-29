@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:12:53 +0800
+Subject: [PATCH 02/12] util: map SetThreadPriority to Darwin QoS for the
+ calling thread
+
+UTM fork (iOS).  GetCurrentThread() returned NULL and SetThreadPriority()
+did nothing, so DXMT's encode and finish threads, which raise themselves to
+TIME_CRITICAL, ran at default QoS and could land on the efficiency cores.
+Return Win32's pseudo-handle and translate the priority into a QoS class
+(>= 2 USER_INTERACTIVE, > 0 USER_INITIATED).
+
+In UTM builds since fb2ed92 (2026-12-26).
+---
+ src/util/util_win32_compat.h | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/src/util/util_win32_compat.h b/src/util/util_win32_compat.h
+index e4a556a..54ed66e 100644
+--- a/src/util/util_win32_compat.h
++++ b/src/util/util_win32_compat.h
+@@ -5,6 +5,10 @@
+ #include <windows.h>
+ 
+ #include "log/log.hpp"
++#ifdef __APPLE__
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
+ 
+ #define THREAD_PRIORITY_TIME_CRITICAL 15
+ 
+@@ -14,8 +18,9 @@ inline HANDLE GetCurrentProcess() {
+ }
+ 
+ inline HANDLE GetCurrentThread() {
+-  dxmt::Logger::warn("GetCurrentThread not implemented.");
+-  return nullptr;
++  /* UTM fork: a pseudo-handle, like Win32's, meaning "the calling thread";
++   * SetThreadPriority below understands it */
++  return (HANDLE)(intptr_t)-2;
+ }
+ 
+ inline DWORD GetCurrentProcessId() {
+@@ -30,8 +35,19 @@ inline BOOL ProcessIdToSessionId(DWORD pid, DWORD *id) {
+ }
+ 
+ inline BOOL SetThreadPriority(HANDLE hThread, int nPriority) {
++#ifdef __APPLE__
++  /* UTM fork: only the calling thread can be changed on Darwin, which is all
++   * DXMT asks for (its encode and finish threads raise themselves to
++   * TIME_CRITICAL).  QoS, not nice, decides the scheduling band and whether
++   * the thread may run on the performance cores. */
++  if (hThread != (HANDLE)(intptr_t)-2)
++    return FALSE;
++  qos_class_t qos = nPriority >= 2 ? QOS_CLASS_USER_INTERACTIVE : nPriority > 0 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_DEFAULT;
++  return pthread_set_qos_class_self_np(qos, 0) == 0;
++#else
+   dxmt::Logger::warn("SetThreadPriority not implemented.");
+   return FALSE;
++#endif
+ }
+ 
+ inline HANDLE GetModuleHandle(LPCSTR lpModuleName) {
+-- 
+2.47.3
+

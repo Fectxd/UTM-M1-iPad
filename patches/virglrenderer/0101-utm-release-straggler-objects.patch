@@ -1,3 +1,13 @@
+Subject: neptune: release the host references of objects a dead guest process left
+
+UTM fork.  A guest process that exits or crashes without releasing its
+COM objects left them registered; context teardown freed only the table
+entries and leaked every host reference (shared surfaces included: their
+fds and memory piled up until the guest could no longer open windows).
+Release each straggler's references (regs times) and log the count.
+
+In UTM builds since 52390ab (2026-12-24).
+
 --- a/src/neptune/npt_context.c	2026-12-24 12:25:36.438514071 +0800
 +++ b/src/neptune/npt_context.c	2026-12-24 12:25:36.464984446 +0800
 @@ -1292,10 +1292,26 @@

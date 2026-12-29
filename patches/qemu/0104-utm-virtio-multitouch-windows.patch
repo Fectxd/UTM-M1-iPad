@@ -1,3 +1,13 @@
+Subject: virtio-input: multitouch device the Windows vioinput driver accepts
+
+UTM fork.  Windows' vioinput needs ABS_X/ABS_Y on a touchscreen and claims
+them for an absolute mouse when mouse buttons are present (then fails the
+touchscreen with STATUS_INSUFFICIENT_RESOURCES).  Advertise ABS_X/ABS_Y
+ranges, only BTN_TOUCH, and set the ABS_X bit explicitly (code 0 is
+dropped by virtio_input_extend_config).
+
+In UTM builds since ae1a86c (2026-12-16).
+
 diff -ru a/hw/input/virtio-input-hid.c b/hw/input/virtio-input-hid.c
 --- a/hw/input/virtio-input-hid.c
 +++ b/hw/input/virtio-input-hid.c

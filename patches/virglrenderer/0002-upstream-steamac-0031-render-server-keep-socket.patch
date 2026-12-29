@@ -1,3 +1,15 @@
+Subject: render-server: keep a context's socket until the client has it
+
+Borrowed from SteamAC (fxgl/steamac, Apache-2.0):
+host/virglrenderer/neptune-patches/0031-render-server-keep-a-contexts-socket-until-the-client-has-it.patch
+
+The server closed its copy of a new context's socket right after sending
+it; macOS can collect such in-flight sockets, so the client read EOF and
+the guest got VK_ERROR_OUT_OF_HOST_MEMORY.  Close the copy at the
+client's next request instead.
+
+Drop when: utmapp/virglrenderer contains the same change.
+
 diff --git a/server/render_client.c b/server/render_client.c
 index 65aafd1..b4caf6c 100644
 --- a/server/render_client.c
@@ -69,39 +81,3 @@ index 214ba20..a342016 100644
  };
  
  struct render_client *
-diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
-index 49a7e23..fcb0252 100644
---- a/src/neptune/npt_context.c
-+++ b/src/neptune/npt_context.c
-@@ -527,11 +527,10 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
-    mtx_lock(&ctx->object_mutex);
-    struct hash_entry *entry =
-       _mesa_hash_table_search(ctx->object_table, &job->guest_id);
--   /* Every path that removes an id settles it first, so the entry is
--    * still there and still ours. */
-+   /* The guest can release the pipeline, or reuse its id, before
-+    * compilation finishes. Only publish to this job's own entry. */
-    struct npt_object *e = entry ? entry->data : NULL;
--   assert(e && e->pending == job);
--   if (e) {
-+   if (e && e->pending == job) {
-       e->pending = NULL;
-       if (obj) {
-          e->host_ptr = obj;
-@@ -893,13 +892,13 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
-    mtx_lock(&ctx->object_mutex);
-    struct hash_entry *entry =
-       _mesa_hash_table_search(ctx->object_table, &guest_id);
--   struct npt_object *e =
--      npt_context_settle_locked(ctx, entry ? entry->data : NULL);
-+   /* A pending pipeline owns its inputs. The worker will drop the
-+    * result if this was the final release. */
-+   struct npt_object *e = entry ? entry->data : NULL;
-    if (!e) {
-       mtx_unlock(&ctx->object_mutex);
-       return;
-    }
--   entry = _mesa_hash_table_search(ctx->object_table, &guest_id);
-    void *obj = e->host_ptr;
-    if (obj && e->regs > 1) {
-       /* A surplus registration: the id stays, with the state keyed by
