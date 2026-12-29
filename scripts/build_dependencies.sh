@@ -1204,6 +1204,10 @@ if [ -n "$DXMT_ONLY" ]; then
         echo "${GREEN}Patching DXMT with $(basename "$p")${NC}"
         git -C "$DXMT_SRC_DIR" apply "$p" || exit 1
     done
+    if [ -n "$UTM_DEBUG_PATCHES" ]; then
+        echo "${GREEN}Patching DXMT with debug/dxmt-diagnostics.patch${NC}"
+        git -C "$DXMT_SRC_DIR" apply "$PATCHES_DIR/debug/dxmt-diagnostics.patch" || exit 1
+    fi
     rm -rf "$PREFIX/Frameworks/"dxmt-native.framework
     (
         DXMT_SDKMINVER="16.0"
@@ -1239,6 +1243,10 @@ if [ -n "$QEMU_ONLY" ]; then
         echo "${GREEN}Patching QEMU with $(basename $p)${NC}"
         patch -d "$QEMU_SRC_DIR" -p1 < "$p" || exit 1
     done
+    if [ -n "$UTM_DEBUG_PATCHES" ]; then
+        echo "${GREEN}Patching QEMU with debug/qemu-diagnostics.patch${NC}"
+        patch -d "$QEMU_SRC_DIR" -p1 < "$PATCHES_DIR/debug/qemu-diagnostics.patch" || exit 1
+    fi
     if ! "$PREFIX/host/bin/pkg-config" --version >/dev/null 2>&1; then
         download $PKG_CONFIG_SRC
         build_pkg_config
@@ -1257,6 +1265,10 @@ if [ -n "$QEMU_ONLY" ]; then
             echo "${GREEN}Patching virglrenderer with $(basename $p)${NC}"
             git -C "$VIRGL_SRC_DIR" apply "$p" || exit 1
         done
+        if [ -n "$UTM_DEBUG_PATCHES" ]; then
+            echo "${GREEN}Patching virglrenderer with debug/virglrenderer-diagnostics.patch${NC}"
+            git -C "$VIRGL_SRC_DIR" apply "$PATCHES_DIR/debug/virglrenderer-diagnostics.patch" || exit 1
+        fi
         rm -rf "$PREFIX/Frameworks/"virglrenderer*.framework
         meson_darwin_build $VIRGLRENDERER_REPO -Dtests=false -Dcheck-gl-errors=false -Dvenus=true -Dneptune=true -Dvulkan-dload=false -Drender-server-mode="thread"
     fi

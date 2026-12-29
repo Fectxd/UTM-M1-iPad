@@ -9,6 +9,10 @@ on:
         description: 'utmapp/UTM artifact id of Sysroot-ios-arm64 (v5.0.9-2 = 14412813611)'
         required: true
         default: '14412813611'
+      debug:
+        description: 'Debug build: also apply patches/debug (diagnostic logs, see patches/debug/README.md)'
+        type: boolean
+        default: false
 concurrency:
   group: ios-quick-${{ github.ref }}
   cancel-in-progress: true
@@ -21,6 +25,10 @@ jobs:
       matrix:
         runner: [macos-26, macos-15-intel]
     timeout-minutes: 300
+    env:
+      # patches/debug: build_dependencies.sh applies the diagnostics when set
+      UTM_DEBUG_PATCHES: ${{ inputs.debug && '1' || '' }}
+      IPA_SUFFIX: ${{ inputs.debug && '-debug' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -56,7 +64,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: dxmt-native.framework
-          key: dxmt-ios-arm64-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh') }}
+          key: dxmt-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/dxmt-*.patch') }}
       - name: Use cached DXMT
         if: steps.dxmt-cache.outputs.cache-hit == 'true'
         run: |
@@ -70,8 +78,10 @@ jobs:
           rm -f /usr/local/lib/pkgconfig/*.pc
           export PATH="$(brew --prefix bison)/bin:$PATH"
           ls sysroot-ios-arm64/lib | grep -i -E "llvm|dxmt|airconv" | head -20 || true
-          set -o pipefail
-          DXMT_ONLY=1 ./scripts/build_dependencies.sh -p ios -a arm64 2>&1 | tee dxmt-build.log | grep -E "error:|Error |DXMT_ONLY|Wrapping|Patching|FAILED" || true
+          # a failed patch or build must fail the job (the sysroot still holds
+          # upstream's DXMT, which would otherwise be shipped and cached)
+          DXMT_ONLY=1 ./scripts/build_dependencies.sh -p ios -a arm64 > dxmt-build.log 2>&1 || { tail -150 dxmt-build.log; exit 1; }
+          grep -E "error:|Error |DXMT_ONLY|Wrapping|Patching|FAILED" dxmt-build.log || true
           tail -80 dxmt-build.log
           ls sysroot-ios-arm64/Frameworks/dxmt-native.framework/dxmt-native
       - name: Save rebuilt DXMT
@@ -82,7 +92,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: dxmt-native.framework
-          key: dxmt-ios-arm64-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh') }}
+          key: dxmt-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/dxmt-*.patch') }}
       - name: Upload DXMT build log
         if: always()
         uses: actions/upload-artifact@v4
@@ -95,7 +105,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: qemu-frameworks
-          key: qemu-ios-arm64-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh') }}
+          key: qemu-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
       - name: Use cached QEMU
         if: steps.qemu-cache.outputs.cache-hit == 'true'
         run: |
@@ -127,7 +137,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: qemu-frameworks
-          key: qemu-ios-arm64-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh') }}
+          key: qemu-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
       - name: Upload QEMU build log
         if: always()
         uses: actions/upload-artifact@v4
@@ -135,6 +145,9 @@ jobs:
           name: qemu-build-log-${{ matrix.runner }}
           path: qemu-build.log
           if-no-files-found: ignore
+      - name: Apply app diagnostics (debug build)
+        if: inputs.debug
+        run: git apply patches/debug/utm-app-diagnostics.patch
       - name: Build UTM (iOS)
         env:
           # the runner has no Xcode 27: skip the few iOS 27 SDK-only SwiftUI calls
@@ -153,15 +166,15 @@ jobs:
           mkdir -p out/ipa out/hv
           ./scripts/package.sh ipa UTM.xcarchive out/ipa
           ./scripts/package.sh ipa-hv UTM.xcarchive out/hv
-          mv out/ipa/UTM.ipa UTM-mem.ipa
-          mv out/hv/UTM.ipa UTM-HV-mem.ipa
+          mv out/ipa/UTM.ipa UTM-mem$IPA_SUFFIX.ipa
+          mv out/hv/UTM.ipa UTM-HV-mem$IPA_SUFFIX.ipa
       - name: Upload UTM-mem.ipa
         uses: actions/upload-artifact@v4
         with:
-          name: UTM-mem-${{ matrix.runner }}.ipa
-          path: UTM-mem.ipa
+          name: UTM-mem${{ env.IPA_SUFFIX }}-${{ matrix.runner }}.ipa
+          path: UTM-mem${{ env.IPA_SUFFIX }}.ipa
       - name: Upload UTM-HV-mem.ipa
         uses: actions/upload-artifact@v4
         with:
-          name: UTM-HV-mem-${{ matrix.runner }}.ipa
-          path: UTM-HV-mem.ipa
+          name: UTM-HV-mem${{ env.IPA_SUFFIX }}-${{ matrix.runner }}.ipa
+          path: UTM-HV-mem${{ env.IPA_SUFFIX }}.ipa

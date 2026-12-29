@@ -1,0 +1,158 @@
+Subject: QEMU diagnostics (debug builds only): utm-vgpu virtio-gpu stats
+
+Restores qemu-extra-vgpustats.patch removed in 0eaa143: per-second
+virtio-gpu command counts (submit_3d, flush, transfer, ...) in the VM's
+debug log.  Applies after patches/qemu (touches different
+files).
+
+diff --git a/hw/display/virtio-gpu.c b/hw/display/virtio-gpu.c
+index 0bc66e5..07a4ffa 100644
+--- a/hw/display/virtio-gpu.c
++++ b/hw/display/virtio-gpu.c
+@@ -32,6 +32,7 @@
+ #include "qemu/module.h"
+ #include "qapi/error.h"
+ #include "qemu/error-report.h"
++#include "qemu/atomic.h"
+ 
+ #define VIRTIO_GPU_VM_VERSION 1
+ 
+@@ -157,6 +158,76 @@ virtio_gpu_find_check_resource(VirtIOGPU *g, uint32_t resource_id,
+     return res;
+ }
+ 
++/*
++ * UTM fork (utm-vgpu): once a second, how long the guest's control commands
++ * (submits, flushes, fences) wait: from the guest's doorbell to the main loop
++ * picking the queue up, and from popping a command to answering it.  The
++ * frame's critical path runs through these round trips.
++ */
++static int64_t utm_vgpu_kick_ns;            /* first unserved doorbell */
++static struct {
++    int64_t last_report;
++    uint64_t kicks, kick_wait_sum, kick_wait_max;
++    uint64_t cmds, fenced, fenced_sum, fenced_max, plain_sum, plain_max;
++    uint64_t submit3d, flush, transfer, scanout, other;
++} utm_vgpu;
++
++static void utm_vgpu_note_response(struct virtio_gpu_ctrl_command *cmd)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    uint64_t d = cmd->utm_t0 && now > cmd->utm_t0 ? now - cmd->utm_t0 : 0;
++
++    utm_vgpu.cmds++;
++    if (cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE) {
++        utm_vgpu.fenced++;
++        utm_vgpu.fenced_sum += d;
++        utm_vgpu.fenced_max = MAX(utm_vgpu.fenced_max, d);
++    } else {
++        utm_vgpu.plain_sum += d;
++        utm_vgpu.plain_max = MAX(utm_vgpu.plain_max, d);
++    }
++    switch (cmd->cmd_hdr.type) {
++    case VIRTIO_GPU_CMD_SUBMIT_3D:
++        utm_vgpu.submit3d++;
++        break;
++    case VIRTIO_GPU_CMD_RESOURCE_FLUSH:
++        utm_vgpu.flush++;
++        break;
++    case VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D:
++    case VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D:
++    case VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D:
++        utm_vgpu.transfer++;
++        break;
++    case VIRTIO_GPU_CMD_SET_SCANOUT:
++    case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
++        utm_vgpu.scanout++;
++        break;
++    default:
++        utm_vgpu.other++;
++        break;
++    }
++    if (!utm_vgpu.last_report) {
++        utm_vgpu.last_report = now;
++    }
++    if (now - utm_vgpu.last_report >= NANOSECONDS_PER_SECOND) {
++        double secs = (double)(now - utm_vgpu.last_report) / 1e9;
++        uint64_t plain = utm_vgpu.cmds - utm_vgpu.fenced;
++        info_report("utm-vgpu: per second: cmds=%.0f (submit3d %.0f flush %.0f transfer %.0f "
++                    "scanout %.0f other %.0f) fenced=%.0f | doorbell->main loop avg %.0f max %.0f us | "
++                    "answered: fenced avg %.0f max %.0f us, plain avg %.0f max %.0f us",
++                    utm_vgpu.cmds / secs, utm_vgpu.submit3d / secs, utm_vgpu.flush / secs,
++                    utm_vgpu.transfer / secs, utm_vgpu.scanout / secs, utm_vgpu.other / secs,
++                    utm_vgpu.fenced / secs,
++                    utm_vgpu.kicks ? utm_vgpu.kick_wait_sum / utm_vgpu.kicks / 1e3 : 0.0,
++                    utm_vgpu.kick_wait_max / 1e3,
++                    utm_vgpu.fenced ? utm_vgpu.fenced_sum / utm_vgpu.fenced / 1e3 : 0.0,
++                    utm_vgpu.fenced_max / 1e3,
++                    plain ? utm_vgpu.plain_sum / plain / 1e3 : 0.0, utm_vgpu.plain_max / 1e3);
++        memset(&utm_vgpu, 0, sizeof(utm_vgpu));
++        utm_vgpu.last_report = now;
++    }
++}
++
+ void virtio_gpu_ctrl_response(VirtIOGPU *g,
+                               struct virtio_gpu_ctrl_command *cmd,
+                               struct virtio_gpu_ctrl_hdr *resp,
+@@ -179,6 +250,7 @@ void virtio_gpu_ctrl_response(VirtIOGPU *g,
+     virtqueue_push(cmd->vq, &cmd->elem, s);
+     virtio_notify(VIRTIO_DEVICE(g), cmd->vq);
+     cmd->finished = true;
++    utm_vgpu_note_response(cmd);
+ }
+ 
+ void virtio_gpu_ctrl_response_nodata(VirtIOGPU *g,
+@@ -1033,6 +1105,8 @@ void virtio_gpu_simple_process_cmd(VirtIOGPU *g,
+ static void virtio_gpu_handle_ctrl_cb(VirtIODevice *vdev, VirtQueue *vq)
+ {
+     VirtIOGPU *g = VIRTIO_GPU(vdev);
++    /* vCPU thread: remember the first doorbell the main loop has not served */
++    qatomic_cmpxchg(&utm_vgpu_kick_ns, 0, qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
+     qemu_bh_schedule(g->ctrl_bh);
+ }
+ 
+@@ -1150,6 +1224,16 @@ static void virtio_gpu_ctrl_bh(void *opaque)
+ {
+     VirtIOGPU *g = opaque;
+     VirtIOGPUClass *vgc = VIRTIO_GPU_GET_CLASS(g);
++    int64_t kick = qatomic_xchg(&utm_vgpu_kick_ns, 0);
++
++    if (kick) {
++        int64_t d = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - kick;
++        if (d > 0) {
++            utm_vgpu.kicks++;
++            utm_vgpu.kick_wait_sum += d;
++            utm_vgpu.kick_wait_max = MAX(utm_vgpu.kick_wait_max, (uint64_t)d);
++        }
++    }
+ 
+     vgc->handle_ctrl(VIRTIO_DEVICE(g), g->ctrl_vq);
+ }
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 75dfba4..c089ddb 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -15,6 +15,7 @@
+ #define HW_VIRTIO_GPU_H
+ 
+ #include "qemu/queue.h"
++#include "qemu/timer.h"
+ #include "qemu/units.h"
+ #include "ui/qemu-pixman.h"
+ #include "ui/console.h"
+@@ -138,6 +139,7 @@ struct virtio_gpu_base_conf {
+ 
+ struct virtio_gpu_ctrl_command {
+     VirtQueueElement elem;
++    int64_t utm_t0; /* UTM fork (utm-vgpu): QEMU_CLOCK_REALTIME ns when popped */
+     VirtQueue *vq;
+     struct virtio_gpu_ctrl_hdr cmd_hdr;
+     uint32_t error;
+@@ -158,6 +160,7 @@ struct virtio_gpu_ctrl_command {
+ static inline void virtio_gpu_ctrl_cmd_init(struct virtio_gpu_ctrl_command *cmd,
+                                             VirtQueue *vq)
+ {
++    cmd->utm_t0 = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+     cmd->vq = vq;
+     cmd->error = 0;
+     cmd->finished = false;

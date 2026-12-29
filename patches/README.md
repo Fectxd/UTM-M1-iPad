@@ -12,6 +12,9 @@ only the patch that no longer applies.
 | `viogpu3d/` | utmapp/viogpu-wddm, `viogpu3d/UPSTREAM` | `.github/workflows/viogpu3d.yml` |
 | `triton/` | utmapp/mesa `neptune`, `triton/UPSTREAM` | `.github/workflows/viogpu3d.yml` |
 
+`debug/` holds diagnostics (extra logs) that only a debug build applies
+(*iOS quick build* with `debug: true`); see `debug/README.md`.
+
 The flat `*.patch` files next to this README (`qemu-10.0.12-utm.patch`,
 `glib-*.patch`, …) are UTM upstream's own and stay as they are.
 
