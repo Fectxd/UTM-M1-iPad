@@ -18,6 +18,236 @@
 #import "UTMSpiceIO.h"
 #import "UTM-Swift.h"
 
+// ---------------------------------------------------------------------------
+// UTM fork: crash / exit breadcrumbs.
+// iPadOS often leaves no crash report for UTM (exit() from QEMU is a normal
+// exit, SIGKILL leaves only a jetsam record). Write our own: fatal signals and
+// exit() append a backtrace plus the loaded image addresses to
+// Documents/utm-crash.log (visible in the Files app).
+#include <execinfo.h>
+#include <pthread.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <string.h>
+#include <unistd.h>
+#include <time.h>
+#include <mach-o/dyld.h>
+
+static char gUTMCrashPath[1024];
+static struct sigaction gUTMOldActions[32];
+static const int gUTMSignals[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP, SIGSYS };
+
+static void UTMCrashWrite(int fd, const char *s) {
+    if (s) { write(fd, s, strlen(s)); }
+}
+
+static void UTMCrashWriteNum(int fd, unsigned long long v, int base) {
+    char buf[32]; int i = 31; buf[i] = 0;
+    if (v == 0) { buf[--i] = '0'; }
+    while (v && i > 0) { int d = (int)(v % base); buf[--i] = (char)(d < 10 ? '0' + d : 'a' + d - 10); v /= base; }
+    UTMCrashWrite(fd, buf + i);
+}
+
+static void UTMCrashDump(const char *reason, int sig) {
+    if (!gUTMCrashPath[0]) { return; }
+    int fd = open(gUTMCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) { return; }
+    UTMCrashWrite(fd, "\n==== UTM ");
+    UTMCrashWrite(fd, reason);
+    if (sig) { UTMCrashWrite(fd, " "); UTMCrashWriteNum(fd, (unsigned)sig, 10); }
+    UTMCrashWrite(fd, " at unix time ");
+    UTMCrashWriteNum(fd, (unsigned long long)time(NULL), 10);
+    UTMCrashWrite(fd, " ====\n");
+    void *frames[96];
+    int n = backtrace(frames, 96);
+    backtrace_symbols_fd(frames, n, fd);
+    UTMCrashWrite(fd, "-- images --\n");
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || (!strstr(name, "UTM.app") && !strstr(name, "libsystem") && !strstr(name, "libdyld"))) { continue; }
+        UTMCrashWrite(fd, "0x");
+        UTMCrashWriteNum(fd, (unsigned long long)(uintptr_t)_dyld_get_image_header(i), 16);
+        UTMCrashWrite(fd, " ");
+        UTMCrashWrite(fd, name);
+        UTMCrashWrite(fd, "\n");
+    }
+    close(fd);
+}
+
+#include <sys/ucontext.h>
+
+/// Image name (basename) and offset for an address, by nearest load address.
+static void UTMCrashWriteAddr(int fd, uintptr_t addr) {
+    UTMCrashWrite(fd, "  0x");
+    UTMCrashWriteNum(fd, addr, 16);
+    uint32_t count = _dyld_image_count();
+    uintptr_t bestBase = 0;
+    const char *bestName = NULL;
+    for (uint32_t i = 0; i < count; i++) {
+        uintptr_t base = (uintptr_t)_dyld_get_image_header(i);
+        if (base <= addr && base > bestBase) {
+            bestBase = base;
+            bestName = _dyld_get_image_name(i);
+        }
+    }
+    if (bestName && addr - bestBase < 0x10000000) {
+        const char *slash = strrchr(bestName, '/');
+        UTMCrashWrite(fd, " ");
+        UTMCrashWrite(fd, slash ? slash + 1 : bestName);
+        UTMCrashWrite(fd, " +0x");
+        UTMCrashWriteNum(fd, addr - bestBase, 16);
+    }
+    UTMCrashWrite(fd, "\n");
+}
+
+/// The faulting thread's own frames, from the signal context (the handler
+/// runs on the alternate stack, so backtrace() cannot see them).
+static void UTMCrashDumpContext(siginfo_t *info, void *context) {
+    if (!gUTMCrashPath[0] || !context) { return; }
+    int fd = open(gUTMCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) { return; }
+    ucontext_t *uc = (ucontext_t *)context;
+    UTMCrashWrite(fd, "-- fault address 0x");
+    UTMCrashWriteNum(fd, info ? (uintptr_t)info->si_addr : 0, 16);
+    char thread[64] = {0};
+    pthread_getname_np(pthread_self(), thread, sizeof(thread));
+    UTMCrashWrite(fd, ", thread '");
+    UTMCrashWrite(fd, thread);
+    UTMCrashWrite(fd, "' --\n");
+#if defined(__arm64__)
+    uintptr_t pc = (uintptr_t)uc->uc_mcontext->__ss.__pc;
+    uintptr_t lr = (uintptr_t)uc->uc_mcontext->__ss.__lr;
+    uintptr_t fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+    UTMCrashWrite(fd, "pc:\n");
+    UTMCrashWriteAddr(fd, pc);
+    UTMCrashWrite(fd, "lr:\n");
+    UTMCrashWriteAddr(fd, lr);
+    UTMCrashWrite(fd, "frames:\n");
+    for (int i = 0; i < 64 && fp && (fp & 7) == 0; i++) {
+        uintptr_t *frame = (uintptr_t *)fp;
+        uintptr_t next = frame[0], ret = frame[1];
+        if (!ret) { break; }
+        UTMCrashWriteAddr(fd, ret);
+        if (next <= fp) { break; }
+        fp = next;
+    }
+#endif
+    close(fd);
+}
+
+#include <mach/mach.h>
+
+/// UTM fork: dump every thread's pc/lr/frame chain to utm-crash.log.  Used
+/// when QEMU stops answering QMP (a hang, not a crash) to see where its main
+/// loop is stuck.
+void UTMDumpAllThreads(const char *reason) {
+    if (!gUTMCrashPath[0]) { return; }
+    int fd = open(gUTMCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) { return; }
+    UTMCrashWrite(fd, "\n==== UTM hang dump (");
+    UTMCrashWrite(fd, reason);
+    UTMCrashWrite(fd, ") at unix time ");
+    UTMCrashWriteNum(fd, (unsigned long long)time(NULL), 10);
+    UTMCrashWrite(fd, " ====\n");
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) { close(fd); return; }
+    thread_t me = mach_thread_self();
+    for (mach_msg_type_number_t t = 0; t < count; t++) {
+        thread_t th = threads[t];
+        if (th == me) { continue; }
+        char name[64] = {0};
+        pthread_t pt = pthread_from_mach_thread_np(th);
+        if (pt) { pthread_getname_np(pt, name, sizeof(name)); }
+        UTMCrashWrite(fd, "-- thread ");
+        UTMCrashWriteNum(fd, t, 10);
+        UTMCrashWrite(fd, " '");
+        UTMCrashWrite(fd, name);
+        UTMCrashWrite(fd, "' --\n");
+#if defined(__arm64__)
+        if (thread_suspend(th) != KERN_SUCCESS) { continue; }
+        arm_thread_state64_t st;
+        mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(th, ARM_THREAD_STATE64, (thread_state_t)&st, &sc) == KERN_SUCCESS) {
+            uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(st);
+            uintptr_t lr = (uintptr_t)arm_thread_state64_get_lr(st);
+            uintptr_t fp = (uintptr_t)arm_thread_state64_get_fp(st);
+            UTMCrashWriteAddr(fd, pc);
+            UTMCrashWriteAddr(fd, lr);
+            for (int i = 0; i < 24 && fp && (fp & 7) == 0; i++) {
+                uintptr_t *frame = (uintptr_t *)fp;
+                uintptr_t next = frame[0], ret = frame[1];
+                if (!ret) { break; }
+                UTMCrashWriteAddr(fd, ret & 0x0000000fffffffffULL);
+                if (next <= fp) { break; }
+                fp = next;
+            }
+        }
+        thread_resume(th);
+#endif
+    }
+    mach_port_deallocate(mach_task_self(), me);
+    for (mach_msg_type_number_t t = 0; t < count; t++) { mach_port_deallocate(mach_task_self(), threads[t]); }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(thread_t));
+    close(fd);
+}
+
+static void UTMCrashSignalHandler(int sig, siginfo_t *info, void *context) {
+    UTMCrashDump("signal", sig);
+    UTMCrashDumpContext(info, context);
+    if (sig > 0 && sig < 32) {
+        struct sigaction *old = &gUTMOldActions[sig];
+        if ((old->sa_flags & SA_SIGINFO) && old->sa_sigaction) {
+            old->sa_sigaction(sig, info, context);
+            return;
+        }
+        if (old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN && old->sa_handler) {
+            old->sa_handler(sig);
+            return;
+        }
+        if (old->sa_handler == SIG_IGN) {
+            return;
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void UTMCrashAtExit(void) {
+    UTMCrashDump("exit() called", 0);
+}
+
+__attribute__((constructor)) static void UTMCrashInstall(void) {
+    @autoreleasepool {
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (!docs) { return; }
+        NSString *path = [docs stringByAppendingPathComponent:@"utm-crash.log"];
+        strlcpy(gUTMCrashPath, path.fileSystemRepresentation, sizeof(gUTMCrashPath));
+    }
+    static char altstack[64 * 1024];
+    stack_t ss = { .ss_sp = altstack, .ss_size = sizeof(altstack), .ss_flags = 0 };
+    sigaltstack(&ss, NULL);
+    for (size_t i = 0; i < sizeof(gUTMSignals) / sizeof(gUTMSignals[0]); i++) {
+        int sig = gUTMSignals[i];
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = UTMCrashSignalHandler;
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&sa.sa_mask);
+        sigaction(sig, &sa, &gUTMOldActions[sig]);
+    }
+    atexit(UTMCrashAtExit);
+    int fd = open(gUTMCrashPath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        UTMCrashWrite(fd, "\n---- UTM process start at unix time ");
+        UTMCrashWriteNum(fd, (unsigned long long)time(NULL), 10);
+        UTMCrashWrite(fd, " ----\n");
+        close(fd);
+    }
+}
+// ---------------------------------------------------------------------------
+
 NSString *const kUTMErrorDomain = @"com.utmapp.utm";
 
 @interface UTMSpiceIO ()
