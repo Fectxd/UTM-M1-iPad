@@ -52,7 +52,7 @@ jobs:
             }
           }
           Get-ChildItem umd | ForEach-Object { "{0,-28} {1}" -f $_.Name, $_.VersionInfo.FileVersion }
-      - name: Build (upstream build system: stampinf generates the INF, PackOne + inf2cat package it)
+      - name: Build with the upstream MSBuild project (stampinf INF, PackOne, inf2cat)
         shell: cmd
         env:
           TRITON: ${{ github.event.inputs.triton_release }}
