@@ -153,11 +153,26 @@ extension CSPasteboardType {
     func setData(_ data: Data, for type: CSPasteboardType) {
         clearContents()
         changeCount += 1
+        // UTM fork: Windows offers BMP/PNG/... and each format arrives in turn,
+        // the last one winning; iPad apps cannot paste a raw BMP.  Decode any
+        // image and publish it as a UIImage so every app gets a usable format.
+        if [.png, .bmp, .tiff, .jpg].contains(type), let image = UIImage(data: data) {
+            systemPasteboard.image = image
+            return
+        }
         systemPasteboard.setData(data, forPasteboardType: type.rawValue)
     }
     
     func data(for type: CSPasteboardType) -> Data? {
-        return systemPasteboard.data(forPasteboardType: type.rawValue)
+        if let data = systemPasteboard.data(forPasteboardType: type.rawValue) {
+            return data
+        }
+        // UTM fork: photos are usually JPEG/HEIC (or only a UIImage); hand the
+        // guest a PNG so pictures copied on the iPad paste into Windows
+        if type == .png, let image = systemPasteboard.image {
+            return image.pngData()
+        }
+        return nil
     }
     
     func setString(_ string: String, for type: CSPasteboardType) {
@@ -180,7 +195,11 @@ extension CSPasteboardType {
     
     func canReadItem(for type: CSPasteboardType) -> Bool {
         let types = systemPasteboard.types
-        return types.contains(type.rawValue)
+        if types.contains(type.rawValue) {
+            return true
+        }
+        // any image (HEIC, JPEG, GIF, UIImage) can be offered as PNG
+        return type == .png && systemPasteboard.hasImages
     }
 }
 #elseif canImport(AppKit)
