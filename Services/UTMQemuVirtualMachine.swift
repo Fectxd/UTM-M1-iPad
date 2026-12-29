@@ -503,6 +503,9 @@ extension UTMQemuVirtualMachine {
         
         // continue VM boot
         try await monitor.continueBoot()
+        #if os(iOS)
+        startAutoBalloon(memoryMB: await config.system.memorySize)
+        #endif
         
         // delete saved suspend state
         if isSuspended {
@@ -1202,3 +1205,234 @@ extension UTMQemuVirtualMachineError: LocalizedError {
         }
     }
 }
+#if os(iOS)
+// MARK: - Auto balloon (UTM fork)
+/// The Windows balloon driver cannot report free pages, so poll its memory
+/// statistics and inflate the balloon while Windows has plenty available,
+/// deflating again when it runs short.  Ballooned pages are released to iOS
+/// with MADV_FREE_REUSABLE (QEMU patch), lowering the footprint jetsam sees.
+extension UTMQemuVirtualMachine {
+    private func qmpResult(_ monitor: QEMUMonitor, _ command: String, _ arguments: [String: Any]?) async -> [AnyHashable: Any]? {
+        await withCheckedContinuation { continuation in
+            monitor.qmpExecute(command, arguments: arguments) { result, _ in
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    fileprivate func startAutoBalloon(memoryMB: Int) {
+        UTMMemoryWarningWatch.start()
+        Task { [weak self] in
+            guard let self = self, let monitor = await self.monitor else { return }
+            let mb: Int64 = 1_048_576
+            let total = Int64(memoryMB) * mb
+            let floor = max(total / 2, 1536 * mb)
+            let keepAvailable = 512 * mb
+            var target = total
+            _ = await self.qmpResult(monitor, "qom-set", ["path": "/machine/peripheral/utm-balloon", "property": "guest-stats-polling-interval", "value": 10])
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            // Cheap local check every second (one syscall); the guest is only
+            // queried every 30 s, or every second once iOS headroom drops
+            // below 2 GB or iOS has sent a memory warning.
+            var lastQuery: UInt64 = 0
+            var lastChange: UInt64 = 0
+            var lastDirection = 0
+            var lastStatsUpdate: Int64 = -1
+            var qmpFailures = 0
+            var hangDumped = false
+            // UTM fork: adaptive polling.  The quiet tier is defined by the
+            // headroom this device + guest size + idle Windows normally leaves
+            // ("baseline", learned at run time): within 512 MB of it -> 5 s.
+            // Below that -> 3 s (something is eating memory, e.g. a game
+            // loading).  Below the danger line (emergency + 512 MB) or after an
+            // iOS memory warning -> 1 s.  The baseline rises at once and decays
+            // towards the current headroom over ~10 minutes, so it follows a
+            // lasting change (other apps opened, guest ballooned down).
+            let lowWater = 1500 * mb + 512 * mb
+            // UTM fork: shrink the guest only below this much iOS headroom, give
+            // memory back above growAbove (a gap, so the two never alternate)
+            let shrinkBelow = lowWater + 512 * mb
+            let growAbove = lowWater + 1280 * mb
+            // and by UTM's own compressed memory (see utmCompressedBytes)
+            let compressShrink = 1536 * mb
+            let compressGrow = 512 * mb
+            let quietMargin = 512 * mb
+            var baseline: Int64 = 0
+            var lastBaselineNs = DispatchTime.now().uptimeNanoseconds
+            func updateBaseline(_ headroom: Int64, warned: Bool) {
+                let now = DispatchTime.now().uptimeNanoseconds
+                let dt = Double(now &- lastBaselineNs) / 1e9
+                lastBaselineNs = now
+                if warned { return }
+                if headroom > baseline {
+                    baseline = headroom
+                } else {
+                    let k = min(1.0, dt / 600.0)
+                    baseline -= Int64(Double(baseline - headroom) * k)
+                }
+            }
+            func isQuiet(_ headroom: Int64) -> Bool {
+                headroom >= lowWater && headroom >= baseline - quietMargin
+            }
+            while !Task.isCancelled {
+                let running = await MainActor.run { self.state == .started }
+                if !running {
+                    let stopped = await MainActor.run { self.state == .stopped }
+                    if stopped { return }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    continue
+                }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let headroomNow = utmEffectiveHeadroom()
+                let warned = nowNs &- UTMMemoryWarningWatch.lastWarning < 60_000_000_000
+                updateBaseline(headroomNow, warned: warned)
+                let urgent = headroomNow < lowWater || warned
+                // UTM fork (power): with plenty of headroom ask the guest only
+                // every 60 s; tighten when low
+                let relaxed = isQuiet(headroomNow) && !warned
+                let queryInterval: UInt64 = relaxed ? 60_000_000_000 : 30_000_000_000
+                if urgent || nowNs &- lastQuery >= queryInterval {
+                    lastQuery = nowNs
+                    let statsResult = await self.qmpResult(monitor, "qom-get", ["path": "/machine/peripheral/utm-balloon", "property": "guest-stats"])
+                    // UTM fork: QMP not answering means QEMU's main loop is stuck
+                    // (the VM freezes); dump all thread stacks once for diagnosis
+                    if statsResult == nil {
+                        qmpFailures += 1
+                        if qmpFailures >= 2 && !hangDumped {
+                            hangDumped = true
+                            logger.error("QEMU is not answering QMP, writing thread stacks to utm-crash.log")
+                            UTMDumpAllThreads("QMP not answering")
+                        }
+                    } else {
+                        qmpFailures = 0
+                    }
+                    if let result = statsResult,
+                       let stats = result["stats"] as? [String: Any],
+                       let statsUpdate = (result["last-update"] as? NSNumber)?.int64Value,
+                       statsUpdate != lastStatsUpdate {
+                        // only act on fresh guest stats: stale numbers made the balloon
+                        // keep squeezing a guest that had already run out of memory
+                        lastStatsUpdate = statsUpdate
+                        let availableStat = (stats["stat-available-memory"] as? NSNumber)?.int64Value ?? -1
+                        let freeStat = (stats["stat-free-memory"] as? NSNumber)?.int64Value ?? -1
+                        let available = availableStat >= 0 ? availableStat : freeStat
+                        // headroom iOS still grants UTM before jetsam kills it
+                        let hostAvailable = utmEffectiveHeadroom()
+                        let compressed = utmCompressedBytes()
+                        // squeezed into the compressor although headroom looks fine
+                        let compressing = compressed > compressShrink
+                        let emergency = hostAvailable < 1500 * mb
+                        if available >= 0 {
+                            var next = target
+                            // never squeeze Windows below what it is using now plus a
+                            // working margin: inflating into a starved guest just makes
+                            // it page and bounce the balloon straight back
+                            let used = max(0, target - available)
+                            let guestMinimum = used + (emergency ? 384 * mb : keepAvailable)
+                            if emergency && available > 640 * mb {
+                                next = max(1024 * mb, guestMinimum, target - min(available - 384 * mb, 512 * mb))
+                            } else if available > keepAvailable + 256 * mb && (hostAvailable < shrinkBelow || compressing) {
+                                // UTM fork: only take memory from Windows when iOS is
+                                // actually short of it.  Windows counts its file cache as
+                                // available, so squeezing a guest just because it has
+                                // "available" memory evicts the game's freshly loaded
+                                // assets and halves its frame rate for the rest of the
+                                // session (dx/3D benchmarks, second run onwards).
+                                next = max(floor, guestMinimum, target - min(available - keepAvailable, 512 * mb))
+                            } else if available < keepAvailable / 2 {
+                                next = min(total, target + 512 * mb)
+                            } else if hostAvailable > growAbove && compressed < compressGrow && target < total {
+                                // iOS has plenty again: hand the memory back to Windows
+                                next = min(total, target + 512 * mb)
+                            }
+                            // debounce: a shrink right after a grow (or the other way)
+                            // waits 30 s, so the balloon cannot oscillate
+                            let nowTick = DispatchTime.now().uptimeNanoseconds
+                            let reversing = (next < target && lastDirection > 0) || (next > target && lastDirection < 0)
+                            if reversing && nowTick &- lastChange < 30_000_000_000 && next < target {
+                                next = target
+                            }
+                            if next != target {
+                                lastDirection = next > target ? 1 : -1
+                                lastChange = nowTick
+                                target = next
+                                _ = await self.qmpResult(monitor, "balloon", ["value": target])
+                                logger.info("MEM: balloon auto target \(target / mb) MB (guest available \(available / mb) MB, host headroom \(hostAvailable / mb) MB, compressed \(compressed / mb) MB\(emergency ? ", EMERGENCY" : ""))")
+                            }
+                        }
+                    }
+                }
+                // three tiers (see baseline above): 5 s, 3 s, and 1 s
+                // below the low water mark or after a memory warning
+                let idleHeadroom = utmEffectiveHeadroom()
+                let recentWarning = DispatchTime.now().uptimeNanoseconds &- UTMMemoryWarningWatch.lastWarning < 60_000_000_000
+                let tick: UInt64 = recentWarning || idleHeadroom < lowWater ? 1_000_000_000
+                    : (isQuiet(idleHeadroom) ? 5_000_000_000 : 3_000_000_000)
+                try? await Task.sleep(nanoseconds: tick)
+            }
+        }
+    }
+}
+#endif
+
+#if os(iOS)
+import UIKit
+
+/// Records when iOS last warned UTM about memory (memory warning notification
+/// or a dispatch memory-pressure event) so the auto balloon reacts at once.
+enum UTMMemoryWarningWatch {
+    static var lastWarning: UInt64 = 0
+    private static var source: DispatchSourceMemoryPressure?
+    private static var observer: NSObjectProtocol?
+
+    static func start() {
+        guard source == nil else { return }
+        let mark = {
+            lastWarning = DispatchTime.now().uptimeNanoseconds
+            logger.info("MEM: iOS memory warning, headroom \(utmEffectiveHeadroom() / 1_048_576) MB")
+        }
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
+        pressure.setEventHandler(handler: mark)
+        pressure.resume()
+        source = pressure
+        observer = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { _ in mark() }
+    }
+}
+#endif
+
+#if os(iOS)
+/// UTM fork: headroom before trouble.  The per-process limit is lifted to
+/// 1 TB, so os_proc_available_memory() alone no longer warns us; also bound it
+/// by what the whole system can still hand out (free + inactive + purgeable +
+/// speculative), past which the iPad thrashes and freezes.
+/// UTM fork: how much of UTM iOS holds compressed.  With the 1 TB limit the
+/// headroom figures stay comfortable while the guest is being squeezed into
+/// the compressor, which makes every touch of guest or GPU memory a
+/// decompression and slows the VM down run after run.
+func utmCompressedBytes() -> Int64 {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
+    let kr = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+        }
+    }
+    return kr == KERN_SUCCESS ? Int64(info.compressed) : 0
+}
+
+func utmEffectiveHeadroom() -> Int64 {
+    var headroom = Int64(os_proc_available_memory())
+    var stats = vm_statistics64_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+    let kr = withUnsafeMutablePointer(to: &stats) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+        }
+    }
+    if kr == KERN_SUCCESS {
+        let pages = UInt64(stats.free_count) + UInt64(stats.inactive_count) + UInt64(stats.purgeable_count) + UInt64(stats.speculative_count)
+        headroom = min(headroom, Int64(pages * UInt64(vm_page_size)))
+    }
+    return headroom
+}
+#endif
