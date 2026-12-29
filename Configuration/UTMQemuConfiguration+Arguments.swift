@@ -654,7 +654,11 @@ import Virtualization // for getting network interfaces
             if isTSOUsed {
                 "tso=on"
             }
-            if isVulkanSupported {
+            // UTM fork: upstream forces the private 4K IPA granule whenever
+            // Vulkan is on; on M1 iPads it can reboot the device.  The 16K
+            // granule works for blobs thanks to the blob-alignment patches,
+            // so keep it unless Settings > UTM > Vulkan 4K Memory Mapping.
+            if isVulkanSupported && UserDefaults.standard.bool(forKey: "QEMUVulkan4KGranule") {
                 "ipa-granule-size=0x1000"
             }
             f()

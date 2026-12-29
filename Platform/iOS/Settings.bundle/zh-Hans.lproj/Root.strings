@@ -200,3 +200,8 @@
 
 /* (No Comment) */
 "Version" = "版本";
+
+/* UTM fork */
+
+/* UTM fork: Vulkan without the private 4K IPA granule (16K + blob alignment) */
+"Vulkan 4K Memory Mapping" = "Vulkan 使用 4K 内存映射（上游行为，可能导致整机重启）";
