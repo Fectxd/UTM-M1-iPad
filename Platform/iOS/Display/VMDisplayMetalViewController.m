@@ -32,6 +32,19 @@
 static const NSInteger kResizeDebounceSecs = 1;
 static const NSInteger kResizeTimeoutSecs = 5;
 
+#include <notify.h>
+/// UTM fork: ask the UTMKeys SpringBoard tweak (if installed) to route every
+/// hardware-keyboard shortcut to UTM while the VM display is in front.
+static void UTMKeysCapture(BOOL on) {
+    static int token = -1;
+    if (token < 0 && notify_register_check("com.utm.keys.capture", &token) != NOTIFY_STATUS_OK) {
+        token = -1;
+        return;
+    }
+    notify_set_state(token, on ? (uint64_t)getpid() : 0);
+    notify_post("com.utm.keys.capture");
+}
+
 @interface VMDisplayMetalViewController ()
 
 @property (nonatomic, nullable) id debounceResize;
@@ -125,10 +138,24 @@ static const NSInteger kResizeTimeoutSecs = 5;
 #endif
     [self setSystemGestureButtonsClaimed:YES];
     [self.vmDisplay addRenderer:self.renderer];
+    UTMKeysCapture(YES);
+    [center addObserver:self selector:@selector(utmKeysRelease:) name:UIApplicationWillResignActiveNotification object:nil];
+    [center addObserver:self selector:@selector(utmKeysTake:) name:UIApplicationDidBecomeActiveNotification object:nil];
+}
+
+- (void)utmKeysTake:(NSNotification *)notification {
+    if (self.view.window) {
+        UTMKeysCapture(YES);
+    }
+}
+
+- (void)utmKeysRelease:(NSNotification *)notification {
+    UTMKeysCapture(NO);
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    UTMKeysCapture(NO);
 #if !TARGET_OS_VISION
     [self stopGCMouse];
 #endif
