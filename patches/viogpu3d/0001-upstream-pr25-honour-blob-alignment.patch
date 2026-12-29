@@ -1,0 +1,313 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Rohit Yadav <95203+yadvr@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 21:07:05 +0530
+Subject: [PATCH 1/7] viogpu3d: honour VIRTIO_GPU_F_BLOB_ALIGNMENT
+
+VIRTIO 1.4 adds VIRTIO_GPU_F_BLOB_ALIGNMENT (feature bit 5) for hosts
+that can map blobs into the host-visible region only at a coarser
+granularity than the guest's pages. The device names that granularity
+in a new config field, blob_alignment, after num_capsets, and the
+driver then has to align the size of every RESOURCE_CREATE_BLOB and the
+offset of every RESOURCE_MAP_BLOB to it.
+
+Apple's Virtualization framework is such a host. A virtio device's
+shared memory region maps host memory only at 16 KiB granularity, the
+host page size on Apple silicon, and refuses anything else. viogpu3d
+places mappable blobs first fit in 4 KiB pages of the shmem window
+(ShmemAlloc), so a Virtualization-based VMM can't map a blob's own
+memory where the driver puts it, and host-allocated blobs such as
+Venus device memory can't be mapped at all. UTM's planned
+Virtualization backend (utmapp/UTM#7921) hits the same wall. Linux
+honours the feature since 7.2, and Mesa's Venus driver rounds its blob
+sizes to it (Mesa MR 44783).
+
+When the host offers the bit, read blob_alignment before accepting the
+features, and accept the bit only if the value is usable: a power of
+two from the guest page size up to 2 MiB. Then:
+
+- ShmemAlloc keeps one bitmap bit per blob_alignment unit instead of
+  one per page, so every window offset it hands out is aligned, and
+  with it every MAP_BLOB offset. ShmemFree and the escape's UsedBytes
+  use the same unit.
+- RESOURCE_CREATE_BLOB sends the size rounded up to blob_alignment, as
+  Mesa does on Linux. The guest's own mapping keeps the size the
+  user-mode driver asked for, so neither user-mode driver needs a
+  change.
+
+Nothing else needs it. MAP_BLOB is only issued for mappable blobs,
+whose offset only ShmemAlloc sets, and VidMm's placements in the shmem
+segment never reach the host.
+
+Without the bit, as under QEMU today, nothing changes: the config
+field isn't read, the bitmap keeps page granularity, and blob sizes go
+out as before.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ common/viogpu.h                |  1 +
+ common/viogpu_queue.h          |  1 +
+ viogpu3d/viogpu_adapter.cpp    | 70 ++++++++++++++++++++++------------
+ viogpu3d/viogpu_adapter.h      | 26 ++++++++++---
+ viogpu3d/viogpu_allocation.cpp |  2 +-
+ viogpu3d/viogpu_device.cpp     |  3 +-
+ 6 files changed, 71 insertions(+), 32 deletions(-)
+
+diff --git a/common/viogpu.h b/common/viogpu.h
+index adecfd7..e7dde75 100644
+--- a/common/viogpu.h
++++ b/common/viogpu.h
+@@ -559,6 +559,7 @@ typedef struct _COLOR_CHARACTERISTICS
+ #define VIRTIO_GPU_F_RESOURCE_UUID 2
+ #define VIRTIO_GPU_F_RESOURCE_BLOB 3
+ #define VIRTIO_GPU_F_CONTEXT_INIT  4
++#define VIRTIO_GPU_F_BLOB_ALIGNMENT 5
+ 
+ #define ISR_REASON_DISPLAY 1
+ #define ISR_REASON_CURSOR  2
+diff --git a/common/viogpu_queue.h b/common/viogpu_queue.h
+index 3a2b2d3..c81e1ba 100644
+--- a/common/viogpu_queue.h
++++ b/common/viogpu_queue.h
+@@ -37,6 +37,7 @@ typedef struct virtio_gpu_config
+     u32 events_clear;
+     u32 num_scanouts;
+     u32 num_capsets;
++    u32 blob_alignment;
+ } GPU_CONFIG, *PGPU_CONFIG;
+ #pragma pack()
+ 
+diff --git a/viogpu3d/viogpu_adapter.cpp b/viogpu3d/viogpu_adapter.cpp
+index 76bd030..ac6f1c7 100644
+--- a/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu3d/viogpu_adapter.cpp
+@@ -1545,7 +1545,7 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
+                 KIRQL irql;
+                 KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+                 pVioGpuEscape->ShmemInfo.TotalBytes = m_VioDev.shmem.available ? m_VioDev.shmem.length : 0;
+-                pVioGpuEscape->ShmemInfo.UsedBytes = (ULONGLONG)m_ShmemUsedPages << PAGE_SHIFT;
++                pVioGpuEscape->ShmemInfo.UsedBytes = (ULONGLONG)m_ShmemUsedUnits << m_ShmemUnitShift;
+                 KeReleaseSpinLock(&m_PendingCreateLock, irql);
+                 break;
+             }
+@@ -3047,6 +3047,27 @@ NTSTATUS VioGpuAdapter::VioGpuAdapterInit()
+         AckFeature(VIRTIO_GPU_F_VIRGL);
+         AckFeature(VIRTIO_GPU_F_RESOURCE_BLOB);
+ 
++        // A host that can map blobs into the shmem window only at a coarser
++        // granularity than the guest page (16 KiB on Apple silicon) names it
++        // in blob_alignment.  An unusable value leaves the feature off.
++        m_BlobAlignment = 0;
++        if (virtio_is_feature_enabled(m_u64GuestFeatures, VIRTIO_GPU_F_RESOURCE_BLOB) &&
++            virtio_is_feature_enabled(m_u64HostFeatures, VIRTIO_GPU_F_BLOB_ALIGNMENT))
++        {
++            UINT32 alignment = 0;
++            virtio_get_config(&m_VioDev, FIELD_OFFSET(GPU_CONFIG, blob_alignment), &alignment, sizeof(alignment));
++            if (alignment >= PAGE_SIZE && alignment <= VIOGPU_MAX_BLOB_ALIGNMENT && (alignment & (alignment - 1)) == 0)
++            {
++                AckFeature(VIRTIO_GPU_F_BLOB_ALIGNMENT);
++                m_BlobAlignment = alignment;
++                DbgPrint(TRACE_LEVEL_INFORMATION, ("%s blob_alignment %u\n", __FUNCTION__, alignment));
++            }
++            else
++            {
++                DbgPrint(TRACE_LEVEL_WARNING, ("%s ignoring blob_alignment %u\n", __FUNCTION__, alignment));
++            }
++        }
++
+         status = virtio_set_features(&m_VioDev, m_u64GuestFeatures);
+         if (!NT_SUCCESS(status))
+         {
+@@ -3847,13 +3868,14 @@ VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
+     return found;
+ }
+ 
++ULONG VioGpuAdapter::ShmemUnits(SIZE_T size)
++{
++    ULONG units = (ULONG)((size + ((SIZE_T)1 << m_ShmemUnitShift) - 1) >> m_ShmemUnitShift);
++    return units == 0 ? 1 : units;
++}
++
+ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+ {
+-    ULONG pages = (ULONG)((size + PAGE_SIZE - 1) >> PAGE_SHIFT);
+-    if (pages == 0)
+-    {
+-        pages = 1;
+-    }
+     KIRQL irql;
+     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+     if (m_ShmemBitmapBuffer == NULL)
+@@ -3863,21 +3885,25 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+             KeReleaseSpinLock(&m_PendingCreateLock, irql);
+             return (ULONGLONG)-1;
+         }
+-        ULONG pageCount = (ULONG)(m_VioDev.shmem.length >> PAGE_SHIFT);
+-        ULONG bytes = ((pageCount + 31) / 32) * sizeof(ULONG);
++        // One bit per page, or per blob_alignment when the host asked for
++        // one, so that every offset handed out is aligned to it.
++        m_ShmemUnitShift = m_BlobAlignment != 0 ? RtlFindMostSignificantBit(m_BlobAlignment) : PAGE_SHIFT;
++        ULONG unitCount = (ULONG)(m_VioDev.shmem.length >> m_ShmemUnitShift);
++        ULONG bytes = ((unitCount + 31) / 32) * sizeof(ULONG);
+         m_ShmemBitmapBuffer = (PULONG)ExAllocatePoolZero(NonPagedPoolNx, bytes, VIOGPUTAG);
+         if (m_ShmemBitmapBuffer == NULL)
+         {
+             KeReleaseSpinLock(&m_PendingCreateLock, irql);
+             return (ULONGLONG)-1;
+         }
+-        m_ShmemPageCount = pageCount;
+-        RtlInitializeBitMap(&m_ShmemBitmap, m_ShmemBitmapBuffer, pageCount);
++        m_ShmemUnitCount = unitCount;
++        RtlInitializeBitMap(&m_ShmemBitmap, m_ShmemBitmapBuffer, unitCount);
+         // Keep the low window clear of KMD grants: VidMm placements and host
+         // bookkeeping both start at 0, so handing out offsets from halfway up
+         // the window keeps the two allocators apart.
+-        m_ShmemSearchBase = pageCount / 2;
++        m_ShmemSearchBase = unitCount / 2;
+     }
++    ULONG units = ShmemUnits(size);
+     // First fit from a FIXED base, never from a rolling bump pointer.  The
+     // bitmap recycles freed space either way, but a hint that only advances
+     // hands every allocation a BAR window this boot has never mapped, and the
+@@ -3887,14 +3913,14 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+     // ranges ever mapped -- enough to degrade heap create/destroy ~12x after a
+     // few hundred of them, for the rest of the boot.  First fit keeps a
+     // churning workload inside one small window; the search stays under 1 us.
+-    ULONG index = RtlFindClearBitsAndSet(&m_ShmemBitmap, pages, m_ShmemSearchBase);
++    ULONG index = RtlFindClearBitsAndSet(&m_ShmemBitmap, units, m_ShmemSearchBase);
+     if (index == 0xFFFFFFFF)
+     {
+-        index = RtlFindClearBitsAndSet(&m_ShmemBitmap, pages, 0);
++        index = RtlFindClearBitsAndSet(&m_ShmemBitmap, units, 0);
+     }
+     if (index != 0xFFFFFFFF)
+     {
+-        m_ShmemUsedPages += pages;
++        m_ShmemUsedUnits += units;
+     }
+     KeReleaseSpinLock(&m_PendingCreateLock, irql);
+     if (index == 0xFFFFFFFF)
+@@ -3902,23 +3928,19 @@ ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
+         DbgPrint(TRACE_LEVEL_ERROR, ("%s no space for %zu bytes\n", __FUNCTION__, size));
+         return (ULONGLONG)-1;
+     }
+-    return (ULONGLONG)index << PAGE_SHIFT;
++    return (ULONGLONG)index << m_ShmemUnitShift;
+ }
+ 
+ VOID VioGpuAdapter::ShmemFree(ULONGLONG offset, SIZE_T size)
+ {
+-    ULONG pages = (ULONG)((size + PAGE_SIZE - 1) >> PAGE_SHIFT);
+-    if (pages == 0)
+-    {
+-        pages = 1;
+-    }
+-    ULONG index = (ULONG)(offset >> PAGE_SHIFT);
++    ULONG units = ShmemUnits(size);
++    ULONG index = (ULONG)(offset >> m_ShmemUnitShift);
+     KIRQL irql;
+     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+-    if (m_ShmemBitmapBuffer != NULL && index + pages <= m_ShmemPageCount)
++    if (m_ShmemBitmapBuffer != NULL && index + units <= m_ShmemUnitCount)
+     {
+-        RtlClearBits(&m_ShmemBitmap, index, pages);
+-        m_ShmemUsedPages -= min(pages, m_ShmemUsedPages);
++        RtlClearBits(&m_ShmemBitmap, index, units);
++        m_ShmemUsedUnits -= min(units, m_ShmemUsedUnits);
+     }
+     KeReleaseSpinLock(&m_PendingCreateLock, irql);
+ }
+diff --git a/viogpu3d/viogpu_adapter.h b/viogpu3d/viogpu_adapter.h
+index f78bb35..2e0fe6d 100644
+--- a/viogpu3d/viogpu_adapter.h
++++ b/viogpu3d/viogpu_adapter.h
+@@ -47,6 +47,9 @@
+ #define VIOGPU_WDDM2_PT_INDEX_BITS 9
+ #define VIOGPU_WDDM2_PT_SIZE       4096
+ 
++// The largest blob_alignment honoured, a 2 MiB large page.
++#define VIOGPU_MAX_BLOB_ALIGNMENT  (2 * 1024 * 1024)
++
+ #pragma pack(push)
+ #pragma pack(1)
+ typedef struct
+@@ -87,6 +90,8 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     UINT32 m_u32NumCapsets;
+     UINT32 m_u32NumScanouts;
+     UINT64 m_supportedCapsetIDs;
++    // blob_alignment when VIRTIO_GPU_F_BLOB_ALIGNMENT is negotiated, else 0.
++    ULONG m_BlobAlignment = 0;
+ 
+     // Per-scanout last-reported connect state, indexed by ChildUid.
+     // UpdateChildStatus dedupes against this so DXGK only sees real
+@@ -100,6 +105,13 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+         return m_PciResources.GetPciBar(m_VioDev.shmem.bar)->GetPA().QuadPart + m_VioDev.shmem.offset;
+     }
+ 
++    // The size RESOURCE_CREATE_BLOB sends: rounded up to blob_alignment, as
++    // the feature requires.  The guest still maps only the size it asked for.
++    ULONGLONG AlignBlobSize(ULONGLONG size) const
++    {
++        return m_BlobAlignment != 0 ? (size + m_BlobAlignment - 1) & ~((ULONGLONG)m_BlobAlignment - 1) : size;
++    }
++
+     static const ULONGLONG SHMEM_GPU_BASE_VA = 0x700000000;
+   private:
+     DEVICE_OBJECT *m_pPhysicalDevice;
+@@ -272,10 +284,10 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     // unvalidated and can race another process destroying the allocation.
+     VioGpuAllocation *EscapeAllocationRef(ULONGLONG cookie, D3DKMT_HANDLE handle);
+ 
+-    // KMD-owned shmem window suballocation, page granularity.  VidMm never
+-    // commits host-backed blobs into the shmem segment under GpuMmu, so the
+-    // KMD hands out offsets itself and maps BAR+offset into the UMD process
+-    // during the RES_INFO escape.
++    // KMD-owned shmem window suballocation, page or blob_alignment
++    // granularity.  VidMm never commits host-backed blobs into the shmem
++    // segment under GpuMmu, so the KMD hands out offsets itself and maps
++    // BAR+offset into the UMD process during the RES_INFO escape.
+     ULONGLONG ShmemAlloc(SIZE_T size);
+     VOID ShmemFree(ULONGLONG offset, SIZE_T size);
+ 
+@@ -294,11 +306,13 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     // Shmem suballocator, lazy-initialized on first ShmemAlloc.
+     RTL_BITMAP m_ShmemBitmap;
+     PULONG m_ShmemBitmapBuffer = NULL;
+-    ULONG m_ShmemPageCount = 0;
+-    ULONG m_ShmemUsedPages = 0;
++    ULONG m_ShmemUnitShift = PAGE_SHIFT;
++    ULONG m_ShmemUnitCount = 0;
++    ULONG m_ShmemUsedUnits = 0;
+     // Where every ShmemAlloc search starts.  Deliberately a FIXED base,
+     // not a rolling bump pointer -- see ShmemAlloc.
+     ULONG m_ShmemSearchBase = 0;
++    ULONG ShmemUnits(SIZE_T size);
+ 
+     PHYSICAL_ADDRESS GetFrameBufferPA(void)
+     {
+diff --git a/viogpu3d/viogpu_allocation.cpp b/viogpu3d/viogpu_allocation.cpp
+index 07a395e..dfc1010 100644
+--- a/viogpu3d/viogpu_allocation.cpp
++++ b/viogpu3d/viogpu_allocation.cpp
+@@ -705,7 +705,7 @@ VOID VioGpuAllocation::CreateBlob(UINT ctx_id)
+ 
+     if (IsCreated()) return;
+ 
+-    bool ok = m_adapter->ctrlQueue.CreateResourceBlob(m_Id, ctx_id, &m_Blob.Options, m_Size);
++    bool ok = m_adapter->ctrlQueue.CreateResourceBlob(m_Id, ctx_id, &m_Blob.Options, m_adapter->AlignBlobSize(m_Size));
+     m_Blob.Created = ok;
+ }
+ 
+diff --git a/viogpu3d/viogpu_device.cpp b/viogpu3d/viogpu_device.cpp
+index 28fe698..c1defe8 100644
+--- a/viogpu3d/viogpu_device.cpp
++++ b/viogpu3d/viogpu_device.cpp
+@@ -818,7 +818,8 @@ VioGpuDeviceAllocation::VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAlloc
+                                        create_ctx,
+                                        device->m_Context.GetCapset(),
+                                        allocation->m_Blob.Options.blob_id));
+-        bool ok = m_pDevice->GetCtrlQueue()->CreateResourceBlob(m_pAllocation->GetId(), create_ctx, &m_pAllocation->m_Blob.Options, m_pAllocation->m_Size);
++        ULONGLONG size = m_pAllocation->m_adapter->AlignBlobSize(m_pAllocation->m_Size);
++        bool ok = m_pDevice->GetCtrlQueue()->CreateResourceBlob(m_pAllocation->GetId(), create_ctx, &m_pAllocation->m_Blob.Options, size);
+         m_pAllocation->m_Blob.Created = ok;
+     }
+ 

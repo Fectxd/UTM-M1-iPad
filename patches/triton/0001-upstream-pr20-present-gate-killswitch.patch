@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HariBote1110 <86110351+HariBote1110@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 17:09:49 +0900
+Subject: [PATCH 1/2] npt_env: add no_adaptive_present_gate perf killswitch
+
+Add NPT_PERF_NO_ADAPTIVE_PRESENT_GATE and the corresponding
+no_adaptive_present_gate option to NPT_PERF so the adaptive UMD
+present latency gate can be bypassed for bisection.
+
+Co-Authored-By: Gemini 4 Neon High <noreply@google.com>
+---
+ src/virtio/neptune/npt_env.c | 1 +
+ src/virtio/neptune/npt_env.h | 4 ++++
+ 2 files changed, 5 insertions(+)
+
+diff --git a/src/virtio/neptune/npt_env.c b/src/virtio/neptune/npt_env.c
+index c915bd4..bd569be 100644
+--- a/src/virtio/neptune/npt_env.c
++++ b/src/virtio/neptune/npt_env.c
+@@ -15,6 +15,7 @@ struct npt_env npt_env;
+ static const struct debug_control npt_perf_options[] = {
+    { "multi_ring",               NPT_PERF_MULTI_RING },
+    { "no_fence_feedback",        NPT_PERF_NO_FENCE_FEEDBACK },
++   { "no_adaptive_present_gate", NPT_PERF_NO_ADAPTIVE_PRESENT_GATE },
+    { NULL, 0 },
+ };
+ 
+diff --git a/src/virtio/neptune/npt_env.h b/src/virtio/neptune/npt_env.h
+index 92d5619..2381e37 100644
+--- a/src/virtio/neptune/npt_env.h
++++ b/src/virtio/neptune/npt_env.h
+@@ -22,6 +22,10 @@ enum npt_perf {
+    NPT_PERF_MULTI_RING               = 1ull << 0,
+ 
+    NPT_PERF_NO_FENCE_FEEDBACK        = 1ull << 1,
++
++   /* Disable the adaptive UMD latency gate for windowed D3D11 presents
++    * and fall back to synchronous per-frame completion waits. */
++   NPT_PERF_NO_ADAPTIVE_PRESENT_GATE = 1ull << 2,
+ };
+ 
+ enum npt_debug {
+-- 
+2.47.3
+

@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Tue, 17 Nov 2026 22:58:36 -0800
+Subject: [PATCH 2/7] viogpu3d: use MSI-X instead of the INTx line
+
+The INF has asked for line-based interrupts since the driver was added
+(MSISupported 0), so the adapter got one level-sensitive INTx line.
+dxgkrnl connects a driver's interrupt in DpiFdoStartAdapter before it
+calls DxgkDdiStartDevice, and until StartDevice has mapped the BARs the
+ISR cannot read the virtio ISR register, which is what lowers INTx; it
+returns FALSE. When the line is already asserted at that moment (on a
+live driver upgrade the previous driver leaves the device running and
+late completions raise it), unmasking it starts an interrupt storm.
+If the start thread runs on the CPU the line targets, that CPU never
+leaves interrupt dispatch, every interrupt routed to it starves, and
+the guest freezes (screen, network, input) until it is reset.
+
+With MSISupported 1, pci.sys gives the adapter three MSI-X messages
+(config, control queue, cursor queue: the vectors vdev_get_msix_vector
+programs and InterruptRoutine already decodes) and sets INTx Disable in
+the command register before dxgkrnl connects anything, so the line can
+neither be raised nor unmasked.
+
+Tested on Windows 11 ARM64 under UTM (QEMU, HVF):
+- the adapter is started with three LATCHED MESSAGE interrupts; at
+  dxgkrnl!DpiFdoConnectInterrupt MSI-X is enabled (Message Control
+  0x8002) and the command register reads 0x0406;
+- D3D11 and D3D12 on the adapter, Vulkan (Venus) from ARM64 and x64,
+  readback probes, cursor updates; 3DMark Time Spy GT1 24.37 fps
+  (24.5 with INTx);
+- live upgrades from a v0.5 driver at one vCPU with a kernel debugger
+  break at DpiFdoConnectInterrupt: the INTx build froze in
+  HalEnableInterrupt <- IopConnectLineBasedInterrupt whenever INTx was
+  pending there, and reading the ISR register from the debugger revived
+  it; with this change INTx is never pending there (0 of 14) and the
+  upgrade completes.
+
+Assisted-by: Claude:claude-opus-5-5
+---
+ viogpu3d/viogpu3d.inx | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/viogpu3d/viogpu3d.inx b/viogpu3d/viogpu3d.inx
+index 661cbd7..0721481 100644
+--- a/viogpu3d/viogpu3d.inx
++++ b/viogpu3d/viogpu3d.inx
+@@ -115,7 +115,7 @@ HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",TdrDebugMode,%REG_DWORD%
+ [VioGpu3D_PCI_MSIX]
+ HKR, "Interrupt Management",, 0x00000010
+ HKR, "Interrupt Management\MessageSignaledInterruptProperties",, 0x00000010
+-HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 0
++HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+ HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 4
+ ;HKR, "Interrupt Management\Affinity Policy",, 0x00000010
+ ;HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 5

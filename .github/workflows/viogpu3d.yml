@@ -1,0 +1,205 @@
+name: Windows GPU driver (viogpu3d + Triton, patch series)
+on:
+  # on demand only (keeps runner use down); see patches/viogpu3d/README.md
+  workflow_dispatch:
+    inputs:
+      umd:
+        description: 'Direct3D UMD: triton = build patches/triton from source; v0.6 = upstream release binaries'
+        type: choice
+        options: [triton, v0.6]
+        default: triton
+jobs:
+  triton:
+    if: inputs.umd == 'triton'
+    runs-on: windows-11-arm
+    timeout-minutes: 90
+    steps:
+      # patches and upstream sources must keep their exact line endings for git am
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: patches/triton
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build tools
+        run: |
+          python -m pip install meson ninja mako packaging pyyaml
+          choco install winflexbison3 -y --no-progress
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+      - name: Upstream + patch series
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $u = @{}; Get-Content patches/triton/UPSTREAM | Where-Object { $_ -match '^\w+=' } | ForEach-Object { $k, $v = $_ -split '=', 2; $u[$k] = $v }
+          "upstream $($u.REPO) $($u.BRANCH) @ $($u.COMMIT)"
+          git init -q src
+          git -C src fetch -q --depth 1 $u.REPO $u.COMMIT
+          git -C src checkout -q FETCH_HEAD
+          foreach ($p in Get-ChildItem patches/triton/*.patch | Sort-Object Name) {
+            "apply $($p.Name)"
+            git -C src -c user.name=ci -c user.email=ci@local am -q $p.FullName
+            if ($LASTEXITCODE) { throw "patch $($p.Name) does not apply" }
+          }
+          git -C src log --format='%h %an: %s' -n 8
+          "UMD_VERSION=$($u.UMD_VERSION)" >> $env:GITHUB_ENV
+          # product version "(git-...)" names the upstream pin (mesa truncates to 10)
+          "MESA_GIT_SHA1_OVERRIDE=$($u.COMMIT.Substring(0,10))" >> $env:GITHUB_ENV
+      - name: Build arm64 and arm64ec
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $opts = @(
+            '--buildtype=release', '-Db_vscrt=mt', '-Dc_std=c11',
+            '-Dneptune=true', '-Dnpt_wine=false', '-Dnpt_umd=ddi', "-Dnpt_umd_version=$env:UMD_VERSION",
+            '-Dgallium-drivers=', '-Dvulkan-drivers=', '-Dplatforms=windows',
+            '-Dopengl=false', '-Dgles1=disabled', '-Dgles2=disabled', '-Degl=disabled', '-Dglx=disabled', '-Dgbm=disabled',
+            '-Dllvm=disabled', '-Dshader-cache=disabled', '-Dzstd=disabled', '-Dexpat=disabled', '-Dxmlconfig=disabled',
+            '-Dbuild-tests=false', '-Dmicrosoft-clc=disabled', '-Dspirv-to-dxil=false', '-Dvalgrind=disabled',
+            '-Dlibunwind=disabled', '-Dlmsensors=disabled', '-Dgallium-va=disabled', '-Dgallium-d3d12-video=disabled',
+            '-Dandroid-libbacktrace=disabled', '-Dintel-rt=disabled'
+          )
+          $target = 'src/virtio/neptune/triton/neptune_umd.dll'
+          meson setup build-arm64 src @opts '-Dc_args=/experimental:c11atomics'
+          if ($LASTEXITCODE) { throw 'meson setup arm64 failed' }
+          ninja -C build-arm64 $target
+          if ($LASTEXITCODE) { throw 'ninja arm64 failed' }
+          # ARM64EC view: lib.exe / link.exe stand-ins rewrite meson's /MACHINE:ARM64
+          New-Item -ItemType Directory -Force ecwrap | Out-Null
+          $env:ECWRAP_LIB = (Get-Command lib.exe).Source
+          $env:ECWRAP_LINK = (Get-Command link.exe).Source
+          cl /nologo /O1 patches/triton/tools/ecwrap.c /Fe:ecwrap/lib.exe /Fo:ecwrap/lib.obj
+          if ($LASTEXITCODE) { throw 'ecwrap build failed' }
+          Copy-Item ecwrap/lib.exe ecwrap/link.exe
+          $env:PATH = "$((Resolve-Path ecwrap).Path);$env:PATH"
+          meson setup build-ec src @opts "-Dc_args=['/experimental:c11atomics','/arm64EC']" '-Dcpp_args=/arm64EC' '-Dc_link_args=/MACHINE:ARM64EC' '-Dcpp_link_args=/MACHINE:ARM64EC'
+          if ($LASTEXITCODE) { throw 'meson setup arm64ec failed' }
+          ninja -C build-ec $target
+          if ($LASTEXITCODE) { throw 'ninja arm64ec failed' }
+      - name: ARM64X forwarder (upstream make-arm64x.bat)
+        shell: cmd
+        run: call src\src\virtio\neptune\triton\tools\make-arm64x.bat build-arm64\src\virtio\neptune\triton\neptune_umd.dll build-ec\src\virtio\neptune\triton\neptune_umd.dll out
+      - name: Verify
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($n in 'neptune_umd.dll', 'neptune_umd_arm64.dll', 'neptune_umd_ec.dll') {
+            $v = (Get-Item "out/$n").VersionInfo
+            $m = (dumpbin /nologo /headers "out/$n" | Select-String 'machine \(' | Select-Object -First 1).Line.Trim()
+            "{0,-22} {1,-34} {2}" -f $n, $v.ProductVersion, $m
+            if ($v.FileVersion -ne $env:UMD_VERSION) { throw "$n file version $($v.FileVersion) != $env:UMD_VERSION" }
+          }
+          if (-not ((dumpbin /nologo /headers out/neptune_umd_ec.dll) -match 'ARM64X|8664')) { throw 'neptune_umd_ec.dll is not an ARM64EC image' }
+          git -C src log --format='%h %s' -n 8 | Out-File -Encoding utf8 out/TRITON-PATCHES.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: triton-umd
+          path: out
+
+  viogpu3d:
+    needs: triton
+    if: ${{ !cancelled() && (needs.triton.result == 'success' || needs.triton.result == 'skipped') }}
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            patches/viogpu3d
+            patches/triton/UPSTREAM
+      - name: Upstream + patch series
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $u = @{}; Get-Content patches/viogpu3d/UPSTREAM | Where-Object { $_ -match '^\w+=' } | ForEach-Object { $k, $v = $_ -split '=', 2; $u[$k] = $v }
+          "upstream $($u.REPO) @ $($u.COMMIT)"
+          Invoke-WebRequest "$($u.REPO)/archive/$($u.COMMIT).zip" -OutFile up.zip
+          Expand-Archive up.zip -DestinationPath up
+          Move-Item (Get-ChildItem up -Directory | Select-Object -First 1).FullName src
+          Set-Location src
+          git init -q; git add -A; git -c user.name=ci -c user.email=ci@local commit -qm upstream
+          foreach ($p in Get-ChildItem ../patches/viogpu3d/*.patch | Sort-Object Name) {
+            "apply $($p.Name)"
+            git -c user.name=ci -c user.email=ci@local am -q $p.FullName
+            if ($LASTEXITCODE) { throw "patch $($p.Name) does not apply" }
+          }
+          git log --oneline
+          "UMD_PACKAGE=$($u.UMD_PACKAGE)" >> $env:GITHUB_ENV
+          "UPSTREAM_SHORT=$($u.COMMIT.Substring(0,10))" >> $env:GITHUB_ENV
+          $t = (Get-Content ../patches/triton/UPSTREAM | Where-Object { $_ -match '^COMMIT=' }) -replace '^COMMIT=', ''
+          "TRITON_SHORT=$($t.Substring(0,10))" >> $env:GITHUB_ENV
+      - uses: actions/download-artifact@v4
+        if: needs.triton.result == 'success'
+        with:
+          name: triton-umd
+          path: triton
+      - name: User-mode drivers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest $env:UMD_PACKAGE -OutFile umdpkg.zip
+          Expand-Archive umdpkg.zip -DestinationPath umdpkg
+          New-Item -ItemType Directory -Force umd | Out-Null
+          Get-ChildItem umdpkg -Recurse -File | Where-Object { $_.Name -match '^(neptune_umd.*\.dll|vulkan_virtio.*\.dll|virtio_icd\.json)$' } | Copy-Item -Destination umd
+          $rev = 'v0.6'
+          if (Test-Path triton/neptune_umd_ec.dll) {
+            # Triton from source: the ARM64X forwarder and both views (the WOW64 x86 DLL stays v0.6)
+            Copy-Item triton/neptune_umd.dll, triton/neptune_umd_arm64.dll, triton/neptune_umd_ec.dll umd -Force
+            $rev = "$env:TRITON_SHORT-utm-$($env:GITHUB_SHA.Substring(0,7))"
+          }
+          "UMD_REVISION=$rev" >> $env:GITHUB_ENV
+          Get-ChildItem umd | ForEach-Object { "{0,-26} {1}" -f $_.Name, $_.VersionInfo.ProductVersion }
+      - name: Build with the upstream MSBuild project (stampinf INF, PackOne, inf2cat)
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe`) do set "MSBUILD=%%i"
+          set "VIOGPU_KMD_REVISION=%UPSTREAM_SHORT%-utm-%GITHUB_SHA:~0,7%"
+          set "VIOGPU_UMD_REVISION=%UMD_REVISION%"
+          rem InfVerif / ApiValidator load x86-only helpers that fail on the hosted runner after compile and link
+          "%MSBUILD%" src\viogpu.sln -nologo -maxCpuCount -verbosity:minimal -t:viogpu3d "-p:Configuration=Win11 Release" -p:Platform=ARM64 -p:SkipPackageVerification=true -p:ApiValidator_Enable=false "-p:VIOGPU_UMD_DIR=%CD%\umd" "-flp:LogFile=%CD%\build.log;Verbosity=normal"
+      - name: Sign and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = 'src/Install/Win11/ARM64'
+          if (-not (Test-Path "$pkg/viogpu3d.inf")) { throw 'no packaged viogpu3d.inf (see build-log artifact)' }
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $ver = (Get-ChildItem $kits -Directory | Where-Object Name -like '10.*' | Sort-Object Name | Select-Object -Last 1).Name
+          $env:PATH = "$kits\$ver\x64;$env:PATH"
+          # The repository's fixed test certificate: import VirtIOTestCert.cer once on the guest
+          foreach ($f in "$pkg/viogpu3d.sys", "$pkg/viogpu3d.cat") {
+            signtool sign /fd sha256 /f src/build/VirtIOTestCert.pfx $f
+            if ($LASTEXITCODE) { throw "signtool failed on $f" }
+          }
+          $inf = "$pkg/viogpu3d.inf"
+          Select-String -Path $inf -Pattern '^DriverVer|MSISupported|^;   (viogpu-wddm|mesa)'
+          # dxgkrnl fails AddDevice (0xC0000182, code 31) unless DriverVer equals the UMD file version
+          $dv = ((Select-String -Path $inf -Pattern '^DriverVer').Line -split ',')[-1].Trim()
+          Get-ChildItem $pkg -Filter neptune_umd*.dll | ForEach-Object {
+            "{0,-26} {1}" -f $_.Name, $_.VersionInfo.ProductVersion
+            if ($_.VersionInfo.FileVersion -ne $dv) { throw "$($_.Name) version $($_.VersionInfo.FileVersion) != DriverVer $dv" }
+          }
+          New-Item -ItemType Directory -Force out/viogpu3d | Out-Null
+          Copy-Item "$pkg/*" out/viogpu3d -Recurse
+          Copy-Item src/build/VirtIOTestCert.cer out/
+          # Flip-queue depth switch (read at boot by DriverEntry; 1 is the built-in default)
+          foreach ($n in 1, 2, 3) {
+            $reg = "Windows Registry Editor Version 5.00`r`n`r`n[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\VioGpu3D\Parameters]`r`n`"MaxQueuedFlips`"=dword:0000000$n`r`n"
+            [IO.File]::WriteAllText("out/flip-queue-$n.reg", $reg, [Text.Encoding]::Unicode)
+          }
+          $log = @("viogpu-wddm $env:UPSTREAM_SHORT + patches/viogpu3d:") + (git -C src log --format='  %h %s')
+          if (Test-Path triton/TRITON-PATCHES.txt) { $log += @("Triton (mesa $env:TRITON_SHORT + patches/triton):") + (Get-Content triton/TRITON-PATCHES.txt | ForEach-Object { "  $_" }) }
+          else { $log += "Triton: $env:UMD_PACKAGE" }
+          $log | Out-File -Encoding utf8 out/PATCHES.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viogpu3d-arm64
+          path: out
