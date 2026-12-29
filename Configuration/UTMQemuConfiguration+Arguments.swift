@@ -321,7 +321,7 @@ import Virtualization // for getting network interfaces
                         }
                         "neptune=true"
                     }
-                    if display.hardware.rawValue.hasPrefix("virtio"), let refreshRate = qemu.hostRefreshRate, refreshRate > 0 {
+                    if display.hardware.rawValue.hasPrefix("virtio"), let refreshRate = guestRefreshRate, refreshRate > 0 {
                         "refresh_rate=\(refreshRate * 1000)"
                     }
                     f()
@@ -956,6 +956,13 @@ import Virtualization // for getting network interfaces
         isSam460ex
     }
     
+    /// Refresh rate the virtual display reports to the guest: the host
+    /// screen's.  (A fixed 90/120 Hz override was measured slower in every
+    /// mode and removed.)
+    private var guestRefreshRate: Int? {
+        qemu.hostRefreshRate
+    }
+
     @QEMUArgumentBuilder private func driveArgument(for drive: UTMQemuConfigurationDrive, busInterfaceMap: inout [String: Int], disableBootIndex: Bool = false) -> [QEMUArgument] {
         let isRemovable = drive.imageType == .cd || drive.isExternal
         let isCd = drive.imageType == .cd && drive.interface != .floppy
