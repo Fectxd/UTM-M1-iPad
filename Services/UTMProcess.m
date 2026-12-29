@@ -63,6 +63,20 @@ static void *startProcess(void *args) {
     } else {
         unsetenv("UTM_ELIDE_LOAD");
     }
+    /* UTM fork: experimental scheduling switches (Settings > UTM). */
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"NPTRingInteractive"]) {
+        setenv("NPT_RING_QOS", "interactive", 1);
+    } else {
+        unsetenv("NPT_RING_QOS");
+    }
+    {
+        NSInteger pollUs = [NSUserDefaults.standardUserDefaults integerForKey:@"QEMUHaltPollUs"];
+        if (pollUs > 0) {
+            setenv("UTM_HALT_POLL_US", [NSString stringWithFormat:@"%ld", (long)pollUs].UTF8String, 1);
+        } else {
+            unsetenv("UTM_HALT_POLL_US");
+        }
+    }
     /* UTM fork: native BC textures.  Services/UTMNativeBC.m (iOS targets)
      * installs them when UTM loads and leaves the outcome in the environment;
      * DXMT's winemetal reads UTM_NATIVE_BC_ACTIVE.  Put it in this VM's log. */

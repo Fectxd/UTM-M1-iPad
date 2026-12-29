@@ -1,0 +1,107 @@
+diff --git a/server/render_client.c b/server/render_client.c
+index 65aafd1..b4caf6c 100644
+--- a/server/render_client.c
++++ b/server/render_client.c
+@@ -228,7 +228,11 @@ render_client_dispatch_create_context(struct render_client *client,
+ 
+    ok = render_socket_send_reply_with_fds(&client->socket, &reply, sizeof(reply),
+                                           &remote_fd, 1);
+-   close(remote_fd);
++   /* Keep our copy until the client has received its own (render_client_dispatch).
++    * macOS collects sockets that only a message in flight refers to, and when
++    * another context's sockets close at that moment it can shut down this one:
++    * the client reads EOF and the worker's first reply fails with EINVAL. */
++   client->sent_fd = remote_fd;
+ 
+    return ok;
+ }
+@@ -280,6 +284,14 @@ static const struct render_client_dispatch_entry
+ #undef RENDER_CLIENT_DISPATCH
+    };
+ 
++static void
++render_client_close_sent_fd(struct render_client *client)
++{
++   if (client->sent_fd >= 0)
++      close(client->sent_fd);
++   client->sent_fd = -1;
++}
++
+ bool
+ render_client_dispatch(struct render_client *client)
+ {
+@@ -287,6 +299,8 @@ render_client_dispatch(struct render_client *client)
+    size_t req_size;
+    if (!render_socket_receive_request(&client->socket, &req, sizeof(req), &req_size))
+       return false;
++   /* the client waits for a create reply before its next request */
++   render_client_close_sent_fd(client);
+ 
+    if (req.header.op >= RENDER_CLIENT_OP_COUNT) {
+       render_log("invalid client op %d", req.header.op);
+@@ -317,6 +331,7 @@ render_client_destroy(struct render_client *client)
+       render_client_clear_records(client);
+    }
+ 
++   render_client_close_sent_fd(client);
+    render_socket_fini(&client->socket);
+    free(client);
+ }
+@@ -330,6 +345,7 @@ render_client_create(struct render_server *srv, int client_fd)
+       return NULL;
+ 
+    client->server = srv;
++   client->sent_fd = -1;
+    render_socket_init(&client->socket, client_fd);
+ 
+    list_inithead(&client->context_records);
+diff --git a/server/render_client.h b/server/render_client.h
+index 214ba20..a342016 100644
+--- a/server/render_client.h
++++ b/server/render_client.h
+@@ -15,6 +15,9 @@ struct render_client {
+    uint32_t init_flags;
+ 
+    struct list_head context_records;
++
++   /* the context socket sent with the last create reply, or -1 */
++   int sent_fd;
+ };
+ 
+ struct render_client *
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index 49a7e23..fcb0252 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -527,11 +527,10 @@ npt_async_create_execute(struct npt_context *ctx, struct npt_async_create *job)
+    mtx_lock(&ctx->object_mutex);
+    struct hash_entry *entry =
+       _mesa_hash_table_search(ctx->object_table, &job->guest_id);
+-   /* Every path that removes an id settles it first, so the entry is
+-    * still there and still ours. */
++   /* The guest can release the pipeline, or reuse its id, before
++    * compilation finishes. Only publish to this job's own entry. */
+    struct npt_object *e = entry ? entry->data : NULL;
+-   assert(e && e->pending == job);
+-   if (e) {
++   if (e && e->pending == job) {
+       e->pending = NULL;
+       if (obj) {
+          e->host_ptr = obj;
+@@ -893,13 +892,13 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+    mtx_lock(&ctx->object_mutex);
+    struct hash_entry *entry =
+       _mesa_hash_table_search(ctx->object_table, &guest_id);
+-   struct npt_object *e =
+-      npt_context_settle_locked(ctx, entry ? entry->data : NULL);
++   /* A pending pipeline owns its inputs. The worker will drop the
++    * result if this was the final release. */
++   struct npt_object *e = entry ? entry->data : NULL;
+    if (!e) {
+       mtx_unlock(&ctx->object_mutex);
+       return;
+    }
+-   entry = _mesa_hash_table_search(ctx->object_table, &guest_id);
+    void *obj = e->host_ptr;
+    if (obj && e->regs > 1) {
+       /* A surplus registration: the id stays, with the state keyed by
