@@ -31,3 +31,18 @@ The flat `*.patch` files next to this README (`qemu-10.0.12-utm.patch`,
   that feature's patch.
 - Upstream update: bump the pin, delete `00xx` patches that got merged,
   re-apply the series on the new pin, fix only what fails.
+
+## The app and its Swift packages
+
+The UTM app itself is this repository: `ios-atomic` is upstream UTM
+(v5.0.9-2) plus one commit per feature. The two Swift packages UTM pulls
+are kept the same way, as fork branches pinned in `Package.resolved`:
+
+| Package | Fork branch | Upstream base | Our commits |
+|---|---|---|---|
+| CocoaSpice | Fectxd/CocoaSpice `utm-ios` | utmapp/CocoaSpice `e239fab` | direct scanout present; display upscalers |
+| QEMUKit | Fectxd/QEMUKit `main` | utmapp/QEMUKit `0a62428` | qmpExecute for raw QMP commands |
+
+To take an upstream update, rebase the branch onto the new upstream commit
+(one feature per commit), then update the revision in `Package.resolved`.
+The histories before this layout are kept as `archive/*-2026-12-29` tags.
