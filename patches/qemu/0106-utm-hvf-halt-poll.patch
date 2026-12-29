@@ -2,14 +2,18 @@ Subject: hvf: poll for a kick before sleeping in WFI (UTM_HALT_POLL_US)
 
 UTM fork; idea from SteamAC's guest idle polling.  hvf_wait_for_ipi polls
 cpu->thread_kicked without the BQL for UTM_HALT_POLL_US microseconds
-(Settings > UTM > Halt Polling: 0/50/100/200, default 0) before
+(Settings > UTM > vCPU Idle Polling: 0/50/100/200, default 0) before
 sleeping, cutting wake-up latency for chatty guests at some CPU cost.
 
-Added in d02e868 (2026-12-29), off by default; not yet built or measured.
+Added in d02e868 (2026-12-29), off by default.  Rebased 2026-12-29 onto
+UTM's hvf_wait_for_ipi (re-check + 10 ms cap); the poll is bounded by the
+sleep it precedes, including that cap.  Not yet measured.
 
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+index f382912..ff85ae7 100644
 --- a/target/arm/hvf/hvf.c
 +++ b/target/arm/hvf/hvf.c
-@@ -30,6 +30,7 @@
+@@ -33,6 +33,7 @@
  #include "hw/boards.h"
  #include "hw/irq.h"
  #include "qemu/main-loop.h"
@@ -17,7 +21,7 @@ Added in d02e868 (2026-12-29), off by default; not yet built or measured.
  #include "system/cpus.h"
  #include "arm-powerctl.h"
  #include "target/arm/cpu.h"
-@@ -1965,6 +1966,25 @@
+@@ -2402,6 +2403,25 @@ static uint64_t hvf_vtimer_val(void)
      return hvf_vtimer_val_raw();
  }
  
@@ -43,17 +47,16 @@ Added in d02e868 (2026-12-29), off by default; not yet built or measured.
  static void hvf_wait_for_ipi(CPUState *cpu, struct timespec *ts)
  {
      /*
-@@ -1973,6 +1993,23 @@
-      */
-     qatomic_set_mb(&cpu->thread_kicked, false);
+@@ -2425,6 +2445,22 @@ static void hvf_wait_for_ipi(CPUState *cpu, struct timespec *ts)
+         return;
+     }
      bql_unlock();
 +    int64_t poll_ns = utm_halt_poll_ns();
 +    if (poll_ns) {
-+        if (ts) {
-+            int64_t sleep_ns = ts->tv_sec * NANOSECONDS_PER_SECOND + ts->tv_nsec;
-+            if (sleep_ns < poll_ns) {
-+                poll_ns = sleep_ns;
-+            }
++        const struct timespec *limit = ts ? ts : &bounded;
++        int64_t sleep_ns = limit->tv_sec * NANOSECONDS_PER_SECOND + limit->tv_nsec;
++        if (sleep_ns < poll_ns) {
++            poll_ns = sleep_ns;
 +        }
 +        int64_t end = get_clock() + poll_ns;
 +        do {
@@ -64,6 +67,6 @@ Added in d02e868 (2026-12-29), off by default; not yet built or measured.
 +            asm volatile("yield");
 +        } while (get_clock() < end);
 +    }
-     pselect(0, 0, 0, 0, ts, &cpu->accel->unblock_ipi_mask);
+     pselect(0, 0, 0, 0, ts ? ts : &bounded, &cpu->accel->unblock_ipi_mask);
      bql_lock();
  }
