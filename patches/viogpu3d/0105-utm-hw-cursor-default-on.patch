@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:40:01 +0800
+Subject: [PATCH 14/14] viogpu3d: enable the hardware cursor by default
+
+UTM fork.  With the software pointer, DWM recomposes the desktop for
+every pointer move, through the slow composition path of a virtual GPU.
+The host cursor (upstream PR #31, borrowed as 0005-0009) moves the pointer
+without a composition.  Set HWCursor = 1 in the INF; to opt out, set the
+HWCursor DWORD under the adapter's driver key to 0 and reboot.
+
+Status: not yet tested on the iPad.
+---
+ viogpu3d/viogpu3d.inx | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/viogpu3d/viogpu3d.inx b/viogpu3d/viogpu3d.inx
+index 0721481..96e3004 100644
+--- a/viogpu3d/viogpu3d.inx
++++ b/viogpu3d/viogpu3d.inx
+@@ -100,7 +100,7 @@ HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\IoLogMsg.dll"
+ HKR,,TypesSupported,%REG_DWORD%,7
+ 
+ [VioGpu3D_DeviceSettings]
+-HKR,, HWCursor,                    %REG_DWORD%, 0
++HKR,, HWCursor,                    %REG_DWORD%, 1
+ HKR,, FlexResolution,              %REG_DWORD%, 1
+ HKR,, UsePhysicalMemory,           %REG_DWORD%, 0
+ ; The D3D9 slot is "<>" (dxgkrnl's no-driver token): Windows then serves
+-- 
+2.47.3
+

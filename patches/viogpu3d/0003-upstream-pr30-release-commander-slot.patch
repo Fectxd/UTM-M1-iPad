@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: HariBote1110 <86110351+HariBote1110@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 18:20:36 +0900
-Subject: [PATCH 3/7] viogpu3d: release commander slot before parking
+Subject: [PATCH 03/14] viogpu3d: release commander slot before parking
  PRESENT_WAIT and flush on reset
 
 Fix head-of-line deadlocks and stranded present-wait tokens on the KMD-authored Flags.Flip / VIOGPU_PRESENT_GATE_HINT PRESENT_WAIT paths during reset, preemption, and device stop:
@@ -313,3 +313,6 @@ index 5064ea2..c1be04b 100644
  
      // Outstanding async submissions where `this` is the complete_ctx.
      // Tracked so the dtor can assert no callback is still pending.
+-- 
+2.47.3
+

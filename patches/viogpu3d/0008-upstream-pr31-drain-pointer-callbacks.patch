@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: cmiami <187037955+cmiami@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 21:19:08 -0500
+Subject: [PATCH 08/14] viogpu3d: drain pointer callbacks before disabling
+ queue interrupts
+
+Take the cursor mutex before clearing HardwareInit so a pending shape upload can receive its fence while both queues are live. Recheck DriverStarted under the mutex to keep late callbacks from recreating a cursor after StopDevice.
+
+[Fectxd: applied by hand on top of PR #30 (0004): the StopDevice
+reordering is dropped (0004 already clears DriverStarted first); the
+cursor-lock bracket wraps 0004's VioGpuAdapterClose.]
+---
+ viogpu3d/cursor.h           |  4 ++--
+ viogpu3d/viogpu_adapter.cpp | 15 ++++++++++++++-
+ viogpu3d/viogpu_adapter.h   |  2 --
+ 3 files changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/viogpu3d/cursor.h b/viogpu3d/cursor.h
+index e3c6cb5..f5727ab 100644
+--- a/viogpu3d/cursor.h
++++ b/viogpu3d/cursor.h
+@@ -1,7 +1,7 @@
+ #pragma once
+ 
+-// MOVE_CURSOR only changes the position. Use UPDATE_CURSOR with resource
+-// zero to hide, and rebind the image on the first visible position.
++// Some hosts ignore resource_id on MOVE_CURSOR. Use UPDATE_CURSOR to
++// hide and rebind so visibility works on both kinds of host.
+ // Commit visibility only after the command has entered the virtqueue.
+ class CursorBinding
+ {
+diff --git a/viogpu3d/viogpu_adapter.cpp b/viogpu3d/viogpu_adapter.cpp
+index 9f78c1a..322ef2a 100644
+--- a/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu3d/viogpu_adapter.cpp
+@@ -439,7 +439,6 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
+     m_Stopping = 0;
+     RtlZeroMemory(&m_DxgkInterface, sizeof(m_DxgkInterface));
+     RtlZeroMemory(&m_DeviceInfo, sizeof(m_DeviceInfo));
+-    RtlZeroMemory(&m_PointerShape, sizeof(m_PointerShape));
+     m_pCursorBuf = NULL;
+     ExInitializeFastMutex(&m_CursorLock);
+     m_CursorShapeValid = FALSE;
+@@ -2067,6 +2066,11 @@ NTSTATUS VioGpuAdapter::SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSet
+ 
+     NTSTATUS status = STATUS_SUCCESS;
+     ExAcquireFastMutex(&m_CursorLock);
++    if (!IsDriverActive())
++    {
++        ExReleaseFastMutex(&m_CursorLock);
++        return STATUS_UNSUCCESSFUL;
++    }
+     if (!ConvertPointerShape(pSetPointerShape))
+     {
+         DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s unsupported pointer shape\n", __FUNCTION__));
+@@ -2118,6 +2122,11 @@ NTSTATUS VioGpuAdapter::SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION
+ 
+     NTSTATUS status = STATUS_SUCCESS;
+     ExAcquireFastMutex(&m_CursorLock);
++    if (!IsDriverActive())
++    {
++        ExReleaseFastMutex(&m_CursorLock);
++        return STATUS_SUCCESS;
++    }
+     // Record what Windows asked for even without a shape yet, so the upload
+     // of the first shape places and shows it.  X and Y are meaningless while
+     // the pointer is invisible; keep the last visible position.
+@@ -3546,6 +3555,9 @@ void VioGpuAdapter::VioGpuAdapterClose()
+ 
+     if (IsHardwareInit())
+     {
++        // Drain any upload while the host can still signal its fence.
++        // Once HardwareInit is clear, pointer callbacks only cache state.
++        ExAcquireFastMutex(&m_CursorLock);
+         // The ISR samples IsHardwareInit() and then dereferences
+         // ctrlQueue / m_CursorQueue / m_VioDev. Flip the flag and
+         // disable interrupts under DxgkCb-synchronisation so the
+@@ -3562,6 +3574,7 @@ void VioGpuAdapter::VioGpuAdapterClose()
+                 return TRUE;
+             },
+             this, 0, &syncRet);
++        ExReleaseFastMutex(&m_CursorLock);
+         virtio_device_reset(&m_VioDev);
+         KeFlushQueuedDpcs();
+         virtio_delete_queues(&m_VioDev);
+diff --git a/viogpu3d/viogpu_adapter.h b/viogpu3d/viogpu_adapter.h
+index c50cb1c..9b2aab7 100644
+--- a/viogpu3d/viogpu_adapter.h
++++ b/viogpu3d/viogpu_adapter.h
+@@ -124,8 +124,6 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     DRIVER_STATUS_FLAG m_Flags;
+     volatile LONG m_Stopping = 0;
+ 
+-    DXGKARG_SETPOINTERSHAPE m_PointerShape;
+-
+     VirtIODevice m_VioDev;
+     CPciResources m_PciResources;
+ 
+-- 
+2.47.3
+

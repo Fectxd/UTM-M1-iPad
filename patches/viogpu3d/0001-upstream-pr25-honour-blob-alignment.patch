@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Rohit Yadav <95203+yadvr@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 21:07:05 +0530
-Subject: [PATCH 1/7] viogpu3d: honour VIRTIO_GPU_F_BLOB_ALIGNMENT
+Subject: [PATCH 01/14] viogpu3d: honour VIRTIO_GPU_F_BLOB_ALIGNMENT
 
 VIRTIO 1.4 adds VIRTIO_GPU_F_BLOB_ALIGNMENT (feature bit 5) for hosts
 that can map blobs into the host-visible region only at a coarser
@@ -311,3 +311,6 @@ index 28fe698..c1defe8 100644
          m_pAllocation->m_Blob.Created = ok;
      }
  
+-- 
+2.47.3
+

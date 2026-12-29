@@ -190,6 +190,8 @@ jobs:
             $reg = "Windows Registry Editor Version 5.00`r`n`r`n[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\VioGpu3D\Parameters]`r`n`"MaxQueuedFlips`"=dword:0000000$n`r`n"
             [IO.File]::WriteAllText("out/flip-queue-$n.reg", $reg, [Text.Encoding]::Unicode)
           }
+          $reg = "Windows Registry Editor Version 5.00`r`n`r`n[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\VioGpu3D\Parameters]`r`n`"FlipOnArrival`"=dword:00000000`r`n"
+          [IO.File]::WriteAllText("out/flip-on-arrival-off.reg", $reg, [Text.Encoding]::Unicode)
           $log = @("viogpu-wddm $env:UPSTREAM_SHORT + patches/viogpu3d:") + (git -C src log --format='  %h %s')
           if (Test-Path triton/TRITON-PATCHES.txt) { $log += @("Triton (mesa $env:TRITON_SHORT + patches/triton):") + (Get-Content triton/TRITON-PATCHES.txt | ForEach-Object { "  $_" }) }
           else { $log += "Triton: $env:UMD_PACKAGE" }

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: osy <osy@turing.llc>
 Date: Tue, 17 Nov 2026 22:58:36 -0800
-Subject: [PATCH 2/7] viogpu3d: use MSI-X instead of the INTx line
+Subject: [PATCH 02/14] viogpu3d: use MSI-X instead of the INTx line
 
 The INF has asked for line-based interrupts since the driver was added
 (MSISupported 0), so the adapter got one level-sensitive INTx line.
@@ -53,3 +53,6 @@ index 661cbd7..0721481 100644
  HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 4
  ;HKR, "Interrupt Management\Affinity Policy",, 0x00000010
  ;HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 5
+-- 
+2.47.3
+

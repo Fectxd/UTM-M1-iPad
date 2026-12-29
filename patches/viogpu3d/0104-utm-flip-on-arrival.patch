@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:40:01 +0800
+Subject: [PATCH 13/14] viogpu3d: complete a flip's vsync on arrival
+ (FlipOnArrival)
+
+UTM fork, after SteamAC's "VRR flips complete on arrival" (fxgl/steamac
+#157, Linux guests).  The vsync interrupt comes from a timer on a fixed
+schedule; a flip whose render retires is scanned out at once, but
+dxgkrnl learns that it completed only at the next tick.  A DWM
+composition that takes 17-24 ms at 60 Hz therefore completes at 33 ms,
+and windowed applications pace on DWM.
+
+When a flip has just been scanned out and a whole refresh period has
+passed since the last vsync, report the vsync now and restart the
+schedule from here, like an adaptive-sync display at its maximum rate.
+Vsyncs stay at least one period apart and only a scanned-out frame
+triggers one, so dxgkrnl never sees them at the fence-completion rate.
+Non-FIFO mode (MaxQueuedFlips=1, the default) only.
+
+Parameters\FlipOnArrival (DWORD, default 1; 0 restores the fixed
+schedule).  m_flipOnArrivalVsyncs counts the early vsyncs.
+
+Status: written 2026-12-30; not yet built or measured.
+---
+ viogpu3d/driver.cpp       | 17 +++++++++++++++--
+ viogpu3d/viogpu_vidpn.cpp | 27 ++++++++++++++++++++++++++-
+ viogpu3d/viogpu_vidpn.h   |  5 +++++
+ 3 files changed, 46 insertions(+), 3 deletions(-)
+
+diff --git a/viogpu3d/driver.cpp b/viogpu3d/driver.cpp
+index 06ff263..e91bc91 100644
+--- a/viogpu3d/driver.cpp
++++ b/viogpu3d/driver.cpp
+@@ -49,6 +49,10 @@ int nDebugLevel;
+ // had run with 2 showed purple garbage on redraw after a fullscreen
+ // independent-flip app exited.
+ ULONG g_VioGpuMaxQueuedFlips = 1;
++// Parameters\FlipOnArrival (default 1): report a flip's vsync as soon as it
++// is scanned out when a refresh period has passed since the last vsync,
++// instead of at the next tick of the fixed schedule (see FlipThread).
++ULONG g_VioGpuFlipOnArrival = 1;
+ int virtioDebugLevel;
+ int bDebugPrint;
+ int bBreakAlways;
+@@ -116,8 +120,9 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
+     RtlCopyMemory((PUCHAR)path + pRegistryPath->Length, paramsSuffix, sizeof(paramsSuffix));
+ 
+     ULONG maxQueuedFlips = g_VioGpuMaxQueuedFlips;
++    ULONG flipOnArrival = g_VioGpuFlipOnArrival;
+ 
+-    RTL_QUERY_REGISTRY_TABLE query[3];
++    RTL_QUERY_REGISTRY_TABLE query[4];
+     RtlZeroMemory(query, sizeof(query));
+     // DbgPrint verbosity (TRACE_LEVEL_*).  Absent or 0 keeps the
+     // compiled-in level, which is silent unless DBG_VERBOSE was defined --
+@@ -134,6 +139,12 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
+     query[1].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+     query[1].DefaultData = &g_VioGpuMaxQueuedFlips;
+     query[1].DefaultLength = sizeof(g_VioGpuMaxQueuedFlips);
++    query[2].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
++    query[2].Name = (PWSTR)L"FlipOnArrival";
++    query[2].EntryContext = &flipOnArrival;
++    query[2].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
++    query[2].DefaultData = &g_VioGpuFlipOnArrival;
++    query[2].DefaultLength = sizeof(g_VioGpuFlipOnArrival);
+ 
+     NTSTATUS status = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, path, query, NULL, NULL);
+     ExFreePoolWithTag(path, VIOGPU3D_REGPATH_TAG);
+@@ -151,7 +162,9 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
+     {
+         g_VioGpuMaxQueuedFlips = maxQueuedFlips;
+     }
+-    DbgPrint(TRACE_LEVEL_WARNING, ("%s MaxQueuedFlipOnVSync=%u\n", __FUNCTION__, g_VioGpuMaxQueuedFlips));
++    g_VioGpuFlipOnArrival = flipOnArrival ? 1 : 0;
++    DbgPrint(TRACE_LEVEL_WARNING, ("%s MaxQueuedFlipOnVSync=%u FlipOnArrival=%u\n", __FUNCTION__,
++                                   g_VioGpuMaxQueuedFlips, g_VioGpuFlipOnArrival));
+ }
+ 
+ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath)
+diff --git a/viogpu3d/viogpu_vidpn.cpp b/viogpu3d/viogpu_vidpn.cpp
+index 21e4611..49c0c82 100644
+--- a/viogpu3d/viogpu_vidpn.cpp
++++ b/viogpu3d/viogpu_vidpn.cpp
+@@ -6,6 +6,7 @@
+ #include "trace.h"
+ 
+ extern ULONG g_VioGpuMaxQueuedFlips; // driver.cpp
++extern ULONG g_VioGpuFlipOnArrival;  // driver.cpp
+ static inline BOOLEAN VioGpuFifoFlips() { return g_VioGpuMaxQueuedFlips > 1; }
+ 
+ static const LONGLONG kVsyncPeriodFallback100ns = 166666LL; // 60 Hz
+@@ -2869,13 +2870,37 @@ void VioGpuVidPN::FlipThread(void *ctx)
+             // First thing on the tick, so the work below does not move the
+             // next slot.
+             vidpn->ArmVsyncTimer(FALSE);
++            vidpn->m_lastVsync = KeQueryInterruptTime();
+             vidpn->Flip();
+         }
+         else if (!VioGpuFifoFlips())
+         {
+             // FIFO mode promotes on the vsync tick only, so each vsync
+             // retires exactly one latched flip.
+-            vidpn->TryPromoteFlip();
++            if (vidpn->TryPromoteFlip() && g_VioGpuFlipOnArrival)
++            {
++                // UTM fork (flip on arrival, like an adaptive-sync display at
++                // its maximum rate): the frame is on screen now.  If a whole
++                // refresh period has passed since the last vsync, report it
++                // now and restart the cadence from here instead of holding
++                // the completion until the next slot of the fixed schedule
++                // -- a composition that took 17-24 ms at 60 Hz otherwise
++                // completes at 33 ms.  Vsyncs stay at least one period apart,
++                // and only a frame that was actually scanned out triggers
++                // one, so dxgkrnl never sees them at the fence-completion
++                // rate.
++                const ULONGLONG now = KeQueryInterruptTime();
++                if (now - vidpn->m_lastVsync >= (ULONGLONG)vidpn->m_vsyncTimerPeriod100ns)
++                {
++                    vidpn->ArmVsyncTimer(TRUE);
++                    // a tick that fired before the restart must not follow
++                    // this vsync closer than a period
++                    KeClearEvent(&vidpn->m_vsyncEvent);
++                    vidpn->m_lastVsync = now;
++                    InterlockedIncrement(&vidpn->m_flipOnArrivalVsyncs);
++                    vidpn->Flip();
++                }
++            }
+         }
+     }
+ 
+diff --git a/viogpu3d/viogpu_vidpn.h b/viogpu3d/viogpu_vidpn.h
+index 83ee357..6c46816 100644
+--- a/viogpu3d/viogpu_vidpn.h
++++ b/viogpu3d/viogpu_vidpn.h
+@@ -335,6 +335,11 @@ class VioGpuVidPN
+     ULONGLONG m_nextVsyncDue = 0;
+     void ArmVsyncTimer(BOOLEAN restart);
+ 
++    // Interrupt time of the last reported vsync, and how many vsyncs were
++    // reported on arrival of a flip (FlipOnArrival) rather than by the timer.
++    ULONGLONG m_lastVsync = 0;
++    volatile LONG m_flipOnArrivalVsyncs = 0;
++
+     // Diagnostics for the bounded fallback: a flip promoted without its token
+     // means a completion was lost.  Must stay zero in healthy operation.
+     volatile LONG m_flipTokenTimeouts = 0;
+-- 
+2.47.3
+

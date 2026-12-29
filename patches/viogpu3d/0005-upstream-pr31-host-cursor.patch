@@ -1,0 +1,720 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Mon, 16 Nov 2026 17:11:01 -0800
+Subject: [PATCH 05/14] viogpu3d: draw the pointer with the host cursor when
+ HWCursor is set
+
+viogpu3d never offered Windows a hardware pointer: the pointer caps were
+commented out and DxgkDdiSetPointerShape returned STATUS_NOT_IMPLEMENTED,
+so HWCursor=1 did nothing.  Windows drew the pointer into the frame, and on
+the host the pointer trailed the mouse by a frame or more.
+
+Port viogpudo's pointer to the cursor virtqueue.  The shape is converted
+into a 64x64 B8G8R8A8 resource (a fresh res_id, backed by its own segment),
+uploaded with TRANSFER_TO_HOST_2D, and shown with UPDATE_CURSOR; positions
+go out as MOVE_CURSOR.  The caps (Color and MaskedColor, 64x64) are claimed
+only when HWCursor is set, and its INF default stays 0.
+
+Where this differs from viogpudo:
+- The two virtqueues are not ordered against each other, so UPDATE_CURSOR
+  waits for the transfer's response (new CtrlQueue::TransferToHost2DSync,
+  100 ms at most).  Otherwise the host can read the resource before the
+  upload lands and show the previous shape.
+- The whole 64x64 image is cleared and transferred, so a smaller shape
+  does not keep pixels from a larger one.
+- MaskedColor shapes are converted (viogpudo claims the cap and then
+  rejects them).  XOR pixels, which an ARGB cursor cannot draw, become white
+  with a black outline, as in QEMU's own monochrome conversion.
+- An invisible pointer is hidden (MOVE_CURSOR with no resource), not moved
+  to 0,0.  Negative positions are passed through, because a hot spot at the
+  left or top edge puts the image's corner off screen.
+- On D3 the reset destroys the host resource, so it is dropped and rebuilt
+  from the kept image at the next pointer update.  StopDevice (and so the
+  handoff to the basic display driver) hides the cursor and frees the
+  resource.  A failed shape hides the host cursor so it does not sit next
+  to Windows' software pointer.
+
+CrsrQueue::QueueCursor now frees the buffer and reports the failure when the
+16-entry ring is full; before, the buffer leaked and the caller saw success.
+
+Assisted-by: Claude:claude-opus-5-5
+
+[Fectxd: adapted to PR #30 (0004): StopDevice no longer clears
+DriverStarted here (0004 does it first); HWClose keeps 0004's
+m_GpuBuf.Close() before the cursor teardown.]
+---
+ common/viogpu_queue.cpp     |  92 +++++++++
+ common/viogpu_queue.h       |   9 +
+ viogpu3d/driver.cpp         |  11 +-
+ viogpu3d/viogpu_adapter.cpp | 384 +++++++++++++++++++++++++++++++++++-
+ viogpu3d/viogpu_adapter.h   |  28 +++
+ 5 files changed, 508 insertions(+), 16 deletions(-)
+
+diff --git a/common/viogpu_queue.cpp b/common/viogpu_queue.cpp
+index ccc9bed..96699c3 100644
+--- a/common/viogpu_queue.cpp
++++ b/common/viogpu_queue.cpp
+@@ -843,6 +843,90 @@ void CtrlQueue::TransferToHost2D(UINT res_id, ULONG offset, UINT width, UINT hei
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+ }
+ 
++// TRANSFER_TO_HOST_2D, then wait for the host's response.  The host answers a
++// command without VIRTIO_GPU_FLAG_FENCE once it has processed it, and the
++// control queue is FIFO, so success also proves that every earlier control
++// command (the resource's CREATE_2D and ATTACH_BACKING) was processed.  This
++// is what a command on ANOTHER virtqueue that reads the resource has to wait
++// for: the cursor queue is not ordered against the control queue, and an
++// UPDATE_CURSOR that overtakes the transfer shows the previous contents.
++BOOLEAN CtrlQueue::TransferToHost2DSync(UINT res_id,
++                                        ULONG offset,
++                                        UINT width,
++                                        UINT height,
++                                        UINT x,
++                                        UINT y,
++                                        ULONG timeoutMs)
++{
++    PAGED_CODE();
++
++    DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s res_id=%u\n", __FUNCTION__, res_id));
++
++    PGPU_RES_TRANSF_TO_HOST_2D cmd;
++    PGPU_VBUFFER vbuf;
++    cmd = (PGPU_RES_TRANSF_TO_HOST_2D)AllocCmd(&vbuf, sizeof(*cmd));
++    if (!cmd)
++    {
++        return FALSE;
++    }
++    RtlZeroMemory(cmd, sizeof(*cmd));
++
++    cmd->hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
++    cmd->resource_id = res_id;
++    cmd->offset = offset;
++    cmd->r.width = width;
++    cmd->r.height = height;
++    cmd->r.x = x;
++    cmd->r.y = y;
++
++    PVIOGPU_WAIT_CTX waitCtx = VioGpuAllocWaitCtx();
++    if (!waitCtx)
++    {
++        ReleaseBuffer(vbuf);
++        return FALSE;
++    }
++    waitCtx->vbuf = vbuf;
++    InterlockedIncrement(&waitCtx->refCount);
++    vbuf->complete_cb = VioGpuWaitCtxCompleteCB;
++    vbuf->complete_ctx = waitCtx;
++    vbuf->auto_release = false;
++
++    if (QueueBuffer(vbuf) == (UINT)-1)
++    {
++        // Never reached the host; the callback already fired.
++        VioGpuWaitCtxFinish(waitCtx, vbuf, this, STATUS_UNSUCCESSFUL);
++        ReleaseBuffer(vbuf);
++        return FALSE;
++    }
++
++    LARGE_INTEGER timeout = {0};
++    timeout.QuadPart = Int32x32To64(timeoutMs, -10000);
++    NTSTATUS status = KeWaitForSingleObject(&waitCtx->event, Executive, KernelMode, FALSE, &timeout);
++    if (status == STATUS_TIMEOUT)
++    {
++        DbgPrint(TRACE_LEVEL_ERROR,
++                 ("---> %s timed out after %u ms res_id=%u\n", __FUNCTION__, timeoutMs, res_id));
++        VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
++        return FALSE;
++    }
++    VioGpuWaitCtxFinish(waitCtx, vbuf, this, status);
++
++    PGPU_CTRL_HDR resp = (PGPU_CTRL_HDR)vbuf->resp_buf;
++    bool error = resp == NULL || resp->type >= VIRTIO_GPU_RESP_ERR_UNSPEC;
++    if (error)
++    {
++        DbgPrint(TRACE_LEVEL_ERROR,
++                 ("---> %s host rejected the transfer res_id=%u resp=0x%x\n",
++                  __FUNCTION__,
++                  res_id,
++                  resp ? resp->type : 0));
++    }
++    ReleaseBuffer(vbuf);
++
++    DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
++    return !error;
++}
++
+ void CtrlQueue::TransferToHost3D(UINT res_id, GPU_BOX *box)
+ {
+     PAGED_CODE();
+@@ -2236,6 +2320,14 @@ UINT CrsrQueue::QueueCursor(PGPU_VBUFFER buf)
+     Kick();
+     Unlock(SavedIrql);
+ 
++    if ((int)ret < 0)
++    {
++        // Ring full or queue closed: the DPC will never dequeue this buffer,
++        // so free it here instead of leaking it, and report the failure.
++        ReleaseBuffer(buf);
++        res = (UINT)-1;
++    }
++
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s vbuf = %p outcnt = %d, ret = %d\n", __FUNCTION__, buf, outcnt, ret));
+     return res;
+ }
+diff --git a/common/viogpu_queue.h b/common/viogpu_queue.h
+index 380c84c..d1e1623 100644
+--- a/common/viogpu_queue.h
++++ b/common/viogpu_queue.h
+@@ -334,6 +334,15 @@ class CtrlQueue : public VioGpuQueue
+ 		ResFlush(res_id, rect.width, rect.height, rect.x, rect.y);
+ 	}
+     void TransferToHost2D(UINT res_id, ULONG offset, UINT width, UINT height, UINT x, UINT y);
++    // TransferToHost2D that waits up to timeoutMs for the host to process it.
++    // FALSE on timeout, a host error, or a command that never reached the host.
++    BOOLEAN TransferToHost2DSync(UINT res_id,
++                                 ULONG offset,
++                                 UINT width,
++                                 UINT height,
++                                 UINT x,
++                                 UINT y,
++                                 ULONG timeoutMs);
+     void TransferToHost3D(UINT res_id, GPU_BOX *box);
+ 
+     void AttachBacking(UINT res_id, PGPU_MEM_ENTRY ents, UINT nents);
+diff --git a/viogpu3d/driver.cpp b/viogpu3d/driver.cpp
+index 6057bae..1880003 100644
+--- a/viogpu3d/driver.cpp
++++ b/viogpu3d/driver.cpp
+@@ -475,7 +475,6 @@ APIENTRY
+ VioGpu3DSetPointerPosition(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition)
+ {
+     PAGED_CODE();
+-    UNREFERENCED_PARAMETER(pSetPointerPosition);
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+ 
+     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
+@@ -487,12 +486,7 @@ VioGpu3DSetPointerPosition(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SETPOI
+         VioGpuDbgBreak();
+         return STATUS_UNSUCCESSFUL;
+     }
+-    // Positioning alone never draws anything (no shape is ever programmed --
+-    // see the zeroed PointerCaps in QueryAdapterInfo), and the DDI is
+-    // documented to return STATUS_SUCCESS while making no state changes.
+-    // DxgkDdiSetPointerShape deliberately keeps returning an error instead:
+-    // success there would claim a hardware pointer had been drawn.
+-    return STATUS_SUCCESS;
++    return pAdapter->SetPointerPosition(pSetPointerPosition);
+ }
+ 
+ NTSTATUS
+@@ -500,7 +494,6 @@ APIENTRY
+ VioGpu3DSetPointerShape(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape)
+ {
+     PAGED_CODE();
+-    UNREFERENCED_PARAMETER(pSetPointerShape);
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+ 
+     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
+@@ -512,7 +505,7 @@ VioGpu3DSetPointerShape(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SETPOINTE
+                  ("<---> %s VioGpu (%p) is being called when not active!\n", __FUNCTION__, pAdapter));
+         return STATUS_UNSUCCESSFUL;
+     }
+-    return STATUS_NOT_IMPLEMENTED;
++    return pAdapter->SetPointerShape(pSetPointerShape);
+ }
+ 
+ NTSTATUS
+diff --git a/viogpu3d/viogpu_adapter.cpp b/viogpu3d/viogpu_adapter.cpp
+index bcd5e30..c1b1436 100644
+--- a/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu3d/viogpu_adapter.cpp
+@@ -440,6 +440,14 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
+     RtlZeroMemory(&m_DxgkInterface, sizeof(m_DxgkInterface));
+     RtlZeroMemory(&m_DeviceInfo, sizeof(m_DeviceInfo));
+     RtlZeroMemory(&m_PointerShape, sizeof(m_PointerShape));
++    m_pCursorBuf = NULL;
++    ExInitializeFastMutex(&m_CursorLock);
++    m_CursorShapeValid = FALSE;
++    m_CursorHotX = 0;
++    m_CursorHotY = 0;
++    m_CursorVisible = FALSE;
++    m_CursorX = 0;
++    m_CursorY = 0;
+     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
+ 
+     RtlZeroMemory(&m_VioDev, sizeof(m_VioDev));
+@@ -725,6 +733,11 @@ NTSTATUS VioGpuAdapter::StopDevice(VOID)
+     GateFlushAll();
+     commander.DrainQueues();
+ 
++    // The pointer belongs to whoever owns the display next (the basic display
++    // driver after StopDeviceAndReleasePostDisplayOwnership): take the host
++    // cursor down so it does not linger over that driver's software pointer.
++    DestroyCursor(TRUE, TRUE);
++
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -1107,13 +1120,18 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+                 // it is not a statement about the PCI class of the device.
+                 pDriverCaps->SupportNonVGA = TRUE;
+ 
+-                // Disable pointer on viogpu3d for now
+-                // if (IsPointerEnabled()) {
+-                //    pDriverCaps->MaxPointerWidth = POINTER_SIZE;
+-                //    pDriverCaps->MaxPointerHeight = POINTER_SIZE;
+-                //    pDriverCaps->PointerCaps.Value = 0;
+-                //    pDriverCaps->PointerCaps.Color = 1;
+-                //}
++                // Hardware pointer through the cursor virtqueue, opt-in via
++                // the HWCursor registry value (see SetPointerShape).  Only the
++                // formats ConvertPointerShape handles are claimed; Windows
++                // draws any other pointer (monochrome) in software.
++                if (IsPointerEnabled())
++                {
++                    pDriverCaps->MaxPointerWidth = POINTER_SIZE;
++                    pDriverCaps->MaxPointerHeight = POINTER_SIZE;
++                    pDriverCaps->PointerCaps.Value = 0;
++                    pDriverCaps->PointerCaps.Color = 1;
++                    pDriverCaps->PointerCaps.MaskedColor = 1;
++                }
+ 
+                 // Surely this is enough...
+                 // pDriverCaps->NumberOfSwizzlingRanges = 1024;
+@@ -1878,6 +1896,342 @@ NTSTATUS VioGpuAdapter::StopDeviceAndReleasePostDisplayOwnership(_In_ D3DDDI_VID
+     return StopDevice();
+ }
+ 
++// ---- hardware pointer (HWCursor) -------------------------------------------
++//
++// The pointer is a 64x64 B8G8R8A8 2D resource backed by m_CursorSegment and
++// shown with UPDATE_CURSOR / MOVE_CURSOR on the cursor virtqueue, which the
++// host processes as soon as it is kicked.  VirtIO GPU defines no ordering
++// between that queue and the control queue the shape is uploaded on, so
++// UploadCursor waits for the TRANSFER_TO_HOST_2D response before it queues
++// UPDATE_CURSOR -- otherwise the host reads the resource before the transfer
++// lands and shows the previous shape (or nothing, on first use).
++//
++// Both DDIs run at PASSIVE_LEVEL and dxgkrnl never runs them concurrently;
++// m_CursorLock is for the teardown paths.  Only SetPointerShape (and the first
++// visible SetPointerPosition after a reset) waits, and only for that one
++// transfer, bounded by VIOGPU_CURSOR_UPLOAD_TIMEOUT_MS.
++
++// Long enough for a host that is busy with 3D work on the control queue, short
++// enough that a wedged host costs one stalled pointer update, not a hang.
++#define VIOGPU_CURSOR_UPLOAD_TIMEOUT_MS 100
++
++// Placeholder for a screen-inverting (XOR) pixel during conversion; never a
++// final value (converted pixels are either fully opaque or 0).
++#define VIOGPU_CURSOR_INVERTED 0x80000000UL
++
++BOOLEAN VioGpuAdapter::ConvertPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape)
++{
++    PAGED_CODE();
++
++    UINT width = pSetPointerShape->Width;
++    UINT height = pSetPointerShape->Height;
++    PULONG dst = (PULONG)m_CursorSegment.GetVirtualAddress();
++
++    if (dst == NULL || pSetPointerShape->pPixels == NULL || width == 0 || height == 0 || width > POINTER_SIZE ||
++        height > POINTER_SIZE || pSetPointerShape->Pitch < width * 4)
++    {
++        return FALSE;
++    }
++    if (!pSetPointerShape->Flags.Color && !pSetPointerShape->Flags.MaskedColor)
++    {
++        // Monochrome is not claimed in the caps.
++        return FALSE;
++    }
++
++    // The whole 64x64 image is transferred, so clear what a smaller shape
++    // does not cover.
++    RtlZeroMemory(dst, POINTER_SIZE * POINTER_SIZE * 4);
++
++    BOOLEAN inverted = FALSE;
++    for (UINT y = 0; y < height; y++)
++    {
++        CONST ULONG *src = (CONST ULONG *)((CONST BYTE *)pSetPointerShape->pPixels + (SIZE_T)y * pSetPointerShape->Pitch);
++        PULONG row = dst + y * POINTER_SIZE;
++        for (UINT x = 0; x < width; x++)
++        {
++            ULONG px = src[x];
++            if (pSetPointerShape->Flags.Color)
++            {
++                // A8R8G8B8 with per-pixel alpha: B8G8R8A8 in memory order,
++                // which is the resource's format.
++                row[x] = px;
++            }
++            else if ((px >> 24) == 0)
++            {
++                // MaskedColor, mask 0: the RGB value replaces the screen.
++                row[x] = 0xFF000000UL | (px & 0x00FFFFFFUL);
++            }
++            else if ((px & 0x00FFFFFFUL) == 0)
++            {
++                // Mask 0xFF, XOR with 0: the screen shows through.
++                row[x] = 0;
++            }
++            else
++            {
++                // Mask 0xFF, XOR with a colour: the host cursor is plain
++                // ARGB and cannot invert the screen.
++                row[x] = VIOGPU_CURSOR_INVERTED;
++                inverted = TRUE;
++            }
++        }
++    }
++
++    if (inverted)
++    {
++        // Same approximation as QEMU's cursor_set_mono: draw inverting pixels
++        // white and outline them in black, so an XOR pointer such as the text
++        // I-beam stays visible on both light and dark backgrounds.
++        for (UINT y = 0; y < POINTER_SIZE; y++)
++        {
++            for (UINT x = 0; x < POINTER_SIZE; x++)
++            {
++                UINT i = y * POINTER_SIZE + x;
++                if (dst[i] == 0 && ((x > 0 && dst[i - 1] == VIOGPU_CURSOR_INVERTED) ||
++                                    (x + 1 < POINTER_SIZE && dst[i + 1] == VIOGPU_CURSOR_INVERTED) ||
++                                    (y > 0 && dst[i - POINTER_SIZE] == VIOGPU_CURSOR_INVERTED) ||
++                                    (y + 1 < POINTER_SIZE && dst[i + POINTER_SIZE] == VIOGPU_CURSOR_INVERTED)))
++                {
++                    dst[i] = 0xFF000000UL;
++                }
++            }
++        }
++        for (UINT i = 0; i < POINTER_SIZE * POINTER_SIZE; i++)
++        {
++            if (dst[i] == VIOGPU_CURSOR_INVERTED)
++            {
++                dst[i] = 0xFFFFFFFFUL;
++            }
++        }
++    }
++    return TRUE;
++}
++
++BOOLEAN VioGpuAdapter::CreateCursor(void)
++{
++    PAGED_CODE();
++
++    ASSERT(m_pCursorBuf == NULL);
++    VioGpuObj *obj = new (NonPagedPoolNx) VioGpuObj();
++    if (!obj)
++    {
++        return FALSE;
++    }
++    if (!obj->Init(POINTER_SIZE * POINTER_SIZE * 4, &m_CursorSegment))
++    {
++        delete obj;
++        return FALSE;
++    }
++
++    UINT resid = resourceIdr.GetId();
++    ctrlQueue.CreateResource(resid, ColorFormat(D3DDDIFMT_A8R8G8B8), POINTER_SIZE, POINTER_SIZE);
++    if (!vidpn.GpuObjectAttach(resid, obj))
++    {
++        delete obj;
++        ctrlQueue.DestroyResource(resid, NotifyResourceDestroyed, &resourceIdr);
++        return FALSE;
++    }
++    m_pCursorBuf = obj;
++    DbgPrint(TRACE_LEVEL_INFORMATION, ("<--> %s res_id=%u\n", __FUNCTION__, resid));
++    return TRUE;
++}
++
++BOOLEAN VioGpuAdapter::QueueCursorCommand(UINT type, UINT resId, INT x, INT y)
++{
++    PAGED_CODE();
++
++    PGPU_VBUFFER vbuf = NULL;
++    PGPU_UPDATE_CURSOR crsr = (PGPU_UPDATE_CURSOR)m_CursorQueue.AllocCursor(&vbuf);
++    if (crsr == NULL)
++    {
++        return FALSE;
++    }
++    RtlZeroMemory(crsr, sizeof(*crsr));
++
++    crsr->hdr.type = type;
++    crsr->pos.scanout_id = 0;
++    // The position is the pointer image's top-left corner (QEMU adds the hot
++    // spot where its display needs it) and goes through unchanged: a pointer
++    // whose hot spot is at the screen's left or top edge has a negative
++    // corner, which the host reads back as a signed value.
++    crsr->pos.x = (ULONG)x;
++    crsr->pos.y = (ULONG)y;
++    // For MOVE_CURSOR the host takes resource_id as "visible": 0 hides.
++    crsr->resource_id = resId;
++    crsr->hot_x = m_CursorHotX;
++    crsr->hot_y = m_CursorHotY;
++
++    if (m_CursorQueue.QueueCursor(vbuf) != 0)
++    {
++        DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s cursor queue full, type=0x%x dropped\n", __FUNCTION__, type));
++        return FALSE;
++    }
++    return TRUE;
++}
++
++BOOLEAN VioGpuAdapter::UploadCursor(void)
++{
++    PAGED_CODE();
++
++    if (m_pCursorBuf == NULL && !CreateCursor())
++    {
++        DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s cannot create the cursor resource\n", __FUNCTION__));
++        return FALSE;
++    }
++
++    UINT resid = m_pCursorBuf->GetId();
++    if (!ctrlQueue.TransferToHost2DSync(resid, 0, POINTER_SIZE, POINTER_SIZE, 0, 0, VIOGPU_CURSOR_UPLOAD_TIMEOUT_MS))
++    {
++        return FALSE;
++    }
++    // UPDATE_CURSOR also positions and shows the cursor, so give it the last
++    // position, and hide it again when Windows last asked for it hidden.
++    if (!QueueCursorCommand(VIRTIO_GPU_CMD_UPDATE_CURSOR, resid, m_CursorX, m_CursorY))
++    {
++        return FALSE;
++    }
++    if (!m_CursorVisible)
++    {
++        QueueCursorCommand(VIRTIO_GPU_CMD_MOVE_CURSOR, 0, m_CursorX, m_CursorY);
++    }
++    return TRUE;
++}
++
++void VioGpuAdapter::DestroyCursor(BOOLEAN hostAlive, BOOLEAN forgetShape)
++{
++    PAGED_CODE();
++
++    ExAcquireFastMutex(&m_CursorLock);
++    if (m_pCursorBuf != NULL)
++    {
++        UINT resid = m_pCursorBuf->GetId();
++        if (hostAlive && IsHardwareInit())
++        {
++            // Hide first (UPDATE_CURSOR without a resource also clears the
++            // host's record of it), then free the resource.
++            QueueCursorCommand(VIRTIO_GPU_CMD_UPDATE_CURSOR, 0, 0, 0);
++            ctrlQueue.DetachBacking(resid);
++            ctrlQueue.DestroyResource(resid, NotifyResourceDestroyed, &resourceIdr);
++        }
++        else
++        {
++            resourceIdr.PutId(resid);
++        }
++        delete m_pCursorBuf;
++        m_pCursorBuf = NULL;
++    }
++    if (forgetShape)
++    {
++        m_CursorShapeValid = FALSE;
++        m_CursorVisible = FALSE;
++    }
++    ExReleaseFastMutex(&m_CursorLock);
++}
++
++NTSTATUS VioGpuAdapter::SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape)
++{
++    PAGED_CODE();
++
++    DbgPrint(TRACE_LEVEL_INFORMATION,
++             ("---> %s flags=0x%x %ux%u pitch=%u hot=(%u,%u) source=%u\n",
++              __FUNCTION__,
++              pSetPointerShape->Flags.Value,
++              pSetPointerShape->Width,
++              pSetPointerShape->Height,
++              pSetPointerShape->Pitch,
++              pSetPointerShape->XHot,
++              pSetPointerShape->YHot,
++              pSetPointerShape->VidPnSourceId));
++
++    // The host has one cursor per scanout and only scanout 0 is driven.
++    if (!IsPointerEnabled() || pSetPointerShape->VidPnSourceId != 0)
++    {
++        return STATUS_UNSUCCESSFUL;
++    }
++
++    NTSTATUS status = STATUS_SUCCESS;
++    ExAcquireFastMutex(&m_CursorLock);
++    if (!ConvertPointerShape(pSetPointerShape))
++    {
++        DbgPrint(TRACE_LEVEL_ERROR, ("<--> %s unsupported pointer shape\n", __FUNCTION__));
++        m_CursorShapeValid = FALSE;
++        status = STATUS_UNSUCCESSFUL;
++    }
++    else
++    {
++        m_CursorHotX = min(pSetPointerShape->XHot, (UINT)POINTER_SIZE - 1);
++        m_CursorHotY = min(pSetPointerShape->YHot, (UINT)POINTER_SIZE - 1);
++        m_CursorShapeValid = TRUE;
++        // Powered down: keep the image; the first pointer update after D0
++        // uploads it.
++        if (IsHardwareInit() && !UploadCursor())
++        {
++            m_CursorShapeValid = FALSE;
++            status = STATUS_UNSUCCESSFUL;
++        }
++    }
++    if (!NT_SUCCESS(status) && m_pCursorBuf != NULL && IsHardwareInit())
++    {
++        // Windows draws this shape in software: do not leave the previous
++        // hardware cursor on screen next to it.
++        QueueCursorCommand(VIRTIO_GPU_CMD_MOVE_CURSOR, 0, m_CursorX, m_CursorY);
++    }
++    ExReleaseFastMutex(&m_CursorLock);
++
++    return status;
++}
++
++NTSTATUS VioGpuAdapter::SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition)
++{
++    PAGED_CODE();
++
++    DbgPrint(TRACE_LEVEL_VERBOSE,
++             ("---> %s (%d, %d) flags=0x%x source=%u\n",
++              __FUNCTION__,
++              pSetPointerPosition->X,
++              pSetPointerPosition->Y,
++              pSetPointerPosition->Flags.Value,
++              pSetPointerPosition->VidPnSourceId));
++
++    // Without a hardware pointer on this source the DDI contract is success
++    // with no state change.
++    if (!IsPointerEnabled() || pSetPointerPosition->VidPnSourceId != 0)
++    {
++        return STATUS_SUCCESS;
++    }
++
++    NTSTATUS status = STATUS_SUCCESS;
++    ExAcquireFastMutex(&m_CursorLock);
++    // Record what Windows asked for even without a shape yet, so the upload
++    // of the first shape places and shows it.  X and Y are meaningless while
++    // the pointer is invisible; keep the last visible position.
++    m_CursorVisible = pSetPointerPosition->Flags.Visible ? TRUE : FALSE;
++    if (m_CursorVisible)
++    {
++        m_CursorX = pSetPointerPosition->X;
++        m_CursorY = pSetPointerPosition->Y;
++    }
++    if (IsHardwareInit())
++    {
++        BOOLEAN show = m_CursorVisible && m_CursorShapeValid;
++        if (show && m_pCursorBuf == NULL && !UploadCursor())
++        {
++            // The resource did not survive a reset and cannot be recreated:
++            // stop retrying (each try waits) until Windows sets a new shape.
++            m_CursorShapeValid = FALSE;
++            show = FALSE;
++            status = STATUS_UNSUCCESSFUL;
++        }
++        if (m_pCursorBuf != NULL &&
++            !QueueCursorCommand(VIRTIO_GPU_CMD_MOVE_CURSOR, show ? m_pCursorBuf->GetId() : 0, m_CursorX, m_CursorY))
++        {
++            status = STATUS_UNSUCCESSFUL;
++        }
++    }
++    ExReleaseFastMutex(&m_CursorLock);
++
++    return status;
++}
++
+ PAGED_CODE_SEG_END
+ 
+ //
+@@ -3299,6 +3653,10 @@ void VioGpuAdapter::VioGpuAdapterClose()
+         m_CursorQueue.Close();
+         virtio_device_shutdown(&m_VioDev);
+         vidpn.Powerdown();
++        // The reset destroyed the host's cursor resource.  Drop the guest
++        // side but keep the image: the next pointer update after D0 recreates
++        // the resource from it, since Windows need not set the shape again.
++        DestroyCursor(FALSE, FALSE);
+     }
+     DbgPrint(TRACE_LEVEL_FATAL, ("<--- %s\n", __FUNCTION__));
+ }
+@@ -3561,6 +3919,16 @@ NTSTATUS VioGpuAdapter::HWInit(PCM_RESOURCE_LIST pResList)
+         return status;
+     }
+ 
++    // Backing of the 64x64 ARGB cursor resource.  Without it there is no
++    // hardware pointer, which is no reason to fail the adapter: the caps are
++    // queried after StartDevice, so Windows then draws the pointer itself.
++    if (IsPointerEnabled() && m_CursorSegment.GetSize() == 0 &&
++        !m_CursorSegment.Init(POINTER_SIZE * POINTER_SIZE * 4, NULL))
++    {
++        DbgPrint(TRACE_LEVEL_ERROR, ("%s failed to allocate the cursor segment; no hardware pointer\n", __FUNCTION__));
++        SetPointerEnabled(FALSE);
++    }
++
+     return status;
+ }
+ 
+@@ -3613,6 +3981,8 @@ NTSTATUS VioGpuAdapter::HWClose(void)
+ 
+     frameSegment.Close();
+     m_GpuBuf.Close();
++    DestroyCursor(FALSE, TRUE);
++    m_CursorSegment.Close();
+ 
+     DbgPrint(TRACE_LEVEL_INFORMATION, ("<--- %s\n", __FUNCTION__));
+ 
+diff --git a/viogpu3d/viogpu_adapter.h b/viogpu3d/viogpu_adapter.h
+index 09dcc9b..6a85d29 100644
+--- a/viogpu3d/viogpu_adapter.h
++++ b/viogpu3d/viogpu_adapter.h
+@@ -137,8 +137,23 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     PKEVENT m_ResolutionEvent;
+     HANDLE m_ResolutionEventHandle;
+ 
++    // Hardware pointer (HWCursor): a 64x64 B8G8R8A8 2D resource backed by
++    // m_CursorSegment and shown through m_CursorQueue.  m_CursorLock (PASSIVE
++    // only) serializes the state below between the pointer DDIs and the
++    // teardown paths (StopDevice, VioGpuAdapterClose, HWClose).
+     VioGpuObj *m_pCursorBuf;
+     VioGpuMemSegment m_CursorSegment;
++    FAST_MUTEX m_CursorLock;
++    // m_CursorSegment holds the converted image of the last shape Windows
++    // set.  It outlives the host resource across a D3 reset, so the host
++    // cursor is recreated from it on the next pointer update.
++    BOOLEAN m_CursorShapeValid;
++    UINT m_CursorHotX;
++    UINT m_CursorHotY;
++    // Last position and visibility from DxgkDdiSetPointerPosition.
++    BOOLEAN m_CursorVisible;
++    INT m_CursorX;
++    INT m_CursorY;
+ 
+     ULONG m_PciBus;
+     ULONG m_PciDev;
+@@ -225,6 +240,8 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     BOOLEAN InterruptRoutine(_In_ ULONG MessageNumber);
+     VOID DpcRoutine(VOID);
+     NTSTATUS QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo);
++    NTSTATUS SetPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape);
++    NTSTATUS SetPointerPosition(_In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition);
+     template <typename DESC> void FillShmemSegment(DESC *pDesc);
+     NTSTATUS Escape(_In_ CONST DXGKARG_ESCAPE *pEscape);
+     NTSTATUS QueryInterface(_In_ CONST PQUERY_INTERFACE QueryInterface);
+@@ -905,6 +922,17 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     NTSTATUS HWInit(PCM_RESOURCE_LIST pResList);
+     NTSTATUS HWClose(void);
+ 
++    // Hardware pointer helpers; callers other than DestroyCursor hold
++    // m_CursorLock.
++    BOOLEAN ConvertPointerShape(_In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape);
++    BOOLEAN CreateCursor(void);
++    BOOLEAN UploadCursor(void);
++    BOOLEAN QueueCursorCommand(UINT type, UINT resId, INT x, INT y);
++    // hostAlive: the device was not reset, so the host resource is freed with
++    // commands; otherwise only the guest side is dropped.  forgetShape: also
++    // discard the kept image so nothing is recreated from it.
++    void DestroyCursor(BOOLEAN hostAlive, BOOLEAN forgetShape);
++
+     ULONG GetInstanceId(void)
+     {
+         return m_Id;
+-- 
+2.47.3
+
