@@ -18,7 +18,7 @@ In UTM builds since 9219610 / ed7cf14 (2026-12-20/21).
  2 files changed, 92 insertions(+)
 
 diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
-index 8ed8a4e..f913b1c 100644
+index 39efb1e..529efbc 100644
 --- a/src/d3d11/d3d11_buffer.cpp
 +++ b/src/d3d11/d3d11_buffer.cpp
 @@ -22,6 +22,42 @@
@@ -64,7 +64,7 @@ index 8ed8a4e..f913b1c 100644
  
  #include <mutex>
  #include <unordered_map>
-@@ -349,6 +385,10 @@ CreateBuffer(
+@@ -372,6 +408,10 @@ CreateBuffer(
      MTLD3D11Device *pDevice, const D3D11_BUFFER_DESC *pDesc, const D3D11_SUBRESOURCE_DATA *pInitialData,
      ID3D11Buffer **ppBuffer
  ) {

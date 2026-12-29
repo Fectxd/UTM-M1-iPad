@@ -154,10 +154,10 @@ index b366ae3..d40dd8d 100644
            ctx.epilogue >> pop_output_reg_fix_unorm(reg, mask, assigned_index);
          else
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index 5df605e..e2851fa 100644
+index fe5fa16..e5c7b18 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1012,6 +1012,9 @@ public:
+@@ -1029,6 +1029,9 @@ public:
              dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels,
              dst_slice = DstSubresource / Dst.Texture2DDesc.MipLevels, SrcSubresource,
              format = format_desc.PixelFormat](ArgumentEncodingContext &enc) mutable {
@@ -167,7 +167,7 @@ index 5df605e..e2851fa 100644
        TextureViewDescriptor src_desc;
        src_desc.format = format;
        src_desc.type = src->textureType();
-@@ -4721,7 +4724,13 @@ public:
+@@ -4743,7 +4746,13 @@ public:
  
      EmitOP([texture = pRenderTargetView->texture(), view = pRenderTargetView->viewId(),
            clear_color = std::move(clear_color), array_length = props.RenderTargetArrayLength](ArgumentEncodingContext &enc) mutable {
@@ -182,7 +182,7 @@ index 5df605e..e2851fa 100644
      });
    }
  
-@@ -4861,11 +4870,18 @@ public:
+@@ -4883,11 +4892,18 @@ public:
              continue;
            }
            auto &color = info.colors[rtv.RenderTargetIndex];
@@ -204,10 +204,10 @@ index 5df605e..e2851fa 100644
  
          if (dsv.Texture.ptr()) {
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index ee5fa50..7b877c5 100644
+index 445838d..c1a48cc 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
-@@ -856,6 +856,9 @@ public:
+@@ -871,6 +871,9 @@ public:
      // seems some pixel format doesn't support MSAA
      // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
  
@@ -430,7 +430,7 @@ index 40e6353..c2f01af 100644
             disable_depth_output == rhs.disable_depth_output &&
             unorm_output_reg_mask == rhs.unorm_output_reg_mask &&
 diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
-index 7e2a1dd..2e59410 100644
+index 937bcd1..08a3dae 100644
 --- a/src/dxmt/dxmt_command.cpp
 +++ b/src/dxmt/dxmt_command.cpp
 @@ -144,6 +144,13 @@ ClearRenderTargetContext::begin(Rc<Texture> texture, TextureViewKey view) {
@@ -462,7 +462,7 @@ index 7e2a1dd..2e59410 100644
    setcolor.length = sizeof(color);
    setcolor.index = kCustomBufferArgumentIndex0;
 diff --git a/src/dxmt/dxmt_command.hpp b/src/dxmt/dxmt_command.hpp
-index bb1b790..256dc8a 100644
+index 1d3b828..ee31b05 100644
 --- a/src/dxmt/dxmt_command.hpp
 +++ b/src/dxmt/dxmt_command.hpp
 @@ -227,6 +227,7 @@ private:
@@ -472,7 +472,7 @@ index bb1b790..256dc8a 100644
 +  bool clearing_alpha_to_red_ = false;
  };
  
- class DepthStencilBlitContext {
+ /* One subresource rectangle drawn onto another with a sampler: what a blit
 diff --git a/src/dxmt/dxmt_format.cpp b/src/dxmt/dxmt_format.cpp
 index 94fb6ee..d69c670 100644
 --- a/src/dxmt/dxmt_format.cpp

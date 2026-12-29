@@ -17,7 +17,7 @@ In UTM builds since 39bd535 (2026-12-22).
  1 file changed, 16 insertions(+)
 
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index 689da15..ee5fa50 100644
+index 8530373..445838d 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
 @@ -44,6 +44,22 @@ const GUID kGpaUUID = {0xccffef16,

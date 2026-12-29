@@ -81,10 +81,10 @@ index e109af7..d20436b 100644
    }
  };
 diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
-index 265a157..b221cb8 100644
+index 06f8fc4..fef90ce 100644
 --- a/src/dxmt/dxmt_context.cpp
 +++ b/src/dxmt/dxmt_context.cpp
-@@ -1193,6 +1193,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+@@ -1194,6 +1194,7 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
      case EncoderType::SignalEvent: {
        auto data = static_cast<SignalEventData *>(current);
        cmdbuf.encodeSignalEvent(data->event, data->value);
@@ -92,7 +92,7 @@ index 265a157..b221cb8 100644
        data->~SignalEventData();
        break;
      }
-@@ -1272,6 +1273,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+@@ -1273,6 +1274,11 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
    encoder_count_ = 0;
  
    cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
@@ -105,7 +105,7 @@ index 265a157..b221cb8 100644
    for (size_t i = cpu_buffer_chunks_.size() - 1; i > current_buffer_chunk_; i--) {
      if (++cpu_buffer_chunks_[i].underused_times > kEncodingContextCPUHeapLifetime) {
 diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
-index c1f6f6c..7822915 100644
+index ee1c158..7564a8e 100644
 --- a/src/dxmt/dxmt_context.hpp
 +++ b/src/dxmt/dxmt_context.hpp
 @@ -343,6 +343,13 @@ private:

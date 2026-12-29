@@ -34,10 +34,10 @@ index 6624ed6..bff5cdc 100644
      }
      // decoder not supported: D3D11_BIND_DECODER, D3D11_BIND_VIDEO_ENCODER
 diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
-index 26af9de..10d5ee5 100644
+index 84c94aa..6dba220 100644
 --- a/src/dxmt/dxmt_buffer.cpp
 +++ b/src/dxmt/dxmt_buffer.cpp
-@@ -133,7 +133,9 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
+@@ -134,7 +134,9 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
        usage |= WMTTextureUsageShaderWrite;
        if (format == WMTPixelFormatR32Uint || format == WMTPixelFormatR32Sint ||
            (format == WMTPixelFormatRG32Uint && device_.supportsFamily(WMTGPUFamilyApple8))) {

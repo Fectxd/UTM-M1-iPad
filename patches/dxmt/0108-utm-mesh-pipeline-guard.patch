@@ -25,7 +25,7 @@ In UTM builds since ea8d85c (2026-12-16); default mode 1 since 3c64733
  3 files changed, 81 insertions(+), 2 deletions(-)
 
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index e2851fa..20f5075 100644
+index e5c7b18..7149ee9 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
 @@ -20,7 +20,28 @@
@@ -57,7 +57,7 @@ index e2851fa..20f5075 100644
  #include "d3d11_annotation.hpp"
  #include "d3d11_context.hpp"
  #include "d3d11_device_child.hpp"
-@@ -5170,7 +5191,26 @@ public:
+@@ -5192,7 +5213,26 @@ public:
    template <bool IndexedDraw>
    DrawCallStatus
    FinalizeCurrentRenderPipeline() {
@@ -84,7 +84,7 @@ index e2851fa..20f5075 100644
        return FinalizeTessellationRenderPipeline<IndexedDraw>();
      }
      if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
-@@ -5178,6 +5218,11 @@ public:
+@@ -5200,6 +5240,11 @@ public:
      auto GS = GetManagedShader<PipelineStage::Geometry>();
      if (GS) {
        if (GS->reflection().GeometryShader.GSPassThrough == ~0u) {

@@ -32,10 +32,10 @@ since 3c4accd.
  create mode 100644 src/dxmt/utm_astc.h
 
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index 20f5075..324b15e 100644
+index 7149ee9..d253f7e 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -3973,9 +3973,10 @@ public:
+@@ -3995,9 +3995,10 @@ public:
      UseCopySource(staging_src);
      EmitOP([staging = std::move(staging_src), dst_ = std::move(dst), cmd = std::move(cmd), bc_format, block_x,
              block_y, block_bytes, size](ArgumentEncodingContext &enc) {
@@ -49,7 +49,7 @@ index 20f5075..324b15e 100644
        auto [src, src_sub_offset] = enc.access(staging->buffer(), 0, staging->length, ResourceAccess::Read);
        auto [upload, upload_offset] = enc.queue().AllocateStagingBuffer((uint64_t)bytes_per_image * size.depth, 16);
        const uint8_t *src_cpu = reinterpret_cast<const uint8_t *>(src->mappedMemory(0)) + src_sub_offset;
-@@ -4498,9 +4499,10 @@ public:
+@@ -4520,9 +4521,10 @@ public:
        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
          /* pSrcData is BC blocks (SrcRowPitch = bytes per block row); the
           * Metal texture is uncompressed, so decompress on the way in */

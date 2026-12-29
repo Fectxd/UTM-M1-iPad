@@ -17,7 +17,7 @@ log shows "utm-bc-native: enabled" and no BC-emulation initialisation.
  1 file changed, 8 insertions(+), 2 deletions(-)
 
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index c6d5063..f7fdcd3 100644
+index 278f52e..3de447e 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -8,6 +8,7 @@

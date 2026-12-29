@@ -64,7 +64,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: dxmt-native.framework
-          key: dxmt-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/dxmt-*.patch') }}
+          key: dxmt-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/dxmt-*.patch') }}
       - name: Use cached DXMT
         if: steps.dxmt-cache.outputs.cache-hit == 'true'
         run: |
@@ -92,7 +92,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: dxmt-native.framework
-          key: dxmt-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/dxmt-*.patch') }}
+          key: dxmt-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/dxmt-*.patch') }}
       - name: Upload DXMT build log
         if: always()
         uses: actions/upload-artifact@v4
@@ -105,7 +105,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: qemu-frameworks
-          key: qemu-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
+          key: qemu-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
       - name: Use cached QEMU
         if: steps.qemu-cache.outputs.cache-hit == 'true'
         run: |
@@ -137,7 +137,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: qemu-frameworks
-          key: qemu-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
+          key: qemu-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
       - name: Upload QEMU build log
         if: always()
         uses: actions/upload-artifact@v4
