@@ -32,6 +32,8 @@
 static const NSInteger kResizeDebounceSecs = 1;
 static const NSInteger kResizeTimeoutSecs = 5;
 
+static void *UTMRenderNeedsUpdateContext = &UTMRenderNeedsUpdateContext;
+
 #include <notify.h>
 /// UTM fork: ask the UTMKeys SpringBoard tweak (if installed) to route every
 /// hardware-keyboard shortcut to UTM while the VM display is in front.
@@ -58,6 +60,8 @@ static void UTMKeysCapture(BOOL on) {
 #endif
 @property (nonatomic) BOOL isDeckLayoutPending;
 
+/// UTM fork: no drawing while locked / in the background
+@property (nonatomic) BOOL utmRenderingSuspended;
 @end
 
 @implementation VMDisplayMetalViewController
@@ -121,6 +125,16 @@ static void UTMKeysCapture(BOOL on) {
                        downscaler:self.delegate.qemuDisplayDownscaler];
     
     self.mtkView.delegate = self.renderer;
+    // UTM fork (power): draw only when the renderer has a new frame instead of
+    // waking up on every display refresh.  CSMetalRenderer raises
+    // renderNeedsUpdate (on the main queue) for every content, cursor and
+    // viewport change; turn that into an on-demand setNeedsDisplay.
+    self.mtkView.enableSetNeedsDisplay = YES;
+    self.mtkView.paused = YES;
+    [(NSObject *)self.renderer addObserver:self
+                                forKeyPath:@"renderNeedsUpdate"
+                                   options:NSKeyValueObservingOptionNew
+                                   context:UTMRenderNeedsUpdateContext];
     
     [self initTouch];
     [self initGamepad];
@@ -128,6 +142,29 @@ static void UTMKeysCapture(BOOL on) {
 #if !defined(TARGET_OS_VISION) || !TARGET_OS_VISION
     [self initPencilInteraction];
 #endif
+}
+
+/// Ask for one redraw of the current frame (resize, resume, ...).
+- (void)utmRequestRedraw {
+    if (self.utmRenderingSuspended) {
+        return;
+    }
+    [(NSObject *)self.renderer setValue:@YES forKey:@"renderNeedsUpdate"];
+    [self.mtkView setNeedsDisplay];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self utmRequestRedraw];
+}
+
+- (void)dealloc {
+    if (self.renderer) {
+        @try {
+            [(NSObject *)self.renderer removeObserver:self forKeyPath:@"renderNeedsUpdate" context:UTMRenderNeedsUpdateContext];
+        } @catch (NSException *e) {
+        }
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -139,6 +176,18 @@ static void UTMKeysCapture(BOOL on) {
     [self setSystemGestureButtonsClaimed:YES];
     [self.vmDisplay addRenderer:self.renderer];
     UTMKeysCapture(YES);
+    // UTM fork: stop drawing to the screen while locked or in the background.
+    // FrontBoard kills apps that keep drawing on the lock screen ("insecure
+    // drawing while in secure mode") and iOS rejects background GPU work.
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(utmPauseRendering:) name:UIApplicationProtectedDataWillBecomeUnavailable object:nil];
+    [center addObserver:self selector:@selector(utmPauseRendering:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [center addObserver:self selector:@selector(utmResumeRendering:) name:UIApplicationProtectedDataDidBecomeAvailable object:nil];
+    [center addObserver:self selector:@selector(utmResumeRendering:) name:UIApplicationWillEnterForegroundNotification object:nil];
+    // UIApplicationWillEnterForeground arrives while applicationState is still
+    // Background, so resume check fails there; DidBecomeActive is the reliable
+    // point to resume (otherwise the view stayed suspended after returning).
+    [center addObserver:self selector:@selector(utmResumeRendering:) name:UIApplicationDidBecomeActiveNotification object:nil];
     [center addObserver:self selector:@selector(utmKeysRelease:) name:UIApplicationWillResignActiveNotification object:nil];
     [center addObserver:self selector:@selector(utmKeysTake:) name:UIApplicationDidBecomeActiveNotification object:nil];
 }
@@ -153,6 +202,25 @@ static void UTMKeysCapture(BOOL on) {
     UTMKeysCapture(NO);
 }
 
+- (void)utmPauseRendering:(NSNotification *)notification {
+    if (!self.utmRenderingSuspended) {
+        self.utmRenderingSuspended = YES;
+        UTMLog(@"DISPLAY: rendering paused (%@)", notification.name);
+    }
+}
+
+- (void)utmResumeRendering:(NSNotification *)notification {
+    UIApplication *app = UIApplication.sharedApplication;
+    if (!app.isProtectedDataAvailable || app.applicationState == UIApplicationStateBackground) {
+        return; // still locked or still in the background
+    }
+    if (self.utmRenderingSuspended) {
+        self.utmRenderingSuspended = NO;
+        UTMLog(@"DISPLAY: rendering resumed (%@)", notification.name);
+        [self utmRequestRedraw];
+    }
+}
+
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     UTMKeysCapture(NO);
@@ -161,6 +229,10 @@ static void UTMKeysCapture(BOOL on) {
 #endif
     [self setSystemGestureButtonsClaimed:NO];
     [self.vmDisplay removeRenderer:self.renderer];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:UIApplicationProtectedDataWillBecomeUnavailable object:nil];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:UIApplicationProtectedDataDidBecomeAvailable object:nil];
+    [NSNotificationCenter.defaultCenter removeObserver:self name:UIApplicationWillEnterForegroundNotification object:nil];
     [self removeObserver:self forKeyPath:@"vmDisplay.displaySize"];
 }
 
@@ -464,6 +536,19 @@ static void UTMKeysCapture(BOOL on) {
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary<NSKeyValueChangeKey,id> *)change context:(void *)context {
+    if (context == UTMRenderNeedsUpdateContext) {
+        // UTM fork (power): on-demand redraw, see viewDidLoad
+        if ([change[NSKeyValueChangeNewKey] boolValue] && !self.utmRenderingSuspended) {
+            if (NSThread.isMainThread) {
+                [self.mtkView setNeedsDisplay];
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self.mtkView setNeedsDisplay];
+                });
+            }
+        }
+        return;
+    }
     if ([keyPath isEqualToString:@"vmDisplay.displaySize"]) {
         UTMLog(@"DISPLAY: vmDisplay.displaySize changed");
         if (self.cancelResize) {
