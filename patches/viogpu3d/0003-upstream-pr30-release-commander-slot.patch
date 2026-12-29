@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HariBote1110 <86110351+HariBote1110@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:20:36 +0900
+Subject: [PATCH 3/7] viogpu3d: release commander slot before parking
+ PRESENT_WAIT and flush on reset
+
+Fix head-of-line deadlocks and stranded present-wait tokens on the KMD-authored Flags.Flip / VIOGPU_PRESENT_GATE_HINT PRESENT_WAIT paths during reset, preemption, and device stop:
+
+- Release VioGpuCommander's single m_running slot via m_SlotReleased /
+  CommandFinished() before parking a trailing VIOGPU_CMD_PRESENT_WAIT in
+  VioGpuCommand::Run(), preventing subsequent packets from blocking
+  behind a parked present wait.
+- Track in-flight present tokens with m_PresentTokenPendingBits and
+  PresentTokenPendingLocked(), and acquire m_PresentTokenLock before
+  incrementing m_PresentTokenNext in PresentTokenSubmit().
+- Add non-paged PresentWaitFlushAll() and invoke it on TDR reset
+  (ResetFenceStateFromTimeout), pending preemption
+  (ReportDmaPreempted), and StopDevice(); drain commander running and
+  submitted queues in VioGpuCommander::Stop().
+- Tighten VIOGPU_PRESENT_WAIT_DEADLINE_100NS to 500 ms and
+  VIOGPU_GATE_EXPIRY_PERIOD_MS to 100 ms, and guard the present-wait
+  deadline check against interrupt-time underflow.
+
+Co-Authored-By: Gemini 4 Neon High <noreply@google.com>
+---
+ viogpu3d/viogpu_adapter.cpp | 53 ++++++++++++++++++++++++++++++++-----
+ viogpu3d/viogpu_adapter.h   | 45 ++++++++++++++++++++++++++-----
+ viogpu3d/viogpu_command.cpp | 29 +++++++++++++++++++-
+ viogpu3d/viogpu_command.h   |  3 +++
+ 4 files changed, 116 insertions(+), 14 deletions(-)
+
+diff --git a/viogpu3d/viogpu_adapter.cpp b/viogpu3d/viogpu_adapter.cpp
+index ac6f1c7..bce01aa 100644
+--- a/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu3d/viogpu_adapter.cpp
+@@ -309,6 +309,9 @@ UINT VioGpuAdapter::ResetFenceStateFromTimeout(void)
+         MFenceMapUnpin(d->Phys); // dropped unwritten: dxgkrnl re-owns the packet
+         delete d;
+     }
++    // Release any parked present-wait consumers and advance the retirement
++    // floor so pre-reset tokens cannot strand packets across a TDR reset.
++    PresentWaitFlushAll(TRUE);
+     return ctx.FenceId;
+ }
+ 
+@@ -380,6 +383,9 @@ void VioGpuAdapter::ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engi
+         DbgPrint(TRACE_LEVEL_ERROR,
+                  ("<---> %s preempt fence %u PENDING until fence %u completes\n",
+                   __FUNCTION__, preemptFenceId, target));
++        // Unpark any present-wait consumers so a pending preemption is never
++        // stalled behind a token wait.
++        PresentWaitFlushAll(FALSE);
+     }
+ }
+ 
+@@ -679,9 +685,12 @@ NTSTATUS VioGpuAdapter::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
+ NTSTATUS VioGpuAdapter::StopDevice(VOID)
+ {
+     PAGED_CODE();
++    m_Flags.DriverStarted = FALSE;
++    // Flush parked present-wait consumers before stopping the commander so
++    // re-queued commands drain cleanly and no new waits park while stopping.
++    PresentWaitFlushAll(TRUE);
+     commander.Stop();
+ 
+-    m_Flags.DriverStarted = FALSE;
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -1973,7 +1982,7 @@ void VioGpuAdapter::PresentWaitConsume(ULONGLONG token, void (*cb)(void *, void
+     {
+         KIRQL oldIrql;
+         KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
+-        if (PresentTokenRetiredLocked(token))
++        if (!IsDriverActive() || !PresentTokenPendingLocked(token))
+         {
+             immediate = TRUE;
+         }
+@@ -2034,6 +2043,36 @@ void VioGpuAdapter::PresentWaitSweep(void)
+     }
+ }
+ 
++// Unconditionally complete every parked present-wait consumer (used on TDR
++// reset, pending preemption, and device stop).  <= DISPATCH_LEVEL.
++void VioGpuAdapter::PresentWaitFlushAll(BOOLEAN advanceFloor)
++{
++    LIST_ENTRY flushed;
++    InitializeListHead(&flushed);
++
++    KIRQL oldIrql;
++    KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
++    if (advanceFloor)
++    {
++        m_PresentTokenDone = m_PresentTokenNext;
++        RtlZeroMemory(m_PresentTokenRetiredBits, sizeof(m_PresentTokenRetiredBits));
++        RtlZeroMemory(m_PresentTokenPendingBits, sizeof(m_PresentTokenPendingBits));
++    }
++    while (!IsListEmpty(&m_PresentWaitList))
++    {
++        InsertTailList(&flushed, RemoveHeadList(&m_PresentWaitList));
++    }
++    KeReleaseSpinLock(&m_PresentTokenLock, oldIrql);
++
++    while (!IsListEmpty(&flushed))
++    {
++        PRESENT_WAIT_CONSUMER *w =
++            CONTAINING_RECORD(RemoveHeadList(&flushed), PRESENT_WAIT_CONSUMER, Entry);
++        w->Cb(w->Ctx, NULL, NULL);
++        delete w;
++    }
++}
++
+ // Parked-gate deadline scan (period + rationale at the declaration).  Runs
+ // at DISPATCH; the consumer callback (VioGpuCommand::QueueRunningCb) is
+ // DPC-safe by contract -- GateFenceCb already invokes it from the response
+@@ -2110,24 +2149,24 @@ VOID VioGpuAdapter::GateExpiryDpcRoutine(_In_ struct _KDPC *Dpc,
+         delete CONTAINING_RECORD(RemoveHeadList(&reaped), GATE_TOKEN_CTX, Entry);
+     }
+ 
+-    // Same deadline for packet-gated presents: a present token that never
+-    // retires (dead host worker) must not park its packet into dxgkrnl's
+-    // TDR budget either.
++    // Same deadline discipline for packet-gated presents, with a tighter 500 ms
++    // ceiling so a dead host worker cannot push into dxgkrnl's 2.0 s TDR budget.
+     LIST_ENTRY expiredPresents;
+     InitializeListHead(&expiredPresents);
++    const ULONGLONG nowPresents = KeQueryInterruptTime();
+     KeAcquireSpinLock(&a->m_PresentTokenLock, &oldIrql);
+     for (LIST_ENTRY *e = a->m_PresentWaitList.Flink; e != &a->m_PresentWaitList;)
+     {
+         PRESENT_WAIT_CONSUMER *w = CONTAINING_RECORD(e, PRESENT_WAIT_CONSUMER, Entry);
+         e = e->Flink;
+-        if (now - w->ParkTime < VIOGPU_GATE_PARK_DEADLINE_100NS)
++        if (nowPresents <= w->ParkTime || nowPresents - w->ParkTime < VIOGPU_PRESENT_WAIT_DEADLINE_100NS)
+         {
+             continue;
+         }
+         DbgPrint(TRACE_LEVEL_ERROR,
+                  ("%s: present token %llu parked %llu ms > deadline; completing its "
+                   "DMA EARLY (host worker dead or badly stalled)\n",
+-                  __FUNCTION__, w->Token, (now - w->ParkTime) / 10000ULL));
++                  __FUNCTION__, w->Token, (nowPresents - w->ParkTime) / 10000ULL));
+         RemoveEntryList(&w->Entry);
+         InsertTailList(&expiredPresents, &w->Entry);
+     }
+diff --git a/viogpu3d/viogpu_adapter.h b/viogpu3d/viogpu_adapter.h
+index 2e0fe6d..6a26b8f 100644
+--- a/viogpu3d/viogpu_adapter.h
++++ b/viogpu3d/viogpu_adapter.h
+@@ -428,6 +428,11 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+ 
+     ULONGLONG PresentTokenSubmit(void)
+     {
++        // Acquire the lock before incrementing m_PresentTokenNext so observers
++        // cannot see a newly issued token before its retired/pending bits are
++        // initialised.
++        KIRQL oldIrql;
++        KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
+         ULONGLONG token = (ULONGLONG)InterlockedIncrement64(&m_PresentTokenNext);
+         // Clear this token's ring slot before handing it out.  Bits are
+         // normally cleared as the contiguous watermark absorbs them, but a
+@@ -435,10 +440,10 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+         // responses) stalls that watermark, and the slot would still hold the
+         // bit set by token-RING when the ring laps -- reading the new token as
+         // already retired.  Clearing on issue makes the ring self-healing.
+-        KIRQL oldIrql;
+-        KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
+-        m_PresentTokenRetiredBits[(token % VIOGPU_PRESENT_TOKEN_RING) / 64] &=
+-            ~(1ULL << (token % 64));
++        const ULONG wordIdx = (ULONG)((token % VIOGPU_PRESENT_TOKEN_RING) / 64);
++        const ULONGLONG bitMask = 1ULL << (token % 64);
++        m_PresentTokenRetiredBits[wordIdx] &= ~bitMask;
++        m_PresentTokenPendingBits[wordIdx] |= bitMask;
+         KeReleaseSpinLock(&m_PresentTokenLock, oldIrql);
+         return token;
+     }
+@@ -580,6 +585,8 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+         }
+         KIRQL oldIrql;
+         KeAcquireSpinLock(&m_PresentTokenLock, &oldIrql);
++        m_PresentTokenPendingBits[(token % VIOGPU_PRESENT_TOKEN_RING) / 64] &=
++            ~(1ULL << (token % 64));
+         if ((LONG64)token > m_PresentTokenDone)
+         {
+             m_PresentTokenRetiredBits[(token % VIOGPU_PRESENT_TOKEN_RING) / 64] |=
+@@ -628,6 +635,11 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     // Fire every parked consumer whose token has retired.  Called after each
+     // PresentTokenRetire (and from the expiry DPC for deadline sweeps).
+     void PresentWaitSweep(void);
++    // Unconditionally complete every parked present-wait consumer (e.g. on TDR
++    // reset, pending preemption, or device stop).  When advanceFloor is TRUE,
++    // advance m_PresentTokenDone to m_PresentTokenNext and clear bitmaps so
++    // pre-reset tokens are treated as retired.  <= DISPATCH_LEVEL.
++    void PresentWaitFlushAll(BOOLEAN advanceFloor);
+     LIST_ENTRY m_PresentWaitList; // guarded by m_PresentTokenLock
+ 
+     // Per-escape completion context, carried through SubmitCommand to
+@@ -700,8 +712,9 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+     // degraded, recoverable -- instead of bugchecking the OS.  The
+     // deadline + scan period must stay comfortably inside dxgkrnl's
+     // TdrDelay (2 s); healthy gate holds measure in the 10s-100s of ms.
+-    static const ULONGLONG VIOGPU_GATE_PARK_DEADLINE_100NS = 12000000ULL; // 1.2 s
+-    static const LONG VIOGPU_GATE_EXPIRY_PERIOD_MS = 400;
++    static const ULONGLONG VIOGPU_GATE_PARK_DEADLINE_100NS = 12000000ULL;    // 1.2 s
++    static const ULONGLONG VIOGPU_PRESENT_WAIT_DEADLINE_100NS = 5000000ULL; // 500 ms
++    static const LONG VIOGPU_GATE_EXPIRY_PERIOD_MS = 100;
+     static VOID GateExpiryDpcRoutine(_In_ struct _KDPC *Dpc,
+                                      _In_opt_ PVOID DeferredContext,
+                                      _In_opt_ PVOID SystemArgument1,
+@@ -843,10 +856,30 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
+                 (1ULL << (token % 64))) != 0;
+     }
+ 
++    // Caller holds m_PresentTokenLock.
++    BOOLEAN PresentTokenPendingLocked(ULONGLONG token)
++    {
++        if (token == 0)
++        {
++            return FALSE;
++        }
++        if (token > (ULONGLONG)InterlockedCompareExchange64(&m_PresentTokenNext, 0, 0))
++        {
++            return FALSE;
++        }
++        if (PresentTokenRetiredLocked(token))
++        {
++            return FALSE;
++        }
++        return (m_PresentTokenPendingBits[(token % VIOGPU_PRESENT_TOKEN_RING) / 64] &
++                (1ULL << (token % 64))) != 0;
++    }
++
+     volatile LONG64 m_PresentTokenNext = 0;
+     volatile LONG64 m_PresentTokenDone = 0;   // contiguous watermark
+     KSPIN_LOCK m_PresentTokenLock;
+     ULONGLONG m_PresentTokenRetiredBits[VIOGPU_PRESENT_TOKEN_RING / 64] = {};
++    ULONGLONG m_PresentTokenPendingBits[VIOGPU_PRESENT_TOKEN_RING / 64] = {};
+ 
+     BOOLEAN CheckHardware();
+     NTSTATUS WriteRegistryString(_In_ HANDLE DevInstRegKeyHandle, _In_ PCWSTR pszwValueName, _In_ PCSTR pszValue);
+diff --git a/viogpu3d/viogpu_command.cpp b/viogpu3d/viogpu_command.cpp
+index 3a8798f..aa4d1b0 100644
+--- a/viogpu3d/viogpu_command.cpp
++++ b/viogpu3d/viogpu_command.cpp
+@@ -23,6 +23,7 @@ VioGpuCommand::VioGpuCommand(VioGpuAdapter *adapter)
+     m_EngineOrdinal = 0;
+     m_NullRendering = FALSE;
+     m_KmdAuthored = FALSE;
++    m_SlotReleased = FALSE;
+     m_pendingCallbacks = 0;
+     m_notified = 0;
+     m_pDmaBuffer = NULL;
+@@ -440,6 +441,16 @@ void VioGpuCommand::Run()
+                     }
+                     ULONGLONG token;
+                     RtlCopyMemory(&token, cmdBody, sizeof(token));
++                    // Release the commander's running slot before parking when
++                    // no trailing commands remain in this DMA buffer, so
++                    // subsequent packets (including npt_ring_notify submits
++                    // needed to wake the host ring thread) are not blocked;
++                    // m_Win still holds back DMA_COMPLETED past m_FenceId.
++                    if (!m_SlotReleased && m_pCommand >= m_pEnd)
++                    {
++                        m_SlotReleased = TRUE;
++                        m_pCommander->CommandFinished();
++                    }
+                     AddPending();
+                     m_pAdapter->PresentWaitConsume(token, VioGpuCommand::QueueRunningCb, this, m_FenceId);
+                     return;
+@@ -647,7 +658,10 @@ end:
+     // (NullRendering, empty bodies) have no DPC callback and retire here.
+     NotifyCompletion();
+ 
+-    m_pCommander->CommandFinished();
++    if (!m_SlotReleased)
++    {
++        m_pCommander->CommandFinished();
++    }
+ 
+     delete this;
+ }
+@@ -906,6 +920,19 @@ void VioGpuCommander::Stop()
+     ObDereferenceObject(m_pWorkThread);
+     m_pWorkThread = NULL;
+ 
++    // Drain any commands remaining in the running or submitted queues after
++    // the worker thread exits (e.g. flushed present-wait commands re-queued
++    // while m_bStopWorkThread was being observed).
++    while (VioGpuCommand *cmd = DequeueRunning())
++    {
++        cmd->FreeUnrun();
++    }
++    while (VioGpuCommand *cmd = DequeueSubmitted())
++    {
++        cmd->FreeUnrun();
++    }
++    m_running = 0;
++
+     FreeStamped(NULL);
+ }
+ 
+diff --git a/viogpu3d/viogpu_command.h b/viogpu3d/viogpu_command.h
+index 5064ea2..c1be04b 100644
+--- a/viogpu3d/viogpu_command.h
++++ b/viogpu3d/viogpu_command.h
+@@ -162,6 +162,9 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
+     // complete without executing the DMA body.
+     BOOLEAN m_NullRendering;
+     BOOLEAN m_KmdAuthored;
++    // Set when PRESENT_WAIT releases the commander's single running slot before
++    // parking so the `end:` epilogue does not call CommandFinished() twice.
++    BOOLEAN m_SlotReleased;
+ 
+     // Outstanding async submissions where `this` is the complete_ctx.
+     // Tracked so the dtor can assert no callback is still pending.

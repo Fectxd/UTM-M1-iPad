@@ -1,0 +1,6 @@
+# Upstream this patch series applies to (see README.md).
+REPO=https://github.com/utmapp/viogpu-wddm
+COMMIT=d25bb08c4a9cfb034f4db9ea9e2982a8be02e86b
+# Base driver package whose user-mode drivers (Triton, Venus) are packaged
+# unless a Triton build overrides neptune_umd_arm64.dll / neptune_umd_ec.dll.
+UMD_PACKAGE=https://github.com/utmapp/viogpu-wddm/releases/download/v0.6/viogpu3d-arm64x-signed.zip

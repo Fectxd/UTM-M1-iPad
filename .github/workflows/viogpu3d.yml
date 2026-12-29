@@ -1,0 +1,108 @@
+name: viogpu3d driver (ARM64, patch series)
+on:
+  # build on demand only (keeps runner use down; see patches/viogpu3d/README.md)
+  workflow_dispatch:
+    inputs:
+      triton_release:
+        description: 'Fectxd/mesa release tag with neptune_umd_arm64.dll / neptune_umd_ec.dll (empty = the v0.6 UMD)'
+        required: false
+        default: ''
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      # patches and upstream sources must keep their exact line endings for git am
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: patches/viogpu3d
+      - name: Upstream + patch series
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $u = @{}; Get-Content patches/viogpu3d/UPSTREAM | Where-Object { $_ -match '^\w+=' } | ForEach-Object { $k, $v = $_ -split '=', 2; $u[$k] = $v }
+          "upstream $($u.REPO) @ $($u.COMMIT)"
+          Invoke-WebRequest "$($u.REPO)/archive/$($u.COMMIT).zip" -OutFile up.zip
+          Expand-Archive up.zip -DestinationPath up
+          Move-Item (Get-ChildItem up -Directory | Select-Object -First 1).FullName src
+          Set-Location src
+          git init -q; git add -A; git -c user.name=ci -c user.email=ci@local commit -qm upstream
+          foreach ($p in Get-ChildItem ../patches/viogpu3d/*.patch | Sort-Object Name) {
+            "apply $($p.Name)"
+            git -c user.name=ci -c user.email=ci@local am -q $p.FullName
+            if ($LASTEXITCODE) { throw "patch $($p.Name) does not apply" }
+          }
+          git log --oneline
+          "UMD_PACKAGE=$($u.UMD_PACKAGE)" >> $env:GITHUB_ENV
+          "UPSTREAM_SHORT=$($u.COMMIT.Substring(0,10))" >> $env:GITHUB_ENV
+      - name: User-mode drivers
+        shell: pwsh
+        env:
+          TRITON: ${{ github.event.inputs.triton_release }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest $env:UMD_PACKAGE -OutFile umdpkg.zip
+          Expand-Archive umdpkg.zip -DestinationPath umdpkg
+          New-Item -ItemType Directory -Force umd | Out-Null
+          Get-ChildItem umdpkg -Recurse -File | Where-Object { $_.Name -match '^(neptune_umd.*\.dll|vulkan_virtio.*\.dll|virtio_icd\.json)$' } | Copy-Item -Destination umd
+          if ($env:TRITON) {
+            foreach ($n in 'neptune_umd_arm64.dll', 'neptune_umd_ec.dll') {
+              Invoke-WebRequest "https://github.com/Fectxd/mesa/releases/download/$env:TRITON/$n" -OutFile "umd/$n"
+            }
+          }
+          Get-ChildItem umd | ForEach-Object { "{0,-28} {1}" -f $_.Name, $_.VersionInfo.FileVersion }
+      - name: Build (upstream build system: stampinf generates the INF, PackOne + inf2cat package it)
+        shell: cmd
+        env:
+          TRITON: ${{ github.event.inputs.triton_release }}
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe`) do set "MSBUILD=%%i"
+          set "VIOGPU_KMD_REVISION=%UPSTREAM_SHORT%-utm-%GITHUB_SHA:~0,7%"
+          set "VIOGPU_UMD_REVISION=v0.6"
+          if defined TRITON set "VIOGPU_UMD_REVISION=v0.6-%TRITON%"
+          rem InfVerif / ApiValidator load x86-only helpers that fail on the hosted runner after compile and link
+          "%MSBUILD%" src\viogpu.sln -nologo -maxCpuCount -verbosity:minimal -t:viogpu3d "-p:Configuration=Win11 Release" -p:Platform=ARM64 -p:SkipPackageVerification=true -p:ApiValidator_Enable=false "-p:VIOGPU_UMD_DIR=%CD%\umd" "-flp:LogFile=%CD%\build.log;Verbosity=normal"
+      - name: Sign and package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = 'src/viogpu3d/Install/Win11/ARM64'
+          if (-not (Test-Path "$pkg/viogpu3d.inf")) { $pkg = (Get-ChildItem src -Recurse -Filter viogpu3d.inf | Where-Object FullName -match '\\Install\\' | Select-Object -First 1).Directory.FullName }
+          if (-not $pkg) { throw 'no packaged viogpu3d.inf (see build-log artifact)' }
+          "package: $pkg"
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $ver = (Get-ChildItem $kits -Directory | Where-Object Name -like '10.*' | Sort-Object Name | Select-Object -Last 1).Name
+          $env:PATH = "$kits\$ver\x64;$env:PATH"
+          # The repository's fixed test certificate: import VirtIOTestCert.cer once on the guest
+          foreach ($f in "$pkg/viogpu3d.sys", "$pkg/viogpu3d.cat") {
+            signtool sign /fd sha256 /f src/build/VirtIOTestCert.pfx $f
+            if ($LASTEXITCODE) { throw "signtool failed on $f" }
+          }
+          $inf = "$pkg/viogpu3d.inf"
+          Select-String -Path $inf -Pattern '^DriverVer|MSISupported|^;   (viogpu-wddm|mesa)'
+          # dxgkrnl fails AddDevice (0xC0000182, code 31) unless DriverVer equals the UMD file version
+          $dv = ((Select-String -Path $inf -Pattern '^DriverVer').Line -split ',')[-1].Trim()
+          Get-ChildItem $pkg -Filter *.dll | ForEach-Object {
+            $fv = $_.VersionInfo.FileVersion
+            "{0,-26} {1}" -f $_.Name, $fv
+            if ($_.Name -like 'neptune_umd*' -and $fv -and ($fv -replace '\s.*','') -ne $dv) { throw "$($_.Name) version $fv != DriverVer $dv" }
+          }
+          New-Item -ItemType Directory -Force out/viogpu3d | Out-Null
+          Copy-Item "$pkg/*" out/viogpu3d -Recurse
+          Copy-Item src/build/VirtIOTestCert.cer out/
+          # Flip-queue depth switch (read at boot by DriverEntry; 1 is the built-in default)
+          foreach ($n in 1, 2, 3) {
+            $reg = "Windows Registry Editor Version 5.00`r`n`r`n[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\VioGpu3D\Parameters]`r`n`"MaxQueuedFlips`"=dword:0000000$n`r`n"
+            [IO.File]::WriteAllText("out/flip-queue-$n.reg", $reg, [Text.Encoding]::Unicode)
+          }
+          git -C src log --format='%h %s' | Out-File -Encoding utf8 out/PATCHES.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: viogpu3d-arm64
+          path: out

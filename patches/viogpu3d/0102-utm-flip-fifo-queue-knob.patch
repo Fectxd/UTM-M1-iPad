@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 13:53:45 +0800
+Subject: [PATCH 6/7] viogpu3d: queue flips in order (FIFO) and make the depth
+ a knob
+
+UTM fork.  MaxQueuedFlipOnVSync comes from Parameters\MaxQueuedFlips
+(1..3, default 1).  With a depth above 1 the KMD also reports
+FlipOnVSyncWithNoWait (dxgkrnl otherwise keeps the queue at 1), latches
+every SetVidPnSourceAddress address in a 4-deep FIFO and reports exactly
+one of them per vsync, promotes only the oldest pending frame, and
+promotes on the vsync tick only -- so every queued MMIO flip is confirmed.
+Depth 1 keeps the upstream behaviour exactly.
+
+Measured (M1 iPad, GFXBench Aztec 720p): no frame-rate change at depth 2
+or 3 in any mode, so the default stays 1; the knob is kept for testing.
+---
+ viogpu3d/driver.cpp         | 23 +++++++++++++++++++++-
+ viogpu3d/viogpu_adapter.cpp | 21 ++++++++++++++++++--
+ viogpu3d/viogpu_vidpn.cpp   | 38 +++++++++++++++++++++++++++++++++----
+ viogpu3d/viogpu_vidpn.h     | 13 +++++++++++++
+ 4 files changed, 88 insertions(+), 7 deletions(-)
+
+diff --git a/viogpu3d/driver.cpp b/viogpu3d/driver.cpp
+index 6057bae..0fecd6c 100644
+--- a/viogpu3d/driver.cpp
++++ b/viogpu3d/driver.cpp
+@@ -41,6 +41,14 @@
+ #pragma code_seg("INIT")
+ 
+ int nDebugLevel;
++
++// Flips dxgkrnl may queue ahead of the vsync (DXGK_DRIVERCAPS
++// MaxQueuedFlipOnVSync).  Parameters\MaxQueuedFlips, clamped to 1..3.
++// Default 1: a deeper queue measured no gain (the frame rate comes from the
++// flip model / independent flip, not the queue depth), and a desktop that
++// had run with 2 showed purple garbage on redraw after a fullscreen
++// independent-flip app exited.
++ULONG g_VioGpuMaxQueuedFlips = 1;
+ int virtioDebugLevel;
+ int bDebugPrint;
+ int bBreakAlways;
+@@ -107,7 +115,9 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
+     RtlCopyMemory(path, pRegistryPath->Buffer, pRegistryPath->Length);
+     RtlCopyMemory((PUCHAR)path + pRegistryPath->Length, paramsSuffix, sizeof(paramsSuffix));
+ 
+-    RTL_QUERY_REGISTRY_TABLE query[2];
++    ULONG maxQueuedFlips = g_VioGpuMaxQueuedFlips;
++
++    RTL_QUERY_REGISTRY_TABLE query[3];
+     RtlZeroMemory(query, sizeof(query));
+     // DbgPrint verbosity (TRACE_LEVEL_*).  Absent or 0 keeps the
+     // compiled-in level, which is silent unless DBG_VERBOSE was defined --
+@@ -118,6 +128,12 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
+     query[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+     query[0].DefaultData = &defaultValue;
+     query[0].DefaultLength = sizeof(defaultValue);
++    query[1].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
++    query[1].Name = (PWSTR)L"MaxQueuedFlips";
++    query[1].EntryContext = &maxQueuedFlips;
++    query[1].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
++    query[1].DefaultData = &g_VioGpuMaxQueuedFlips;
++    query[1].DefaultLength = sizeof(g_VioGpuMaxQueuedFlips);
+ 
+     NTSTATUS status = RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, path, query, NULL, NULL);
+     ExFreePoolWithTag(path, VIOGPU3D_REGPATH_TAG);
+@@ -131,6 +147,11 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
+     {
+         nDebugLevel = (int)debugLevel;
+     }
++    if (maxQueuedFlips >= 1 && maxQueuedFlips <= 3)
++    {
++        g_VioGpuMaxQueuedFlips = maxQueuedFlips;
++    }
++    DbgPrint(TRACE_LEVEL_WARNING, ("%s MaxQueuedFlipOnVSync=%u\n", __FUNCTION__, g_VioGpuMaxQueuedFlips));
+ }
+ 
+ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_STRING *pRegistryPath)
+diff --git a/viogpu3d/viogpu_adapter.cpp b/viogpu3d/viogpu_adapter.cpp
+index bcd5e30..a56d7b2 100644
+--- a/viogpu3d/viogpu_adapter.cpp
++++ b/viogpu3d/viogpu_adapter.cpp
+@@ -38,6 +38,8 @@
+ #include "viogpudo.tmh"
+ #endif
+ 
++extern ULONG g_VioGpuMaxQueuedFlips; // driver.cpp
++
+ // UMD<->KMD ABI (viogpum.h, mirrored in mesa's wddm_hw.h).  The sizes are the
+ // same for 32- and 64-bit user mode; a change here is a protocol break.
+ C_ASSERT(sizeof(VIOGPU_ADAPTERINFO) == 32);
+@@ -1086,12 +1088,27 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
+                 // 0 forever, refresh stats collapsed (~2 Hz), and UWP
+                 // apps never dismissed their splash (calc blank).
+                 pDriverCaps->FlipCaps.FlipOnVSyncMmIo = TRUE;
++                // MaxQueuedFlipOnVSync alone leaves the queue at 1 (measured:
++                // DWMCount - VsyncCount == 1 in 373/377 waits); dxgkrnl lets the
++                // pipeline run ahead of the vsync only when the flip does not
++                // stall it.  Paired with the in-order latch FIFO in
++                // VioGpuVidPN (every latched address is reported exactly once).
++                if (g_VioGpuMaxQueuedFlips > 1)
++                {
++                    pDriverCaps->FlipCaps.FlipOnVSyncWithNoWait = TRUE;
++                }
+ 
+                 // 0 told dxgkrnl this display can't queue flips at all;
+                 // windowed flip-model (composition) presents were never
+                 // bound by DWM (calc/UWP splash-blank, d3dtest9 probe
+-                // invisible). Allow one queued flip per vsync.
+-                pDriverCaps->MaxQueuedFlipOnVSync = 1;
++                // invisible).  Queue depth: default 2 (Parameters\MaxQueuedFlips, 1..3):
++                // with 1 the compositor's next flip cannot be queued until
++                // the current one completes at the vsync, which serialises
++                // every windowed frame behind the display.  The vsync
++                // reports the latched (newest promoted) address, and dxgkrnl
++                // completes every older queued flip with it, exactly as a
++                // real CRTC that latches its last MMIO write.
++                pDriverCaps->MaxQueuedFlipOnVSync = g_VioGpuMaxQueuedFlips;
+ 
+                 pDriverCaps->MemoryManagementCaps.SectionBackedPrimary = TRUE;
+ 
+diff --git a/viogpu3d/viogpu_vidpn.cpp b/viogpu3d/viogpu_vidpn.cpp
+index 57a59ef..21e4611 100644
+--- a/viogpu3d/viogpu_vidpn.cpp
++++ b/viogpu3d/viogpu_vidpn.cpp
+@@ -5,6 +5,9 @@
+ #include "edid.h"
+ #include "trace.h"
+ 
++extern ULONG g_VioGpuMaxQueuedFlips; // driver.cpp
++static inline BOOLEAN VioGpuFifoFlips() { return g_VioGpuMaxQueuedFlips > 1; }
++
+ static const LONGLONG kVsyncPeriodFallback100ns = 166666LL; // 60 Hz
+ 
+ // Convert a D3DDDI_RATIONAL refresh rate into a 100ns timer period.
+@@ -2582,7 +2585,9 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
+     // token check would swallow the arm of a producer that latched in the
+     // window: that flip would never scan out, its address would never be
+     // reported, and dxgkrnl would wait on it forever.
+-    if (!InterlockedExchange(&m_shouldFlip, 0))
++    // FIFO mode: latched addresses still waiting to be reported keep the
++    // promote running one frame per vsync until they are drained.
++    if (!InterlockedExchange(&m_shouldFlip, 0) && !(VioGpuFifoFlips() && m_latchedCount != 0))
+     {
+         return FALSE;
+     }
+@@ -2606,7 +2611,10 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
+         // newest frame is shown anyway rather than freezing the display
+         // (and a genuinely wedged GPU still surfaces as a TDR elsewhere).
+         LONG pick = -1;
+-        for (LONG i = (LONG)m_flipQCount - 1; i >= 0; i--)
++        // FIFO mode: only the oldest entry is a candidate (one frame per
++        // vsync, nothing skipped); otherwise the newest retired one.
++        const LONG first = VioGpuFifoFlips() ? 0 : (LONG)m_flipQCount - 1;
++        for (LONG i = first; i >= 0; i--)
+         {
+             const ULONGLONG tok = m_flipQueue[(m_flipQHead + i) % VIOGPU_FLIP_QUEUE_DEPTH].Token;
+             // Per-token, not a max-of-retired watermark: tokens come from one
+@@ -2634,7 +2642,7 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
+                 return FALSE;
+             }
+             timedOut = TRUE;
+-            pick = (LONG)m_flipQCount - 1;
++            pick = VioGpuFifoFlips() ? 0 : (LONG)m_flipQCount - 1;
+         }
+         // Steal the picked entry's reference; drop everything older.
+         for (LONG i = 0; i <= pick; i++)
+@@ -2713,6 +2721,13 @@ BOOLEAN VioGpuVidPN::TryPromoteFlip()
+     // Published only after the scanout was emitted: from here the vsync may
+     // tell dxgkrnl this flip retired.
+     oldIrql = AcquireSourceLock();
++    if (VioGpuFifoFlips() && m_latchedCount != 0)
++    {
++        // Report the oldest latched flip; the rest wait for later vsyncs.
++        address = m_latchedAddr[m_latchedHead];
++        m_latchedHead = (m_latchedHead + 1) % VIOGPU_LATCH_FIFO_DEPTH;
++        m_latchedCount--;
++    }
+     m_displayedAddress = address;
+     ReleaseSourceLock(oldIrql);
+ 
+@@ -2856,8 +2871,10 @@ void VioGpuVidPN::FlipThread(void *ctx)
+             vidpn->ArmVsyncTimer(FALSE);
+             vidpn->Flip();
+         }
+-        else
++        else if (!VioGpuFifoFlips())
+         {
++            // FIFO mode promotes on the vsync tick only, so each vsync
++            // retires exactly one latched flip.
+             vidpn->TryPromoteFlip();
+         }
+     }
+@@ -2954,6 +2971,19 @@ NTSTATUS VioGpuVidPN::SetVidPnSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS
+     VioGpuAllocation *oldRes = m_sourceRes;
+     m_sourceAddress = pSetVidPnSourceAddress->PrimaryAddress;
+     m_sourceRes = newRes;
++    if (VioGpuFifoFlips())
++    {
++        if (m_latchedCount == VIOGPU_LATCH_FIFO_DEPTH)
++        {
++            // More than advertised outstanding: overwrite the oldest slot,
++            // as a real flip-pending register would.
++            m_latchedHead = (m_latchedHead + 1) % VIOGPU_LATCH_FIFO_DEPTH;
++            m_latchedCount--;
++        }
++        m_latchedAddr[(m_latchedHead + m_latchedCount) % VIOGPU_LATCH_FIFO_DEPTH] =
++            pSetVidPnSourceAddress->PrimaryAddress;
++        m_latchedCount++;
++    }
+     ReleaseSourceLock(oldIrql);
+ 
+     if (oldRes)
+diff --git a/viogpu3d/viogpu_vidpn.h b/viogpu3d/viogpu_vidpn.h
+index 003a2f3..83ee357 100644
+--- a/viogpu3d/viogpu_vidpn.h
++++ b/viogpu3d/viogpu_vidpn.h
+@@ -279,6 +279,19 @@ class VioGpuVidPN
+     // and only after the scanout has been emitted.
+     PHYSICAL_ADDRESS m_displayedAddress = {0};
+ 
++    // In-order FIFO of the addresses DxgkDdiSetVidPnSourceAddress latched and
++    // no vsync has reported yet (used when MaxQueuedFlipOnVSync > 1).  With a
++    // queue deeper than one, dxgkrnl has several MMIO flips outstanding and
++    // each must be confirmed by a vsync reporting ITS address: reporting only
++    // the newest leaves the skipped ones unconfirmed forever.  So every
++    // promote scans out the oldest pending frame and publishes the oldest
++    // latched address -- one frame per vsync, like a CRTC with a multi-deep
++    // flip-pending register.  Guarded by m_sourceLock.
++#define VIOGPU_LATCH_FIFO_DEPTH 4
++    PHYSICAL_ADDRESS m_latchedAddr[VIOGPU_LATCH_FIFO_DEPTH] = {};
++    ULONG m_latchedHead = 0;
++    volatile ULONG m_latchedCount = 0;
++
+     // Signalled from the present-fence completion DPC so a flip whose token
+     // just retired scans out immediately instead of waiting for the next
+     // vsync tick (which would add up to a full refresh period of latency).
