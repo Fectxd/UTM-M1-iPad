@@ -108,11 +108,20 @@
 -(void)initPointerInteraction {
     [self.mtkView addInteraction:[[UIPointerInteraction alloc] initWithDelegate:self]];
     
+    // trackpad / Magic Mouse: smooth scrolling with inertia
     UIPanGestureRecognizer *scroll = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(gestureScroll:)];
-    scroll.allowedScrollTypesMask = UIScrollTypeMaskAll;
+    scroll.allowedScrollTypesMask = UIScrollTypeMaskContinuous;
     scroll.minimumNumberOfTouches = 0;
     scroll.maximumNumberOfTouches = 0;
     [self.mtkView addGestureRecognizer:scroll];
+    // UTM fork: a mouse wheel notch arrives as a small discrete pan that the
+    // smooth path divides by kScrollSpeedReduction, so one notch rounded to
+    // nothing.  Send exactly one wheel click per notch instead.
+    UIPanGestureRecognizer *wheel = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(gestureScrollWheel:)];
+    wheel.allowedScrollTypesMask = UIScrollTypeMaskDiscrete;
+    wheel.minimumNumberOfTouches = 0;
+    wheel.maximumNumberOfTouches = 0;
+    [self.mtkView addGestureRecognizer:wheel];
 }
 
 - (BOOL)hasTouchpadPointer {
@@ -180,6 +189,23 @@
 
 - (IBAction)gestureScroll:(UIPanGestureRecognizer *)sender {
     [self scrollWithInertia:sender];
+}
+
+- (IBAction)gestureScrollWheel:(UIPanGestureRecognizer *)sender {
+    if (sender.state != UIGestureRecognizerStateBegan && sender.state != UIGestureRecognizerStateChanged) {
+        return;
+    }
+    CGPoint translation = [sender translationInView:sender.view];
+    [sender setTranslation:CGPointZero inView:sender.view];
+    CGFloat dy = translation.y;
+    if (dy == 0) {
+        return;
+    }
+    if ([self boolForSetting:@"InvertScroll"]) {
+        dy = -dy;
+    }
+    // same sign convention as moveMouseScroll: positive scrolls down
+    [self.vmInput sendMouseScroll:(dy > 0 ? kCSInputScrollDown : kCSInputScrollUp) buttonMask:self.mouseButtonDown dy:0];
 }
 
 @end
