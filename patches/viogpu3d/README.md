@@ -3,7 +3,10 @@
 Built by `.github/workflows/viogpu3d.yml`: fetch upstream at `UPSTREAM`'s
 `COMMIT`, `git am` every `*.patch` here in name order, build with upstream's
 MSBuild project (INF generated from source, catalog signed with the
-`build/VirtIOTestCert` test certificate), package the user-mode drivers.
+`build/VirtIOTestCert` test certificate), package the user-mode drivers:
+Triton built from `patches/triton` (input `umd: triton`, the default) or
+the binaries of `UMD_PACKAGE` (input `umd: v0.6`). Venus Vulkan and the
+WOW64 Direct3D DLL always come from `UMD_PACKAGE`.
 
 | Patch | Origin | Drop when |
 |---|---|---|
