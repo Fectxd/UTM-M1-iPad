@@ -16,6 +16,17 @@
 
 import Foundation
 
+/// UTM fork: display upscaler (raw values are stored in the config and match
+/// CSMetalRendererUpscaler).
+enum UTMDisplayUpscaler: Int, Codable, CaseIterable, Identifiable {
+    case none = 0
+    case metalFX = 1
+    case lanczos = 2
+    case ravu = 3
+
+    var id: Int { rawValue }
+}
+
 /// Settings for a single display.
 struct UTMQemuConfigurationDisplay: Codable, Identifiable {
     /// Hardware card to emulate.
@@ -41,6 +52,10 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
     /// If true, use the true (retina) resolution of the display. Otherwise, use the percieved resolution.
     var isNativeResolution: Bool = false
     
+    /// UTM fork: how the display is enlarged when the guest renders below the screen's native
+    /// resolution (Retina Mode off): the sampler alone, MetalFX, Lanczos or RAVU.
+    var upscaler: UTMDisplayUpscaler = .none
+    
     let id = UUID()
     
     enum CodingKeys: String, CodingKey {
@@ -50,6 +65,8 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
         case upscalingFilter = "UpscalingFilter"
         case downscalingFilter = "DownscalingFilter"
         case isNativeResolution = "NativeResolution"
+        case isMetalFXUpscaling = "MetalFXUpscaling"
+        case upscaler = "Upscaler"
     }
     
     init() {
@@ -63,6 +80,11 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
         upscalingFilter = try values.decode(QEMUScaler.self, forKey: .upscalingFilter)
         downscalingFilter = try values.decode(QEMUScaler.self, forKey: .downscalingFilter)
         isNativeResolution = try values.decode(Bool.self, forKey: .isNativeResolution)
+        if let mode = try values.decodeIfPresent(UTMDisplayUpscaler.self, forKey: .upscaler) {
+            upscaler = mode
+        } else if try values.decodeIfPresent(Bool.self, forKey: .isMetalFXUpscaling) == true {
+            upscaler = .metalFX // configs from the MetalFX-toggle builds
+        }
     }
     
     func encode(to encoder: Encoder) throws {
@@ -73,6 +95,7 @@ struct UTMQemuConfigurationDisplay: Codable, Identifiable {
         try container.encode(upscalingFilter, forKey: .upscalingFilter)
         try container.encode(downscalingFilter, forKey: .downscalingFilter)
         try container.encode(isNativeResolution, forKey: .isNativeResolution)
+        try container.encode(upscaler, forKey: .upscaler)
     }
 }
 

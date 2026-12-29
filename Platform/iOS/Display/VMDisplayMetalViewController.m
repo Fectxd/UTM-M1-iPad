@@ -123,6 +123,10 @@ static void UTMKeysCapture(BOOL on) {
     
     [self.renderer changeUpscaler:self.delegate.qemuDisplayUpscaler
                        downscaler:self.delegate.qemuDisplayDownscaler];
+    // UTM fork: display upscaler (display settings, only with Retina Mode off)
+    if ([(id)self.delegate respondsToSelector:@selector(qemuDisplayUpscalerMode)]) {
+        self.renderer.upscaler = (CSMetalRendererUpscaler)self.delegate.qemuDisplayUpscalerMode;
+    }
     
     self.mtkView.delegate = self.renderer;
     // UTM fork (power): draw only when the renderer has a new frame instead of

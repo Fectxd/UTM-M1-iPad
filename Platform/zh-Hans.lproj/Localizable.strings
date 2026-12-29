@@ -3012,3 +3012,14 @@ VMWizardOSMacView */
 /* No comment provided by engineer. */
 "Zoom" = "缩放";
 
+
+/* UTM fork: MetalFX upscaling */
+"MetalFX Upscaling" = "MetalFX 放大";
+"Renders the guest at a lower resolution and enlarges it with MetalFX, which keeps it sharper than the upscaling filter. Needs iOS 16 or macOS 13." = "虚拟机以较低分辨率渲染，再用 MetalFX 放大到屏幕，比普通放大过滤更清晰。需要 iOS 16 或 macOS 13。";
+
+/* UTM fork: display upscalers */
+"Upscaler" = "放大方式";
+"Upscaling filter only" = "仅用放大过滤";
+"Lanczos (sharp)" = "Lanczos（锐利）";
+"RAVU (text and lines, 2x)" = "RAVU（文字和线条，2 倍）";
+"The guest renders at a lower resolution and is enlarged to the screen. MetalFX suits games; Lanczos and RAVU keep text and thin lines crisp (RAVU only at exactly 2x, otherwise Lanczos)." = "虚拟机以较低分辨率渲染，再放大到屏幕。MetalFX 适合游戏；Lanczos 和 RAVU 能让文字和细线条保持清晰（RAVU 只在正好 2 倍时使用，其他倍数改用 Lanczos）。";

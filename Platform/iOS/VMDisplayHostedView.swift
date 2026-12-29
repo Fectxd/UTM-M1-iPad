@@ -52,6 +52,11 @@ struct VMDisplayHostedView: UIViewControllerRepresentable {
             vmConfig.displays[device.configIndex].isNativeResolution
         }
         
+        @MainActor var qemuDisplayUpscalerMode: Int {
+            let display = vmConfig.displays[device.configIndex]
+            return display.isNativeResolution ? 0 : display.upscaler.rawValue
+        }
+        
         @MainActor var qemuHasClipboardSharing: Bool {
             vmConfig.sharing.hasClipboardSharing
         }
