@@ -77,6 +77,16 @@ static void *startProcess(void *args) {
             unsetenv("UTM_HALT_POLL_US");
         }
     }
+    /* UTM fork: native BC textures.  Services/UTMNativeBC.m (iOS targets)
+     * installs them when UTM loads and leaves the outcome in the environment;
+     * DXMT's winemetal reads UTM_NATIVE_BC_ACTIVE.  Put it in this VM's log. */
+    {
+        const char *bcStatus = getenv("UTM_NATIVE_BC_STATUS");
+        NSLog(@"utm-bc-native: %s", bcStatus ? bcStatus : "not built into this target");
+        if (!getenv("UTM_NATIVE_BC_ACTIVE")) {
+            setenv("UTM_NATIVE_BC_ACTIVE", "0", 1);
+        }
+    }
     
     const char *currentDirectoryPath = self.currentDirectoryUrl.path.UTF8String;
     if (currentDirectoryPath) {
