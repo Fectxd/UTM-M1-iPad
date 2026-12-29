@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:12:53 +0800
+Subject: [PATCH 03/12] dxmt: request MTLTextureUsageShaderAtomic only on
+ Apple9+ GPUs
+
+UTM fork (iPadOS 16).  ShaderAtomic (0x20) is iOS 17 API; iPadOS 16 Metal
+asserts on it (Ludashi, any UAV R32 texture).  The compile-time availability
+check did not take effect, so gate the usage on the GPU family for both
+textures and buffer-backed texture views.
+
+In UTM builds since fe20c08 / a3b171d (2026-12-16): Ludashi no longer
+hits the Metal assertion on iPadOS 16.3.
+---
+ src/d3d11/d3d11_resource_helper.cpp | 6 +++++-
+ src/dxmt/dxmt_buffer.cpp            | 4 +++-
+ 2 files changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_resource_helper.cpp b/src/d3d11/d3d11_resource_helper.cpp
+index 6624ed6..bff5cdc 100644
+--- a/src/d3d11/d3d11_resource_helper.cpp
++++ b/src/d3d11/d3d11_resource_helper.cpp
+@@ -360,7 +360,11 @@ CreateMTLTextureDescriptorInternal(
+           metal_format.PixelFormat == WMTPixelFormatR32Sint ||
+           (metal_format.PixelFormat == WMTPixelFormatRG32Uint &&
+            pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple8))) {
+-        metal_usage |= WMTTextureUsageShaderAtomic;
++        // UTM fork: MTLTextureUsageShaderAtomic (0x20) is iOS 17 API and
++        // iPadOS 16 Metal asserts on it; the compile-time availability check
++        // did not take effect here, so only request it on Apple9+ GPUs.
++        if (pDevice->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9))
++          metal_usage |= WMTTextureUsageShaderAtomic;
+       }
+     }
+     // decoder not supported: D3D11_BIND_DECODER, D3D11_BIND_VIDEO_ENCODER
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 26af9de..10d5ee5 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -133,7 +133,9 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
+       usage |= WMTTextureUsageShaderWrite;
+       if (format == WMTPixelFormatR32Uint || format == WMTPixelFormatR32Sint ||
+           (format == WMTPixelFormatRG32Uint && device_.supportsFamily(WMTGPUFamilyApple8))) {
+-        usage |= WMTTextureUsageShaderAtomic;
++        // UTM fork: ShaderAtomic (0x20) is iOS 17 API; iPadOS 16 Metal asserts on it
++        if (device_.supportsFamily(WMTGPUFamilyApple9))
++          usage |= WMTTextureUsageShaderAtomic;
+       }
+     }
+     info.usage = usage;
+-- 
+2.47.3
+

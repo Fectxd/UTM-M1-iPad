@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:12:53 +0800
+Subject: [PATCH 06/12] d3d11: wait for in-flight chunks before destroying a
+ device
+
+UTM fork (Neptune).  The command queue belongs to the container and
+outlives the device, but chunks still in flight hold raw pointers into the
+device's pipeline cache.  Under Neptune devices come and go with every
+guest process, and freeing the cache before the encode thread finished
+crashed in dxmt-encode-thread.  Drop the contexts first (they commit), then
+wait for everything committed so far.
+
+In UTM builds since 39bd535 (2026-12-22).
+---
+ src/d3d11/d3d11_device.cpp | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 689da15..ee5fa50 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -44,6 +44,22 @@ const GUID kGpaUUID = {0xccffef16,
+ class MTLD3D11DeviceImpl final : public MTLD3D11Device, public IMTLD3D11DeviceExt, public IMTLSwapChainFactory {
+ friend class MTLD3D11DXGIDevice;
+ public:
++  /* UTM fork: the command queue belongs to the container and outlives this
++   * object, but chunks still in flight hold raw pointers into
++   * pipeline_cache_ (FinalizeCurrentRenderPipeline captures the compiled
++   * pipeline).  Under Neptune devices come and go with every guest process,
++   * and freeing the cache before the encode thread is done crashed in
++   * dxmt-encode-thread.  Drop the contexts first (they commit), then wait for
++   * everything committed so far before the members are destroyed. */
++  ~MTLD3D11DeviceImpl() {
++    d3d10_.reset();
++    context_.reset();
++    auto &queue = device_.queue();
++    uint64_t last = queue.CurrentSeqId();
++    if (last > 1)
++      queue.WaitCPUFence(last - 1);
++  }
++
+   MTLD3D11DeviceImpl(
+       MTLDXGIObject<IMTLDXGIDevice> *container, IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL FeatureLevel,
+       UINT FeatureFlags, Device &device
+-- 
+2.47.3
+

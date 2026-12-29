@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:12:53 +0800
+Subject: [PATCH 09/12] d3d11: guard Metal mesh-pipeline draws on pre-Apple9
+ GPUs (UTM_MESH_MODE)
+
+UTM fork (M1, iPadOS 16).  Tessellation and non-passthrough geometry
+shaders run as Metal mesh pipelines; on M1 / iPadOS 16.3 tessellation
+through them panics the AGX firmware (factor 4 always, factor 1
+intermittently), while geometry shaders alone are stable.  UTM_MESH_MODE
+(set by UTM) selects: 0 skip tessellation + GS, 1 skip tessellation (the
+default), 2/6/7/3/4 clamp the tessellation factor to 1/2/3/4/8, 5 factor 8
+but skip GS.  Skipped draws are logged once (utm-tess); utm-gs logs mesh
+PSO creation (at most 200).
+
+Known cost: Direct2D draws curved, anti-aliased geometry with tessellation
+(hs_04 / ds_02 patches), so ring shapes show wedge artefacts in mode 1.
+
+In UTM builds since ea8d85c (2026-12-16); default mode 1 since 3c64733
+(2026-12-20).
+---
+ src/d3d11/d3d11_context_impl.cpp | 45 ++++++++++++++++++++++++++++++++
+ src/d3d11/d3d11_pipeline_gs.cpp  | 14 +++++++++-
+ src/d3d11/d3d11_pipeline_ts.cpp  | 24 ++++++++++++++++-
+ 3 files changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index e2851fa..20f5075 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -20,7 +20,28 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <atomic>
+ #include "Metal.hpp"
++
++#include <cstdlib>
++namespace {
++/* UTM fork: experiment switch for the mesh-pipeline GPU-firmware panics on
++ * M1 / iPadOS 16 (set by UTM from Settings > UTM > Mesh Pipeline Test):
++ * 0 skip tessellation + GS (safe)  1 GS only        2 tess factor<=1 + GS
++ * 3 tess factor<=4 + GS            4 tess<=8 + GS   5 tess<=8, skip GS
++ * 6 tess factor<=2 + GS            7 tess factor<=3 + GS
++ * Default 1: any tessellation through the mesh pipeline can panic the AGX
++ * firmware on M1/iPadOS 16.3 (factor 4 always, factor 1 intermittently);
++ * geometry shaders alone are stable. */
++int UtmMeshMode() {
++  static int mode = [] {
++    const char *v = getenv("UTM_MESH_MODE");
++    int m = v ? atoi(v) : 1;
++    return (m < 0 || m > 7) ? 1 : m;
++  }();
++  return mode;
++}
++} // namespace
+ #include "d3d11_annotation.hpp"
+ #include "d3d11_context.hpp"
+ #include "d3d11_device_child.hpp"
+@@ -5170,7 +5191,26 @@ public:
+   template <bool IndexedDraw>
+   DrawCallStatus
+   FinalizeCurrentRenderPipeline() {
++    // UTM fork experiment: tessellation and non-passthrough geometry shaders
++    // run as Metal mesh pipelines; on pre-Apple9 GPUs (M1/M2 on iPadOS 16)
++    // these are suspected of crashing the GPU firmware.  Skip such draws.
++    const bool pre_apple9 = !device->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9);
++    const int mesh_mode = UtmMeshMode();
++    const bool skip_tess = pre_apple9 && (mesh_mode == 0 || mesh_mode == 1);
++    const bool skip_gs = pre_apple9 && (mesh_mode == 0 || mesh_mode == 5);
++    {
++      static bool logged = false;
++      if (pre_apple9 && !logged) { logged = true; WARN("utm: mesh pipeline test mode ", mesh_mode); }
++    }
+     if (state_.ShaderStages[PipelineStage::Hull].Shader) {
++      if (skip_tess) {
++        static bool utm_tess_warned = false;
++        if (!utm_tess_warned) {
++          utm_tess_warned = true;
++          WARN("utm-tess: skipping tessellation draws (mesh pipeline unsafe on this GPU, mode ", mesh_mode, ")");
++        }
++        return DrawCallStatus::Invalid;
++      }
+       return FinalizeTessellationRenderPipeline<IndexedDraw>();
+     }
+     if (cmdbuf_state == CommandBufferState::RenderPipelineReady)
+@@ -5178,6 +5218,11 @@ public:
+     auto GS = GetManagedShader<PipelineStage::Geometry>();
+     if (GS) {
+       if (GS->reflection().GeometryShader.GSPassThrough == ~0u) {
++        if (skip_gs) {
++          static bool warned = false;
++          if (!warned) { warned = true; WARN("utm: skipping geometry shader draws (mesh pipeline experiment)"); }
++          return DrawCallStatus::Invalid;
++        }
+         return FinalizeGeometryRenderPipeline<IndexedDraw>();
+       }
+     }
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index 3bc45fa..2030757 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -33,7 +33,7 @@ public:
+         depth_stencil_format(pDesc->DepthStencilFormat), device_(pDevice),
+         pBlendState(pDesc->BlendState),
+         RasterizationEnabled(pDesc->RasterizationEnabled),
+-        SampleCount(pDesc->SampleCount) {
++        SampleCount(pDesc->SampleCount), GSStripTopology_(pDesc->GSStripTopology) {
+     if (pDesc->RasterizationEnabled && !pDesc->PixelShader)
+       num_rtvs = 0;
+     uint32_t unorm_output_reg_mask = 0;
+@@ -146,6 +146,17 @@ public:
+ 
+     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+ 
++    {
++      static std::atomic<unsigned> utm_gs_logged{0};
++      if (utm_gs_logged.fetch_add(1) < 200) {
++        WARN(
++            "utm-gs: mesh PSO ", state_mesh_ == nullptr ? "FAILED" : "ok", " strip_topology=", unsigned(GSStripTopology_),
++            " ps=", PixelShader ? 1 : 0, " nrt=", num_rtvs, " rt0=", num_rtvs ? unsigned(rtv_formats[0]) : 0u,
++            " depth=", unsigned(depth_stencil_format), " samples=", SampleCount, " raster=", RasterizationEnabled ? 1 : 0
++        );
++      }
++    }
++
+     if (state_mesh_ == nullptr) {
+       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
+       /* Same undefined-behavior escape hatch as the ordinary graphics
+@@ -193,6 +204,7 @@ private:
+   WMT::Reference<WMT::RenderPipelineState> state_mesh_;
+   bool RasterizationEnabled;
+   UINT SampleCount;
++  bool GSStripTopology_;
+ 
+   CompiledShader *VertexShader;
+   CompiledShader *PixelShader;
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index 0ca6ca2..5c762d9 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -17,6 +17,26 @@
+  */
+ 
+ #include "Metal.hpp"
++
++#include <cstdlib>
++namespace {
++/* UTM fork: experiment switch for the mesh-pipeline GPU-firmware panics on
++ * M1 / iPadOS 16 (set by UTM from Settings > UTM > Mesh Pipeline Test):
++ * 0 skip tessellation + GS (safe)  1 GS only        2 tess factor<=1 + GS
++ * 3 tess factor<=4 + GS            4 tess<=8 + GS   5 tess<=8, skip GS
++ * 6 tess factor<=2 + GS            7 tess factor<=3 + GS
++ * Default 1: any tessellation through the mesh pipeline can panic the AGX
++ * firmware on M1/iPadOS 16.3 (factor 4 always, factor 1 intermittently);
++ * geometry shaders alone are stable. */
++int UtmMeshMode() {
++  static int mode = [] {
++    const char *v = getenv("UTM_MESH_MODE");
++    int m = v ? atoi(v) : 1;
++    return (m < 0 || m > 7) ? 1 : m;
++  }();
++  return mode;
++}
++} // namespace
+ #include "airconv_public.h"
+ #include "d3d11_device.hpp"
+ #include "d3d11_pipeline.hpp"
+@@ -59,7 +79,9 @@ public:
+ 
+     if (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9)) {
+       // indeed this value might be too conservative
+-      max_potential_factor = std::min(8u, max_potential_factor);
++      const int mode = UtmMeshMode();
++      const uint32_t clamp = mode == 2 ? 1u : mode == 6 ? 2u : mode == 7 ? 3u : mode == 3 ? 4u : 8u;
++      max_potential_factor = std::min(clamp, max_potential_factor);
+     }
+     if ((float)max_potential_factor < hull_reflection.Tessellator.MaxFactor) {
+       WARN("maxtessfactor(", hull_reflection.Tessellator.MaxFactor,
+-- 
+2.47.3
+
