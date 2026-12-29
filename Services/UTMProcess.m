@@ -56,6 +56,27 @@ static void *startProcess(void *args) {
     }
     envp[envc] = NULL;
     setenv("TMPDIR", NSFileManager.defaultManager.temporaryDirectory.path.UTF8String, 1);
+    /* UTM fork: DXMT skips reloading render targets a pass's only draw
+     * overwrites (Settings > UTM > Skip Redundant Render Target Reloads). */
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"DXMTElideLoad"]) {
+        setenv("UTM_ELIDE_LOAD", "1", 1);
+    } else {
+        unsetenv("UTM_ELIDE_LOAD");
+    }
+    /* UTM fork: experimental scheduling switches (Settings > UTM). */
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"NPTRingInteractive"]) {
+        setenv("NPT_RING_QOS", "interactive", 1);
+    } else {
+        unsetenv("NPT_RING_QOS");
+    }
+    {
+        NSInteger pollUs = [NSUserDefaults.standardUserDefaults integerForKey:@"QEMUHaltPollUs"];
+        if (pollUs > 0) {
+            setenv("UTM_HALT_POLL_US", [NSString stringWithFormat:@"%ld", (long)pollUs].UTF8String, 1);
+        } else {
+            unsetenv("UTM_HALT_POLL_US");
+        }
+    }
     
     const char *currentDirectoryPath = self.currentDirectoryUrl.path.UTF8String;
     if (currentDirectoryPath) {

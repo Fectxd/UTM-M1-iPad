@@ -205,3 +205,7 @@
 
 /* UTM fork: Vulkan without the private 4K IPA granule (16K + blob alignment) */
 "Vulkan 4K Memory Mapping" = "Vulkan 使用 4K 内存映射（上游行为，可能导致整机重启）";
+"Skip Redundant Render Target Reloads (Experimental)" = "跳过多余的渲染目标读回（实验）";
+"Neptune Rings on Performance Cores (Experimental)" = "Neptune 解码线程留在性能核（实验）";
+"vCPU Idle Polling (Experimental)" = "vCPU 空闲时短暂轮询（实验）";
+"Off" = "关闭";
