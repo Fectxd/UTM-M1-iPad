@@ -54,6 +54,7 @@ struct cs_entitlements {
 
 #define MEMLIMIT_GIB (1024) // note this is 1TiB of RAM which iOS devices should not pass anytime soon...
 #define MEMORYSTATUS_CMD_SET_MEMLIMIT_PROPERTIES (7)
+#define MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES (8)
 
 typedef struct memorystatus_memlimit_properties {
     int32_t memlimit_active;
@@ -337,6 +338,18 @@ bool jb_enable_ptrace_hack(void) {
     
     return true;
 #endif
+}
+
+/// UTM fork: current active jetsam limit in MB (or -1), and whether it is fatal.
+int32_t jb_get_memlimit_mb(bool *fatal) {
+    memorystatus_memlimit_properties_t prop = {0};
+    if (memorystatus_control(MEMORYSTATUS_CMD_GET_MEMLIMIT_PROPERTIES, getpid(), 0, (uintptr_t)&prop, sizeof(prop)) != 0) {
+        return -1;
+    }
+    if (fatal) {
+        *fatal = (prop.memlimit_active_attr & 0x1) != 0; /* MEMORYSTATUS_MEMLIMIT_ATTR_FATAL */
+    }
+    return prop.memlimit_active;
 }
 
 bool jb_increase_memlimit(void) {

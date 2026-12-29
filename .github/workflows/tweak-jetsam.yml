@@ -1,0 +1,62 @@
+name: Tweak - UTMJetsam (rootless deb)
+on:
+  push:
+    branches: [ios-atomic]
+    paths: ['tweak/utmjetsam/**', '.github/workflows/tweak-jetsam.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tweak/utmjetsam
+      - name: Build dylib (arm64 + arm64e) and package
+        run: |
+          set -e
+          mkdir -p "$HOME/bin"
+          curl -fL --retry 3 -o "$HOME/bin/ldid" "https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_$(uname -m | sed s/aarch64/arm64/)"
+          chmod +x "$HOME/bin/ldid"
+          export PATH="$HOME/bin:$PATH"
+          cd tweak/utmjetsam
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for a in arm64 arm64e; do
+            xcrun -sdk iphoneos clang -arch $a -isysroot "$SDK" -miphoneos-version-min=15.0 -O2 -dynamiclib \
+              -o UTMJetsam.$a.dylib UTMJetsam.c
+          done
+          lipo -create UTMJetsam.arm64.dylib UTMJetsam.arm64e.dylib -output UTMJetsam.dylib
+          ldid -S UTMJetsam.dylib
+          for a in arm64 arm64e; do
+            xcrun -sdk iphoneos clang -arch $a -isysroot "$SDK" -miphoneos-version-min=15.0 -O2 -dynamiclib -fobjc-arc \
+              -framework Foundation -o UTMKeys.$a.dylib UTMKeys.m
+          done
+          lipo -create UTMKeys.arm64.dylib UTMKeys.arm64e.dylib -output UTMKeys.dylib
+          ldid -S UTMKeys.dylib
+          D=pkg/var/jb/Library/MobileSubstrate/DynamicLibraries
+          mkdir -p "$D" pkg/DEBIAN
+          cp UTMJetsam.dylib UTMJetsam.plist UTMKeys.dylib UTMKeys.plist "$D/"
+          cp control pkg/DEBIAN/control
+          # build the .deb by hand (ar + tar), no dpkg needed
+          echo "2.0" > debian-binary
+          (cd pkg/DEBIAN && COPYFILE_DISABLE=1 tar --format ustar -czf ../../control.tar.gz .)
+          (cd pkg && COPYFILE_DISABLE=1 tar --format ustar --exclude ./DEBIAN -czf ../data.tar.gz ./var)
+          rm -f com.utm.jetsam_0.5.2_iphoneos-arm64.deb
+          # Xcode 26 ar writes a BSD symbol table instead of the members: write the ar archive ourselves
+          python3 - com.utm.jetsam_0.5.2_iphoneos-arm64.deb debian-binary control.tar.gz data.tar.gz <<'PY'
+          import sys, os
+          out = open(sys.argv[1], 'wb'); out.write(b'!<arch>\n')
+          for f in sys.argv[2:]:
+              d = open(f, 'rb').read()
+              out.write(('%-16s%-12d%-6d%-6d%-8s%-10d`\n' % (f, 0, 0, 0, '100644', len(d))).encode())
+              out.write(d + (b'\n' if len(d) % 2 else b''))
+          PY
+          test $(stat -f%z com.utm.jetsam_0.5.2_iphoneos-arm64.deb) -gt 10000
+          mkdir -p out && cp *.deb out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: utmjetsam-deb-${{ matrix.runner }}
+          path: tweak/utmjetsam/out
