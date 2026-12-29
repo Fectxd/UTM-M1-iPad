@@ -17,10 +17,13 @@
 #import "UTMLocationManager.h"
 #import "UTMLogging.h"
 @import CoreLocation;
+@import UIKit;
 
 @interface UTMLocationManager () <CLLocationManagerDelegate>
 
 @property (nonatomic) CLLocationManager *locationManager;
+@property (nonatomic) BOOL wanted;
+@property (nonatomic) BOOL running;
 
 @end
 
@@ -35,8 +38,15 @@
         UTMLocationManager *instance = sharedInstance;
         instance.locationManager = [[CLLocationManager alloc] init];
         instance.locationManager.delegate = instance;
-        instance.locationManager.desiredAccuracy = kCLLocationAccuracyBest;
+        // UTM fork: location is only a background keep-alive, the position is
+        // never used. Ask for the coarsest accuracy (cell/Wi-Fi, no GPS) and
+        // no movement updates, and only run it while UTM is in the background.
+        instance.locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers;
+        instance.locationManager.distanceFilter = CLLocationDistanceMax;
         instance.locationManager.pausesLocationUpdatesAutomatically = NO;
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserver:instance selector:@selector(appWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
+        [center addObserver:instance selector:@selector(appDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
     });
 
     return sharedInstance;
@@ -52,15 +62,53 @@
 - (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager {
     if (manager.authorizationStatus == kCLAuthorizationStatusDenied) {
         UTMLog(@"Location services are disabled in settings.");
-    } else {
-        [self startUpdatingLocation];
+    } else if (self.wanted && UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        [self beginUpdates];
     }
 }
 
-- (void)startUpdatingLocation {
-    [self.locationManager requestAlwaysAuthorization];
+- (void)appWillResignActive:(NSNotification *)notification {
+    if (self.wanted) {
+        [self beginUpdates];
+    }
+}
+
+- (void)appDidBecomeActive:(NSNotification *)notification {
+    [self endUpdates];
+}
+
+- (void)beginUpdates {
+    if (self.running) {
+        return;
+    }
     self.locationManager.allowsBackgroundLocationUpdates = YES;
     [self.locationManager startUpdatingLocation];
+    self.running = YES;
+    UTMLog(@"Background keep-alive: location updates started");
+}
+
+- (void)endUpdates {
+    if (!self.running) {
+        return;
+    }
+    [self.locationManager stopUpdatingLocation];
+    self.running = NO;
+    UTMLog(@"Background keep-alive: location updates stopped");
+}
+
+/// Called when a VM display appears: location will run only while UTM is in the background.
+- (void)startUpdatingLocation {
+    [self.locationManager requestAlwaysAuthorization];
+    self.wanted = YES;
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        [self beginUpdates];
+    }
+}
+
+/// Called when the VM display goes away: no keep-alive needed any more.
+- (void)stopUpdatingLocation {
+    self.wanted = NO;
+    [self endUpdates];
 }
 
 @end

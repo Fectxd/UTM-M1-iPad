@@ -46,6 +46,9 @@ public extension VMDisplayViewController {
             parent.setChildViewControllerForPointerLock(nil)
             UIPress.pressResponderOverride = nil
         }
+        #if !os(visionOS) && WITH_LOCATION_BACKGROUND
+        UTMLocationManager.sharedInstance().stopUpdatingLocation()
+        #endif
     }
     
     override func viewDidAppear(_ animated: Bool) {
