@@ -603,6 +603,19 @@ extension VMSessionState {
     func didEnterForeground() {
         #if !os(visionOS)
         logger.info("Entering foreground!")
+        // UTM fork: the guest clock falls behind while UTM is suspended in the
+        // background; push the host time through the guest agent on return,
+        // as UTM on macOS does after the Mac wakes (needs the guest agent).
+        if vmState == .started, let qemuVM = vm as? UTMQemuVirtualMachine {
+            Task {
+                do {
+                    try await qemuVM.guestAgent?.guestSetTime(NSDate.now.timeIntervalSince1970)
+                    logger.info("Guest time synchronised after returning to the foreground")
+                } catch {
+                    logger.info("Guest time sync failed: \(error.localizedDescription)")
+                }
+            }
+        }
         if (hasAutosave && vmState == .started) {
             logger.info("Deleting snapshot")
             vm.requestVmDeleteState()
