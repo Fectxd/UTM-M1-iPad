@@ -13,10 +13,10 @@
     {
       "identity" : "cocoaspice",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/utmapp/CocoaSpice.git",
+      "location" : "https://github.com/Fectxd/CocoaSpice.git",
       "state" : {
-        "branch" : "main",
-        "revision" : "e239fab0828ebafc3a5a973fa84039400d7ac703"
+        "branch" : "utm-ios",
+        "revision" : "348ad7d1b9d46e2579b0d9dce18e23b13240ede6"
       }
     },
     {
@@ -58,10 +58,10 @@
     {
       "identity" : "qemukit",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/utmapp/QEMUKit.git",
+      "location" : "https://github.com/Fectxd/QEMUKit.git",
       "state" : {
         "branch" : "main",
-        "revision" : "0a62428bba7b246d36a4852cddc4d5c79d98fafb"
+        "revision" : "f438e31d66d0eba7e89b0eb864f1445104e4c97a"
       }
     },
     {
