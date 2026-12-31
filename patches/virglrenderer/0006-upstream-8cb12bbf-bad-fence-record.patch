@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Wed, 23 Dec 2026 20:37:35 -0800
+Subject: [PATCH 4/5] server: end the connection after a bad fence record
+
+The fence thread left and nobody read the channel any more, so the proxy
+blocked for good once it was full, and the VM's GPU with it.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ server/render_context.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/server/render_context.c b/server/render_context.c
+index 5d51683..6520f9d 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -92,6 +92,10 @@ render_context_fence_thread(void *arg)
+           req.ring_index >= (uint32_t)ctx->timeline_count) {
+          render_log("fence channel: bad record (op %u ring %u); closing",
+                     req.header.op, req.ring_index);
++         /* Nobody drains the channel any more, so a proxy that goes on would
++          * wait for space in it.  End the context's connection. */
++         shutdown(ctx->fence_socket_fd, SHUT_RDWR);
++         shutdown(ctx->socket.fd, SHUT_RDWR);
+          break;
+       }
+ 
+-- 
+2.47.3
+

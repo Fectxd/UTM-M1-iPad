@@ -1,0 +1,244 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Wed, 23 Dec 2026 15:54:51 -0800
+Subject: [PATCH 2/5] proxy/server: keep the fence channel's server end until
+ it has arrived
+
+The proxy made the fence channel's socket pair, sent one end to the
+context's worker with SCM_RIGHTS and closed its own copy of that end at
+once.  Until the worker has received the message, the socket is then
+referenced by nothing but the message.  macOS collects sockets which are
+only reachable that way: the close of any unix socket on the system can
+start it, and it does not look for the message in the worker's main
+socket, but shuts the receive side of the socket in flight.  The worker
+gets a descriptor which reads end of file, and its fence thread leaves.
+The proxy is not told: its sends to the channel still succeed.
+
+Every event-ring fence of that context was lost then.  A Windows guest
+waited for the first of them forever, in the kernel, and the program
+could not be ended.  It needs a socket to be closed in the moment
+between the send and the receive, which the end of an earlier context's
+worker does, so it showed up at the start of programs which are started
+one after another.
+
+Keep our copy until the worker has the socket.  The worker's fence
+thread says so with one byte on the channel when it starts.  The proxy
+looks for the byte at each submit without waiting for it, since the
+request to attach the channel can be queued behind the worker's submits,
+and a reply on the main socket would be too.
+
+While the copy is held, sends to a dead worker succeed, so each submit
+also asks the main socket whether the worker is there.  A send must not
+block without a limit then either: our end of the channel is
+non-blocking, and a full channel is waited for only while the worker
+lives.  Once the copy is closed the channel is blocking again, and a send
+to a dead worker fails at once, as before.
+
+Fixes: 8dfa5b57 ("proxy/server: out-of-band SUBMIT_FENCE channel for event-ring fences")
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ server/render_context.c   |  5 +++
+ server/render_protocol.h  |  5 +++
+ src/proxy/proxy_context.c | 93 ++++++++++++++++++++++++++++++++++++---
+ src/proxy/proxy_context.h |  5 +++
+ 4 files changed, 101 insertions(+), 7 deletions(-)
+
+diff --git a/server/render_context.c b/server/render_context.c
+index c70afd0..5d51683 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -77,6 +77,11 @@ render_context_fence_thread(void *arg)
+ 
+    u_thread_setname("virgl-fence");
+ 
++   /* Tell the proxy that the socket has arrived, see render_protocol.h.  When
++    * this fails the proxy is gone, and the read below ends the thread. */
++   const uint8_t arrived = 1;
++   send(ctx->fence_socket_fd, &arrived, sizeof(arrived), MSG_NOSIGNAL);
++
+    for (;;) {
+       struct render_context_op_submit_fence_request req;
+       if (!render_context_fence_read_full(ctx->fence_socket_fd, &req,
+diff --git a/server/render_protocol.h b/server/render_protocol.h
+index c3bd2d0..a10d4e7 100644
+--- a/server/render_protocol.h
++++ b/server/render_protocol.h
+@@ -233,6 +233,11 @@ struct render_context_op_submit_fence_request {
+  * timeline range): the host pairs them with ARM commands and explicitly
+  * parks whichever side arrives first.  Low rings retire in dispatch order
+  * ("everything before me was consumed") and must stay on the main socket.
++ *
++ * There is no reply on the main socket.  The server thread sends one byte on
++ * the channel itself when it starts, the only data in that direction.  The
++ * client keeps its copy of the server's end until it has seen the byte: macOS
++ * can shut a socket which only a message in flight refers to.
+  */
+ struct render_context_op_attach_fence_socket_request {
+    struct render_context_op_header header;
+diff --git a/src/proxy/proxy_context.c b/src/proxy/proxy_context.c
+index 11e2187..9f78362 100644
+--- a/src/proxy/proxy_context.c
++++ b/src/proxy/proxy_context.c
+@@ -247,6 +247,16 @@ proxy_context_fence_socket_attach(struct proxy_context *ctx)
+       if (flags >= 0)
+          fcntl(fds[i], F_SETFD, flags | FD_CLOEXEC);
+    }
++   /* Non-blocking on our side only, until the worker has the socket: see
++    * proxy_context_fence_oob_submit.  On the descriptor, as macOS ignores
++    * MSG_DONTWAIT for a send. */
++   const int flags = fcntl(fds[0], F_GETFL);
++   if (flags < 0 || fcntl(fds[0], F_SETFL, flags | O_NONBLOCK) < 0) {
++      proxy_log("fence channel: O_NONBLOCK failed");
++      close(fds[0]);
++      close(fds[1]);
++      return false;
++   }
+ 
+    const struct render_context_op_attach_fence_socket_request req = {
+       .header.op = RENDER_CONTEXT_OP_ATTACH_FENCE_SOCKET,
+@@ -258,13 +268,64 @@ proxy_context_fence_socket_attach(struct proxy_context *ctx)
+       close(fds[1]);
+       return false;
+    }
+-   close(fds[1]);
++   /* Keep our copy of the worker's end until the worker has the socket.
++    * While a socket is referenced only by a message which nobody has received
++    * yet, macOS takes it for unreachable when it collects such sockets, which
++    * the close of any other unix socket on the system can start, and shuts its
++    * receive side.  The worker then reads end of file from a channel whose
++    * sends still succeed, so every fence sent on it is lost. */
+    ctx->fence_socket_fd = fds[0];
++   ctx->fence_socket_peer_fd = fds[1];
+    proxy_log("fence channel attached for ctx %d (event-ring fences "
+              "out-of-band)", ctx->base.ctx_id);
+    return true;
+ }
+ 
++static void
++proxy_context_fence_socket_close(struct proxy_context *ctx)
++{
++   if (ctx->fence_socket_fd >= 0)
++      close(ctx->fence_socket_fd);
++   if (ctx->fence_socket_peer_fd >= 0)
++      close(ctx->fence_socket_peer_fd);
++   ctx->fence_socket_fd = -2;
++   ctx->fence_socket_peer_fd = -1;
++}
++
++/* Drop our copy of the worker's end once the worker has said that it has the
++ * socket, with the one byte it ever sends on the channel.  Never waits for the
++ * byte: the attach request may be queued behind the worker's submits.
++ *
++ * Our copy also keeps sends to a dead worker succeeding.  While it is held,
++ * the main socket is asked whether the worker is still there; afterwards a
++ * send fails by itself.  Returns false when the channel is of no use. */
++static bool
++proxy_context_fence_socket_check_arrived(struct proxy_context *ctx)
++{
++   if (ctx->fence_socket_peer_fd < 0)
++      return true;
++
++   uint8_t arrived;
++   ssize_t r;
++   do {
++      r = recv(ctx->fence_socket_fd, &arrived, sizeof(arrived), MSG_DONTWAIT);
++   } while (r < 0 && errno == EINTR);
++
++   if (r > 0) {
++      close(ctx->fence_socket_peer_fd);
++      ctx->fence_socket_peer_fd = -1;
++      /* From now on the death of the worker ends a send which waits for
++       * space, and such a send goes on as soon as there is any. */
++      const int flags = fcntl(ctx->fence_socket_fd, F_GETFL);
++      if (flags >= 0)
++         fcntl(ctx->fence_socket_fd, F_SETFL, flags & ~O_NONBLOCK);
++      return true;
++   }
++
++   return r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
++          proxy_socket_is_connected(&ctx->socket);
++}
++
+ static bool
+ proxy_context_fence_oob_submit(struct proxy_context *ctx,
+                                uint32_t flags,
+@@ -275,6 +336,12 @@ proxy_context_fence_oob_submit(struct proxy_context *ctx,
+       ctx->fence_socket_fd = -2;
+    if (ctx->fence_socket_fd < 0)
+       return false;
++   if (!proxy_context_fence_socket_check_arrived(ctx)) {
++      proxy_log("fence channel: the worker is gone; falling back to the main "
++                "socket");
++      proxy_context_fence_socket_close(ctx);
++      return false;
++   }
+ 
+    const struct render_context_op_submit_fence_request req = {
+       .header.op = RENDER_CONTEXT_OP_SUBMIT_FENCE,
+@@ -287,12 +354,24 @@ proxy_context_fence_oob_submit(struct proxy_context *ctx,
+    while (left) {
+       const ssize_t s = send(ctx->fence_socket_fd, cur, left, MSG_NOSIGNAL);
+       if (s < 0) {
+-         if (errno == EINTR || errno == EAGAIN)
++         const int err = errno;
++         if (err == EINTR)
++            continue;
++         /* The channel is full.  With our copy of the worker's end still
++          * held it stays so when the worker dies: before waiting for space,
++          * ask the main socket whether the worker is there. */
++         if ((err == EAGAIN || err == EWOULDBLOCK) &&
++             proxy_socket_is_connected(&ctx->socket)) {
++            struct pollfd poll_fd = {
++               .fd = ctx->fence_socket_fd,
++               .events = POLLOUT,
++            };
++            poll(&poll_fd, 1, 100);
+             continue;
++         }
+          proxy_log("fence channel: send failed (errno %d); falling back to "
+-                   "the main socket", errno);
+-         close(ctx->fence_socket_fd);
+-         ctx->fence_socket_fd = -2;
++                   "the main socket", err);
++         proxy_context_fence_socket_close(ctx);
+          return false;
+       }
+       cur += s;
+@@ -633,8 +712,7 @@ proxy_context_destroy(struct virgl_context *base)
+    if (!proxy_client_destroy_context(ctx->client, ctx->base.ctx_id))
+       proxy_log("failed to destroy ctx %d", ctx->base.ctx_id);
+ 
+-   if (ctx->fence_socket_fd >= 0)
+-      close(ctx->fence_socket_fd);
++   proxy_context_fence_socket_close(ctx);
+ 
+    if (ctx->sync_thread.fence_eventfd >= 0) {
+       if (ctx->sync_thread.created) {
+@@ -834,6 +912,7 @@ proxy_context_create(uint32_t ctx_id,
+    proxy_socket_init(&ctx->socket, ctx_fd);
+    ctx->capset_id = capset_id;
+    ctx->fence_socket_fd = -1;
++   ctx->fence_socket_peer_fd = -1;
+    ctx->shmem.fd = -1;
+    mtx_init(&ctx->timeline_mutex, mtx_plain);
+    mtx_init(&ctx->free_fences_mutex, mtx_plain);
+diff --git a/src/proxy/proxy_context.h b/src/proxy/proxy_context.h
+index d018b7f..78ed614 100644
+--- a/src/proxy/proxy_context.h
++++ b/src/proxy/proxy_context.h
+@@ -41,6 +41,11 @@ struct proxy_context {
+     * from the submit_fence caller thread. */
+    int fence_socket_fd;
+ 
++   /* Our copy of the worker's end of that socket, or -1.  Held until the
++    * worker has said that it has the socket, see
++    * proxy_context_fence_socket_check_arrived. */
++   int fence_socket_peer_fd;
++
+    /* this tracks resources early attached in get_blob */
+    struct hash_table *resource_table;
+ 
+-- 
+2.47.3
+

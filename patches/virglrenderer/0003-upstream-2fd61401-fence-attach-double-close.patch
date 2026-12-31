@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Wed, 23 Dec 2026 19:44:50 -0800
+Subject: [PATCH 1/5] server: close the descriptor of a failed fence channel
+ attach once
+
+render_context_dispatch closes the descriptors of a request that failed.
+The handler closed its descriptor as well, and with thread workers the
+second close could hit a descriptor of another context.
+
+Fixes: 8dfa5b57 ("proxy/server: out-of-band SUBMIT_FENCE channel for event-ring fences")
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ server/render_context.c | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/server/render_context.c b/server/render_context.c
+index 91f187c..c70afd0 100644
+--- a/server/render_context.c
++++ b/server/render_context.c
+@@ -112,7 +112,6 @@ render_context_dispatch_attach_fence_socket(struct render_context *ctx,
+    }
+    if (ctx->fence_thread_created) {
+       render_log("attach_fence_socket: already attached");
+-      close(fds[0]);
+       return false;
+    }
+ 
+@@ -120,7 +119,6 @@ render_context_dispatch_attach_fence_socket(struct render_context *ctx,
+    if (thrd_create(&ctx->fence_thread, render_context_fence_thread, ctx) !=
+        thrd_success) {
+       render_log("attach_fence_socket: thrd_create failed");
+-      close(ctx->fence_socket_fd);
+       ctx->fence_socket_fd = -1;
+       return false;
+    }
+-- 
+2.47.3
+

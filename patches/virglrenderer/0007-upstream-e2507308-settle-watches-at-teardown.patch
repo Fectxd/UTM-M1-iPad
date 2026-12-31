@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Thu, 17 Dec 2026 00:31:41 -0800
+Subject: [PATCH 5/5] neptune: run the releases still watching a ring when the
+ context goes
+
+A COM_RELEASE ordered after other rings is deferred with a watch on each
+ring that has not yet decoded past the position the guest named, and runs
+when the last watch settles: as the ring's head passes it, or when
+DESTROY_RING retires the ring.  The context's teardown stopped and freed
+its rings without settling their watches, so a release still waiting
+there -- a process killed while one of its rings was busy -- never ran:
+the back end's object kept its reference, and the deferred entry leaked
+with it.
+
+Teardown settles every ring's watches once every ring is stopped, before
+any is freed, as npt_ring_retire does for one ring.
+
+test_neptune_ring_submit: a release ordered after a peer reaching a
+position it has not reached, and the context destroyed: the object is
+released at teardown.
+
+Assisted-by: Claude:claude-opus-5-5
+
+[Fectxd: adapted to utmapp/virglrenderer dd0652b, whose teardown stopped and
+destroyed each ring in one loop: now stop all, settle all watches, destroy
+all.  The test file is not included.]
+---
+ src/neptune/npt_context.c | 17 ++++++++++++-----
+ src/neptune/npt_ring.c    |  9 +++++++++
+ src/neptune/npt_ring.h    |  5 +++++
+ 3 files changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index fcb0252..ef51413 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -1262,11 +1262,18 @@ npt_context_destroy(struct npt_context *ctx)
+     * mid-teardown. */
+    npt_context_ring_monitor_fini(ctx);
+ 
+-   /* Context destruction is single-threaded; no ring_mutex needed. */
+-   list_for_each_entry_safe (struct npt_ring, ring, &ctx->rings, head) {
++   /* Context destruction is single-threaded; no ring_mutex needed.
++    * Stop every ring before freeing any: a ring waiting on a peer
++    * (WAIT_PEER) wakes from that one's stop still holding it. */
++   list_for_each_entry (struct npt_ring, ring, &ctx->rings, head)
+       npt_ring_stop(ring);
++   /* Nothing more is decoded: every deferred release watching a ring has
++    * what it waits for, and runs now, while the back end's objects are
++    * all there. */
++   list_for_each_entry (struct npt_ring, ring, &ctx->rings, head)
++      npt_ring_settle_all_watches(ring);
++   list_for_each_entry_safe (struct npt_ring, ring, &ctx->rings, head)
+       npt_ring_destroy(ring);
+-   }
+ 
+    for (uint32_t i = 0; i < ARRAY_SIZE(ctx->sync_queues); i++) {
+       if (ctx->sync_queues[i]) {
+@@ -1281,8 +1288,8 @@ npt_context_destroy(struct npt_context *ctx)
+    npt_event_drain_parked_fences(ctx);
+    npt_event_fini(ctx);
+ 
+-   /* Every ring was destroyed above, which settled every watch and ran
+-    * every deferred release. */
++   /* Every watch of every ring was settled above, which ran every
++    * deferred release. */
+    assert(list_is_empty(&ctx->deferred_releases));
+    cnd_destroy(&ctx->ring_cond);
+    free(ctx->destroyed_ring_ids);
+diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
+index d9ad264..79e6d19 100644
+--- a/src/neptune/npt_ring.c
++++ b/src/neptune/npt_ring.c
+@@ -787,6 +787,15 @@ npt_ring_settle_watches(struct npt_ring *ring, uint32_t head)
+    npt_ring_settle_list(ring->context, &settled);
+ }
+ 
++void
++npt_ring_settle_all_watches(struct npt_ring *ring)
++{
++   struct list_head settled;
++   list_inithead(&settled);
++   npt_ring_detach_watches(ring, 0, true, &settled);
++   npt_ring_settle_list(ring->context, &settled);
++}
++
+ bool
+ npt_ring_write_extra(struct npt_ring *ring, size_t offset, uint32_t val)
+ {
+diff --git a/src/neptune/npt_ring.h b/src/neptune/npt_ring.h
+index 24611b2..e4c03af 100644
+--- a/src/neptune/npt_ring.h
++++ b/src/neptune/npt_ring.h
+@@ -265,6 +265,11 @@ npt_ring_watch_add(struct npt_ring *ring, struct npt_ring_watch *watch);
+ void
+ npt_ring_settle_watches(struct npt_ring *ring, uint32_t head);
+ 
++/* Settle every watch of a ring npt_ring_stop has stopped: nothing more is
++ * decoded there.  The caller holds no ring lock. */
++void
++npt_ring_settle_all_watches(struct npt_ring *ring);
++
+ static inline void
+ npt_ring_set_status_bits(struct npt_ring *ring, uint32_t mask)
+ {
+-- 
+2.47.3
+
