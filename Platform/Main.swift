@@ -90,6 +90,7 @@ class Main {
         utmRaiseFileLimit()
         utmObserveAppStateForMemlimit()
         startMemoryMonitor()
+        startFdMonitor()
         #endif
         UTMApp.main()
     }
@@ -171,15 +172,85 @@ private func utmRaiseFileLimit() {
     var rl = rlimit()
     if getrlimit(RLIMIT_NOFILE, &rl) == 0 {
         let before = rl.rlim_cur
-        rl.rlim_cur = min(rl.rlim_max, rlim_t(OPEN_MAX))
-        if setrlimit(RLIMIT_NOFILE, &rl) != 0 {
-            rl.rlim_cur = min(rl.rlim_max, 4096)
-            _ = setrlimit(RLIMIT_NOFILE, &rl)
+        // UTM fork: the kernel's per-process ceiling, not OPEN_MAX (10240),
+        // bounds what setrlimit accepts; ask it and take as much as allowed.
+        var maxFiles: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        let kernelMax: rlim_t = sysctlbyname("kern.maxfilesperproc", &maxFiles, &size, nil, 0) == 0 && maxFiles > 0
+            ? rlim_t(maxFiles) : rlim_t(OPEN_MAX)
+        var applied = false
+        for target in [min(rl.rlim_max, kernelMax), min(rl.rlim_max, rlim_t(OPEN_MAX)), min(rl.rlim_max, 4096)] where !applied {
+            rl.rlim_cur = target
+            applied = setrlimit(RLIMIT_NOFILE, &rl) == 0
         }
         var now = rlimit()
         _ = getrlimit(RLIMIT_NOFILE, &now)
-        logger.info("FD: limit \(before) -> \(now.rlim_cur) (hard \(rl.rlim_max))")
+        utmFdLimit = Int(now.rlim_cur)
+        logger.info("FD: limit \(before) -> \(now.rlim_cur) (hard \(rl.rlim_max), kern.maxfilesperproc \(maxFiles))")
     }
+}
+
+// MARK: - fd census (UTM fork)
+/// Running out of descriptors kills the Neptune proxy and blanks the guest's
+/// display after hours of use.  Once a minute, count this process's
+/// descriptors by kind with a single proc_pidinfo(PROC_PIDLISTFDS) call; log
+/// when the total moved by 64 or more since the last line (and every 30
+/// minutes), and every minute while above 75 % of the limit, so a long
+/// session shows which kind grows.
+private var utmFdLimit = 0
+private var fdTimer: DispatchSourceTimer?
+private var fdLastLogged = -1
+private var fdLastLogTime: UInt64 = 0
+
+@_silgen_name("proc_pidinfo")
+private func utm_proc_pidinfo(_ pid: Int32, _ flavor: Int32, _ arg: UInt64,
+                              _ buffer: UnsafeMutableRawPointer?, _ size: Int32) -> Int32
+
+private func utmFdCensus() -> (total: Int, byType: [Int: Int])? {
+    let PROC_PIDLISTFDS: Int32 = 1
+    let entrySize = 8 // struct proc_fdinfo { int32_t proc_fd; uint32_t proc_fdtype; }
+    let needed = utm_proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, nil, 0)
+    guard needed > 0 else { return nil }
+    let capacity = Int(needed) + 64 * entrySize
+    let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 4)
+    defer { buffer.deallocate() }
+    let got = utm_proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, buffer, Int32(capacity))
+    guard got > 0 else { return nil }
+    var byType: [Int: Int] = [:]
+    let count = Int(got) / entrySize
+    for i in 0..<count {
+        let type = buffer.load(fromByteOffset: i * entrySize + 4, as: UInt32.self)
+        byType[Int(type), default: 0] += 1
+    }
+    return (count, byType)
+}
+
+private func startFdMonitor() {
+    // PROX_FDTYPE_*: 1 vnode (files), 2 socket, 3 POSIX shm, 4 POSIX sem,
+    // 5 kqueue, 6 pipe
+    let names: [Int: String] = [1: "file", 2: "socket", 3: "shm", 4: "sem", 5: "kqueue", 6: "pipe"]
+    fdLastLogTime = DispatchTime.now().uptimeNanoseconds
+    let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+    timer.schedule(deadline: .now() + 60, repeating: 60, leeway: .seconds(10))
+    timer.setEventHandler {
+        guard let census = utmFdCensus() else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let high = utmFdLimit > 0 && census.total * 4 > utmFdLimit * 3
+        guard high || fdLastLogged < 0 || abs(census.total - fdLastLogged) >= 64 ||
+              now &- fdLastLogTime >= 1_800_000_000_000 else { return }
+        fdLastLogged = census.total
+        fdLastLogTime = now
+        let parts = census.byType.sorted { $0.value > $1.value }
+            .map { "\(names[$0.key] ?? "type\($0.key)") \($0.value)" }.joined(separator: ", ")
+        let line = "FD: \(census.total) open of \(utmFdLimit) (\(parts))"
+        if high {
+            logger.error("\(line) -- above 75 % of the limit")
+        } else {
+            logger.info("\(line)")
+        }
+    }
+    timer.resume()
+    fdTimer = timer
 }
 
 private func utmOpenFileCount() -> Int {
