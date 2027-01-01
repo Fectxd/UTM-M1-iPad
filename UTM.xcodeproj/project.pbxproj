@@ -970,6 +970,8 @@
 		CEB63A7B24F469E300CAF323 /* UTMJailbreak.m in Sources */ = {isa = PBXBuildFile; fileRef = CEB63A7924F469E300CAF323 /* UTMJailbreak.m */; };
 		FD7ABC0A2F00000000000002 /* UTMNativeBC.m in Sources */ = {isa = PBXBuildFile; fileRef = FD7ABC0A2F00000000000001 /* UTMNativeBC.m */; settings = {COMPILER_FLAGS = "-fno-objc-arc"; }; };
 		FD7ABC0A2F00000000000003 /* UTMNativeBC.m in Sources */ = {isa = PBXBuildFile; fileRef = FD7ABC0A2F00000000000001 /* UTMNativeBC.m */; settings = {COMPILER_FLAGS = "-fno-objc-arc"; }; };
+		FD7ABC0A2F00000000000012 /* UTMTessProbe.m in Sources */ = {isa = PBXBuildFile; fileRef = FD7ABC0A2F00000000000011 /* UTMTessProbe.m */; };
+		FD7ABC0A2F00000000000013 /* UTMTessProbe.m in Sources */ = {isa = PBXBuildFile; fileRef = FD7ABC0A2F00000000000011 /* UTMTessProbe.m */; };
 		CEBBF1A524B56A2900C15049 /* UTMDataExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEBBF1A424B56A2900C15049 /* UTMDataExtension.swift */; };
 		CEBBF1A724B5730F00C15049 /* UTMDataExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = CEBBF1A624B5730F00C15049 /* UTMDataExtension.swift */; };
 		CEBBF1A824B921F000C15049 /* VMDetailsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE2D954B24AD4F980059923A /* VMDetailsView.swift */; };
@@ -2363,6 +2365,7 @@
 		CEB63A7824F468BA00CAF323 /* UTMJailbreak.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = UTMJailbreak.h; sourceTree = "<group>"; };
 		CEB63A7924F469E300CAF323 /* UTMJailbreak.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = UTMJailbreak.m; sourceTree = "<group>"; };
 		FD7ABC0A2F00000000000001 /* UTMNativeBC.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = UTMNativeBC.m; sourceTree = "<group>"; };
+		FD7ABC0A2F00000000000011 /* UTMTessProbe.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = UTMTessProbe.m; sourceTree = "<group>"; };
 		CEBBF1A424B56A2900C15049 /* UTMDataExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMDataExtension.swift; sourceTree = "<group>"; };
 		CEBBF1A624B5730F00C15049 /* UTMDataExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UTMDataExtension.swift; sourceTree = "<group>"; };
 		CEBDA1D424D69DB20010B5EC /* VMDisplayQemuMetalWindowController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VMDisplayQemuMetalWindowController.swift; sourceTree = "<group>"; };
@@ -3390,6 +3393,7 @@
 				CE2D954624AD4F980059923A /* UTMExtensions.swift */,
 				CEB63A7924F469E300CAF323 /* UTMJailbreak.m */,
 				FD7ABC0A2F00000000000001 /* UTMNativeBC.m */,
+				FD7ABC0A2F00000000000011 /* UTMTessProbe.m */,
 				CEB63A7824F468BA00CAF323 /* UTMJailbreak.h */,
 				846F8D592E3891FE0037162B /* UTMKeyboardShortcuts.swift */,
 				CE059DC6243E9E3400338317 /* UTMLocationManager.h */,
@@ -4777,6 +4781,7 @@
 				841E58CB28937EE200137A20 /* UTMExternalSceneDelegate.swift in Sources */,
 				CEB63A7A24F469E300CAF323 /* UTMJailbreak.m in Sources */,
 				FD7ABC0A2F00000000000002 /* UTMNativeBC.m in Sources */,
+				FD7ABC0A2F00000000000012 /* UTMTessProbe.m in Sources */,
 				846F8D5D2E3891FE0037162B /* UTMKeyboardShortcuts.swift in Sources */,
 				841619B228431DA5000034B2 /* UTMQemuConfigurationQEMU.swift in Sources */,
 				843BF82428441EAD0029D60D /* UTMQemuConfigurationDisplay.swift in Sources */,
@@ -4840,6 +4845,7 @@
 				84E3A91B2946D2590024A740 /* UTMMenuBarExtraScene.swift in Sources */,
 				CEB63A7B24F469E300CAF323 /* UTMJailbreak.m in Sources */,
 				FD7ABC0A2F00000000000003 /* UTMNativeBC.m in Sources */,
+				FD7ABC0A2F00000000000013 /* UTMTessProbe.m in Sources */,
 				83A004BB26A8CC95001AC09E /* UTMDownloadTask.swift in Sources */,
 				848A98B0286A0F74006F0550 /* UTMAppleConfiguration.swift in Sources */,
 				2C6D9E03256EE454003298E6 /* VMDisplayQemuTerminalWindowController.swift in Sources */,

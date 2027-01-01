@@ -279,6 +279,34 @@
 		</dict>
 		<dict>
 			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Title</key>
+			<string>Tessellation Probe (Runs Once, May Reboot the iPad)</string>
+			<key>Key</key>
+			<string>TessProbe</string>
+			<key>DefaultValue</key>
+			<integer>0</integer>
+			<key>Titles</key>
+			<array>
+				<string>Off</string>
+				<string>1: Native Tessellation</string>
+				<string>2: Old DXMT Style (Mesh Writes, Native Draws)</string>
+				<string>3: Mesh Control</string>
+			</array>
+			<key>Values</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+				<integer>3</integer>
+			</array>
+			<key>ExcludeTargets</key>
+			<array>
+				<string>iOS-Remote</string>
+			</array>
+		</dict>
+		<dict>
+			<key>Type</key>
 			<string>PSToggleSwitchSpecifier</string>
 			<key>Title</key>
 			<string>Neptune Rings on Performance Cores (Experimental)</string>

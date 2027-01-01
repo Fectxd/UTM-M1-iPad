@@ -207,6 +207,10 @@
 "Vulkan 4K Memory Mapping" = "Vulkan 使用 4K 内存映射（上游行为，可能导致整机重启）";
 "Skip Redundant Render Target Reloads (Experimental)" = "跳过多余的渲染目标读回（实验）";
 "Tessellation (Experimental, May Crash the iPad)" = "曲面细分（实验，可能导致 iPad 崩溃）";
+"Tessellation Probe (Runs Once, May Reboot the iPad)" = "曲面细分探针（只运行一次，可能让 iPad 重启）";
+"1: Native Tessellation" = "1：原生细分";
+"2: Old DXMT Style (Mesh Writes, Native Draws)" = "2：旧版 DXMT 方式（mesh 写数据，原生细分绘制）";
+"3: Mesh Control" = "3：mesh 对照组";
 "Neptune Rings on Performance Cores (Experimental)" = "Neptune 解码线程留在性能核（实验）";
 "vCPU Idle Polling (Experimental)" = "vCPU 空闲时短暂轮询（实验）";
 "Off" = "关闭";
