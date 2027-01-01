@@ -6,11 +6,15 @@ only the patch that no longer applies.
 
 | Directory | Upstream (pin) | Applied by |
 |---|---|---|
-| `dxmt/` | utmapp/dxmt `DXMT_COMMIT` in `sources` | `scripts/build_dependencies.sh` (`DXMT_ONLY`) |
+| `dxmt/` | 3Shain/dxmt `DXMT_COMMIT` in `sources` (UTM's iOS port is patches 0001–0031) | `scripts/build_dependencies.sh` (`patch_dxmt`, both build paths) |
 | `qemu/` | `QEMU_SRC` tarball in `sources` (after UTM's `qemu-10.0.12-utm.patch`) | `scripts/build_dependencies.sh` (`QEMU_ONLY`) |
 | `virglrenderer/` | utmapp/virglrenderer `VIRGLRENDERER_COMMIT` in `sources` | `scripts/build_dependencies.sh` (`QEMU_ONLY`) |
+| `virglrenderer-next/` | utmapp/virglrenderer `dev/neptune-next`, `VIRGLRENDERER_NEXT_COMMIT` in `sources` | same, only with `VIRGL_NEXT=1` (ios-quick `virgl_next`) |
 | `viogpu3d/` | utmapp/viogpu-wddm, `viogpu3d/UPSTREAM` | `.github/workflows/viogpu3d.yml` |
 | `triton/` | utmapp/mesa `neptune`, `triton/UPSTREAM` | `.github/workflows/viogpu3d.yml` |
+
+A maintenance guide in Chinese (building, switches, logs, open issues) is
+`docs/维护手册.md`.
 
 `debug/` holds diagnostics (extra logs) that only a debug build applies
 (*iOS quick build* with `debug: true`); see `debug/README.md`.
