@@ -1,0 +1,1664 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 21:00:00 +0800
+Subject: [PATCH] d3d11: native Metal tessellation (UTM_MESH_MODE=8)
+
+UTM fork (M1, iPadOS 16).  Tessellation through DXMT's mesh pipeline
+panics the AGX firmware (GFX DATA ABORT in agx_background, 2026-12 and
+again 2027-01-01 with upstream's tessellation fixes).  A probe in UTM
+showed Metal's fixed-function tessellator does not: drawPatches at
+factors up to 64, and a mesh pass with rasterization off writing the
+factors and control points that drawPatches then reads, both ran clean.
+
+This brings back DXMT's former native pipeline (removed upstream in
+2025-08, eb20045 / 3f8e546 / d130625) on the current code:
+- the vertex-hull object function, in its native variant, writes control
+  points, patch constant scalars and MTL{Triangle,Quad}TessellationFactors
+  Half to device buffers (SM50_BINDING_INDEX_TESS_*) and launches no mesh
+  threadgroups;
+- the domain shader compiles to a post-tessellation vertex function
+  ([[patch_id]], [[position_in_patch]], air.patch), its outputs declared
+  like a vertex shader's (ds_vertex_output_handlers);
+- each render pass gets a second command list: the pass's VS+HS object
+  dispatches with their bindings and residency, replayed first, then a
+  buffer barrier (object -> vertex), then the pass's draws, where a
+  tessellation draw is drawPatches over every patch of every instance;
+- domain-stage resources bind to the vertex stage.
+Indirect tessellation draws and isoline/point output are skipped.
+
+Selected by UTM_MESH_MODE=8 (UTM: Settings > UTM > Tessellation); the
+shader variants hash the mode, so mesh and native compiles never mix.
+---
+ src/airconv/air_signature.cpp         |  35 +++
+ src/airconv/air_signature.hpp         |  12 +
+ src/airconv/airconv_public.h          |  16 ++
+ src/airconv/dxbc_converter.cpp        |  20 +-
+ src/airconv/dxbc_converter.hpp        |   9 +
+ src/airconv/dxbc_converter_ts.cpp     | 402 +++++++++++++++++++++++++++++++++-
+ src/airconv/dxbc_signature.cpp        |  52 +++++
+ src/d3d11/d3d11_context_impl.cpp      |  95 +++++++-
+ src/d3d11/d3d11_pipeline.hpp          |   7 +
+ src/d3d11/d3d11_pipeline_ts.cpp       | 183 +++++++++++++++-
+ src/d3d11/d3d11_shader.cpp            |   5 +
+ src/d3d12/d3d12_pipeline_graphics.cpp |   1 +
+ src/dxmt/dxmt_context.cpp             |  35 ++-
+ src/dxmt/dxmt_context.hpp             |  50 ++++-
+ src/dxmt/dxmt_utm_tess.hpp            |  24 ++
+ src/winemetal/unix/winemetal_unix.c   |  46 ++++
+ src/winemetal/winemetal.h             |  41 ++++
+ 17 files changed, 1012 insertions(+), 21 deletions(-)
+
+diff --git a/src/airconv/air_signature.cpp b/src/airconv/air_signature.cpp
+index b72ab6f..c74a556 100644
+--- a/src/airconv/air_signature.cpp
++++ b/src/airconv/air_signature.cpp
+@@ -795,6 +795,30 @@ auto FunctionSignatureBuilder::CreateFunction(
+             ->string("mtl_sample_mask");
+           return msl_uint.get_llvm_type(context);
+         },
++        [&](const InputPatchID &) {
++          metadata_field.string("air.patch_id")
++            ->string("air.arg_type_name")
++            ->string("uint") // HARDCODED
++            ->string("air.arg_name")
++            ->string("mtl_patch_id");
++          return msl_uint.get_llvm_type(context);
++        },
++        [&](const InputPositionInPatch &pip) {
++          if (pip.patch == PostTessellationPatch::triangle) {
++            metadata_field.string("air.position_in_patch")
++              ->string("air.arg_type_name")
++              ->string("float3") // HARDCODED
++              ->string("air.arg_name")
++              ->string("mtl_position_in_patch");
++            return msl_float3.get_llvm_type(context);
++          }
++          metadata_field.string("air.position_in_patch")
++            ->string("air.arg_type_name")
++            ->string("float2") // HARDCODED
++            ->string("air.arg_name")
++            ->string("mtl_position_in_patch");
++          return msl_float2.get_llvm_type(context);
++        },
+         [&](const InputPayload &payload) -> llvm::Type * {
+           metadata_field.string("air.payload")
+             ->string("air.arg_type_size")
+@@ -1009,6 +1033,17 @@ auto FunctionSignatureBuilder::CreateFunction(
+     );
+     function_def_tuple.push_back(tuple);
+   }
++  if (patch.has_value()) {
++    /* control points are pulled from a buffer, so the count is 0 */
++    auto tuple = MDTuple::get(
++      context,
++      {MDString::get(context, "air.patch"),
++       MDString::get(context, patch.value() == PostTessellationPatch::triangle ? "triangle" : "quad"),
++       MDString::get(context, "air.patch_control_point"),
++       ConstantAsMetadata::get(ConstantInt::get(context, APInt{32, 0}))}
++    );
++    function_def_tuple.push_back(tuple);
++  }
+   return std::make_pair(function, MDTuple::get(context, function_def_tuple));
+ };
+ 
+diff --git a/src/airconv/air_signature.hpp b/src/airconv/air_signature.hpp
+index 5561a6c..fbe9e6d 100644
+--- a/src/airconv/air_signature.hpp
++++ b/src/airconv/air_signature.hpp
+@@ -523,6 +523,13 @@ struct InputFrontFacing {};
+ struct InputInputCoverage {};
+ struct InputSampleIndex {};
+ 
++/* UTM fork: post-tessellation vertex functions (native Metal tessellation) */
++enum class PostTessellationPatch { triangle, quad };
++struct InputPatchID {};
++struct InputPositionInPatch {
++  PostTessellationPatch patch;
++};
++
+ struct InputPayload {
+   uint32_t size;
+ };
+@@ -608,6 +615,8 @@ using FunctionInput = template_concat_t<
+     InputPrimitiveID, InputViewportArrayIndex, InputRenderTargetArrayIndex,
+     InputFrontFacing, InputPosition, InputSampleIndex, //
+     InputFragmentStageIn, InputInputCoverage,
++    /* post-tessellation vertex (UTM fork) */
++    InputPatchID, InputPositionInPatch,
+     /* object & mesh */
+     InputPayload, InputMeshGridProperties, InputMesh,
+     /* kernel */
+@@ -642,6 +651,8 @@ public:
+   void UseEarlyFragmentTests() { early_fragment_tests = true; }
+   void UseMaxWorkgroupSize(uint32_t size) { max_work_group_size = size; }
+   void UseMaxMeshWorkgroupSize(uint32_t size) { max_mesh_work_group_size = size; }
++  /* UTM fork: marks a post-tessellation vertex function ([[patch(...)]]) */
++  void UsePatch(PostTessellationPatch patch_type) { patch = patch_type; }
+ 
+   auto CreateFunction(
+     std::string name, llvm::LLVMContext &context, llvm::Module &module,
+@@ -656,6 +667,7 @@ private:
+   bool early_fragment_tests = false;
+   uint32_t max_work_group_size = 0;
+   uint32_t max_mesh_work_group_size = 0;
++  std::optional<PostTessellationPatch> patch;
+ };
+ 
+ inline TextureKind to_air_resource_type(
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index b25284f..2ea1e6d 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -31,6 +31,12 @@ enum SM50_BINDING_INDEX: uint32_t {
+   /* For multiple stages in the same shader function */
+   SM50_BINDING_INDEX_CONSTANT_BUFFER2 = 6,
+   SM50_BINDING_INDEX_ARGUMENT_TABLE2 = 7,
++  /* UTM fork: native tessellation buffers (object stage writes, vertex
++   * stage reads) and the patch count per instance (vertex stage) */
++  SM50_BINDING_INDEX_TESS_CONTROL_POINTS = 16,
++  SM50_BINDING_INDEX_TESS_PATCH_CONSTANTS = 17,
++  SM50_BINDING_INDEX_TESS_FACTORS = 18,
++  SM50_BINDING_INDEX_TESS_PATCH_COUNT = 19,
+ 
+   SM50_BINDING_INDEX_ROOT_ARGUMENTS = 0,
+   SM50_BINDING_INDEX_STATIC_SAMPLERS = 1,
+@@ -129,6 +135,10 @@ struct MTL_SHADER_REFLECTION {
+   uint32_t NumOutputElement;
+   uint32_t ThreadsPerPatch;
+   uint32_t ArgumentTableQwords;
++  /* UTM fork, hull shaders: sizes of the native-tessellation buffers */
++  uint32_t NumOutputControlPoint;
++  uint32_t NumPatchConstantScalar;
++  uint32_t TessellationDomain; /* D3D11_SB_TESSELLATOR_DOMAIN: 2 tri, 3 quad */
+ };
+ 
+ #if defined(__LP64__) || defined(_WIN64)
+@@ -318,6 +328,12 @@ struct SM50_SHADER_PSO_TESSELLATOR_DATA {
+   void *next;
+   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+   uint32_t max_potential_tess_factor;
++  /* UTM fork: compile for Metal's fixed-function tessellator instead of the
++   * mesh pipeline.  The vertex-hull object function writes control points,
++   * patch constants and Metal tessellation factors to device buffers
++   * (SM50_BINDING_INDEX_TESS_*) and dispatches no mesh threadgroups; the
++   * domain shader becomes a post-tessellation vertex function. */
++  uint32_t native_tessellation;
+ };
+ 
+ struct SM50_SHADER_ROOT_SIGNATURE_DATA {
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 96c447b..7d25d47 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -1231,6 +1231,9 @@ AIRCONV_API int SM50Initialize(
+       sm50_shader->max_tesselation_factor = max_tesselation_factor;
+ 
+       pRefl->ThreadsPerPatch = sm50_shader->hull_maximum_threads_per_patch;
++      pRefl->NumOutputControlPoint = sm50_shader->output_control_point_count;
++      pRefl->NumPatchConstantScalar = sm50_shader->patch_constant_scalars.size();
++      pRefl->TessellationDomain = sm50_shader->tessellation_domain;
+       pRefl->Tessellator = {
+         .Partition = sm50_shader->tessellation_partition,
+         .MaxFactor = sm50_shader->max_tesselation_factor,
+@@ -1441,10 +1444,19 @@ AIRCONV_API int SM50CompileTessellationPipelineDomain(
+   auto pModule = std::make_unique<Module>("shader.air", context);
+   initializeModule(*pModule);
+ 
+-  if (auto err = dxmt::dxbc::convert_dxbc_tesselator_domain_shader(
+-        (dxbc::SM50ShaderInternal *)pDomainShader, FunctionName,
+-        (dxbc::SM50ShaderInternal *)pHullShader, context, *pModule,
+-        pDomainShaderArgs
++  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess = nullptr;
++  bool native_tess =
++    args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pDomainShaderArgs, &pso_tess) &&
++    pso_tess->native_tessellation;
++  if (auto err = native_tess
++        ? dxmt::dxbc::convert_dxbc_domain_shader_native(
++            (dxbc::SM50ShaderInternal *)pDomainShader, FunctionName,
++            (dxbc::SM50ShaderInternal *)pHullShader, context, *pModule,
++            pDomainShaderArgs)
++        : dxmt::dxbc::convert_dxbc_tesselator_domain_shader(
++            (dxbc::SM50ShaderInternal *)pDomainShader, FunctionName,
++            (dxbc::SM50ShaderInternal *)pHullShader, context, *pModule,
++            pDomainShaderArgs
+       )) {
+     errorOut << llvm::toString(std::move(err));
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
+index 27af7a1..606a297 100644
+--- a/src/airconv/dxbc_converter.hpp
++++ b/src/airconv/dxbc_converter.hpp
+@@ -383,6 +383,9 @@ public:
+   std::vector<ScalarInfo> cull_distance_scalars;
+   microsoft::D3D10_SB_PRIMITIVE gs_input_primitive = {};
+   std::vector<std::function<void(MeshOutputContext &, IOHelper &)>> mesh_output_handlers;
++  /* UTM fork: the domain shader's outputs as vertex-function outputs, for a
++   * post-tessellation vertex function (native Metal tessellation) */
++  std::vector<std::function<void(SignatureContext &)>> ds_vertex_output_handlers;
+   uint32_t num_mesh_vertex_data = 0;
+   microsoft::D3D10_SB_PRIMITIVE_TOPOLOGY gs_output_topology = {};
+   uint32_t gs_max_vertex_output = 0;
+@@ -471,6 +474,12 @@ llvm::Error convert_dxbc_tesselator_domain_shader(
+     llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
+ );
+ 
++/* UTM fork: native Metal tessellation (post-tessellation vertex function) */
++llvm::Error convert_dxbc_domain_shader_native(
++    SM50ShaderInternal *pShaderInternal, const char *name, SM50ShaderInternal *pHullStage, llvm::LLVMContext &context,
++    llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++);
++
+ template <SM50_SHADER_COMPILATION_ARGUMENT_TYPE data_e, typename data_t>
+ bool
+ args_get_data(const struct SM50_SHADER_COMPILATION_ARGUMENT_DATA *data, data_t **out) {
+diff --git a/src/airconv/dxbc_converter_ts.cpp b/src/airconv/dxbc_converter_ts.cpp
+index 0975af3..c254fc5 100644
+--- a/src/airconv/dxbc_converter_ts.cpp
++++ b/src/airconv/dxbc_converter_ts.cpp
+@@ -201,6 +201,14 @@ convert_dxbc_vertex_hull_shader(
+ 
+   auto [final_maxtessfactor, factor_int] = get_final_maxtessfactor(pHullStage, pArgs);
+ 
++  /* UTM fork: native Metal tessellation (see SM50_SHADER_PSO_TESSELLATOR_DATA) */
++  SM50_SHADER_PSO_TESSELLATOR_DATA *pso_tess_data = nullptr;
++  bool native_tess =
++      args_get_data<SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_TESSELLATOR_DATA>(pArgs, &pso_tess_data) &&
++      pso_tess_data->native_tessellation;
++  bool quad_domain = pHullStage->tessellation_domain == microsoft::D3D11_SB_TESSELLATOR_DOMAIN_QUAD;
++  uint32_t native_factor_count = quad_domain ? 6 : 4; // MTL{Quad,Triangle}TessellationFactorsHalf
++
+   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
+   SM50_SHADER_FLAG shader_flags = {};
+   SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
+@@ -272,9 +280,10 @@ convert_dxbc_vertex_hull_shader(
+   auto hs_pcout_per_patch_scaler_type = llvm::ArrayType::get(types._int, pHullStage->patch_constant_scalars.size());
+   auto hs_pcout_per_group_scaler_type = llvm::ArrayType::get(hs_pcout_per_patch_scaler_type, patch_per_group);
+ 
+-  uint32_t max_workload_count = get_max_potential_workload_count(factor_int, pHullStage);
++  uint32_t max_workload_count = native_tess ? 0 : get_max_potential_workload_count(factor_int, pHullStage);
+ 
+-  func_signature.UseMaxMeshWorkgroupSize(max_workload_count * patch_per_group);
++  if (!native_tess)
++    func_signature.UseMaxMeshWorkgroupSize(max_workload_count * patch_per_group);
+ 
+   constexpr uint32_t size_workload_info = sizeof(TessMeshWorkload);
+ 
+@@ -320,6 +329,40 @@ convert_dxbc_vertex_hull_shader(
+     });
+   }
+ 
++  uint32_t tess_cp_idx = ~0u, tess_pc_idx = ~0u, tess_tf_idx = ~0u;
++  if (native_tess) {
++    tess_cp_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++        .buffer_size = {},
++        .location_index = SM50_BINDING_INDEX_TESS_CONTROL_POINTS,
++        .array_size = 0,
++        .memory_access = air::MemoryAccess::write,
++        .address_space = air::AddressSpace::device,
++        .type = air::MSLUint{},
++        .arg_name = "tess_control_points",
++        .raster_order_group = {}
++    });
++    tess_pc_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++        .buffer_size = {},
++        .location_index = SM50_BINDING_INDEX_TESS_PATCH_CONSTANTS,
++        .array_size = 0,
++        .memory_access = air::MemoryAccess::write,
++        .address_space = air::AddressSpace::device,
++        .type = air::MSLUint{},
++        .arg_name = "tess_patch_constants",
++        .raster_order_group = {}
++    });
++    tess_tf_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++        .buffer_size = {},
++        .location_index = SM50_BINDING_INDEX_TESS_FACTORS,
++        .array_size = 0,
++        .memory_access = air::MemoryAccess::write,
++        .address_space = air::AddressSpace::device,
++        .type = air::MSLHalf{},
++        .arg_name = "tess_factors",
++        .raster_order_group = {}
++    });
++  }
++
+   auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, true);
+ 
+   auto entry_bb_global = llvm::BasicBlock::Create(context, "entry", function);
+@@ -572,6 +615,10 @@ convert_dxbc_vertex_hull_shader(
+ 
+     resource_map.patch_id = patch_id;
+ 
++    /* UTM fork: index of this patch across all instances of the draw, which
++     * is the [[patch_id]] drawPatches gives the domain stage */
++    llvm::Value *global_patch = builder.CreateAdd(builder.CreateMul(instance_id, patch_count), patch_id);
++
+     resource_map.thread_id_in_patch = builder.CreateSelect(
+         builder.CreateICmp(llvm::CmpInst::ICMP_ULT, resource_map.patch_id, patch_count), control_point_id_in_patch,
+         builder.getInt32(32) // so all phases are effectively skipped
+@@ -715,6 +762,38 @@ convert_dxbc_vertex_hull_shader(
+       ctx.air.CreateBarrier(llvm::air::MemFlags::Threadgroup);
+     }
+ 
++    if (native_tess) {
++      /* UTM fork: each control point to the control-point buffer, written
++       * by the thread that owns it (after the copy into payload above) */
++      auto copy_cp = llvm::BasicBlock::Create(context, "native_copy_control_point", function);
++      auto copy_cp_end = llvm::BasicBlock::Create(context, "native_copy_control_point_end", function);
++      builder.CreateCondBr(
++          builder.CreateICmp(
++              llvm::CmpInst::ICMP_ULT, resource_map.thread_id_in_patch,
++              builder.getInt32(pHullStage->output_control_point_count)
++          ),
++          copy_cp, copy_cp_end
++      );
++      builder.SetInsertPoint(copy_cp);
++      auto cp_src = builder.CreateGEP(
++          payload_struct_type, payload,
++          {builder.getInt32(0), builder.getInt32(0), patch_offset_in_group, resource_map.thread_id_in_patch}
++      );
++      auto cp_base = builder.CreateBitCast(
++          function->getArg(tess_cp_idx), hs_output_per_point_type->getPointerTo((uint32_t)air::AddressSpace::device)
++      );
++      auto cp_dst = builder.CreateGEP(
++          hs_output_per_point_type, cp_base,
++          {builder.CreateAdd(
++              builder.CreateMul(global_patch, builder.getInt32(pHullStage->output_control_point_count)),
++              resource_map.thread_id_in_patch
++          )}
++      );
++      builder.CreateStore(builder.CreateLoad(hs_output_per_point_type, cp_src), cp_dst);
++      builder.CreateBr(copy_cp_end);
++      builder.SetInsertPoint(copy_cp_end);
++    }
++
+     /* populate patch constant output */
+ 
+     auto write_patch_constant = llvm::BasicBlock::Create(context, "write_patch_constant", function);
+@@ -750,16 +829,42 @@ convert_dxbc_vertex_hull_shader(
+           hs_pcout_per_patch_type, resource_map.patch_constant_output.ptr_int4,
+           {builder.getInt32(0), builder.getInt32(pc_scalar.reg), builder.getInt32(pc_scalar.component)}
+       );
++      llvm::Value *pc_value;
+       if (pc_scalar.tess_factor_index >= 0 && pc_scalar.tess_factor_index < 6) {
+         auto value = builder.CreateBitCast(builder.CreateLoad(types._int, src_ptr), types._float);
+         auto value_clamp = air.CreateFPBinOp(llvm::air::AIRBuilder::fmin, value, max_tess_factor_value);
+         tess_factors[pc_scalar.tess_factor_index] = value_clamp;
+-        builder.CreateStore(builder.CreateBitCast(value_clamp, types._int), dst_ptr);
++        pc_value = builder.CreateBitCast(value_clamp, types._int);
+       } else {
+-        builder.CreateStore(builder.CreateLoad(types._int, src_ptr), dst_ptr);
++        pc_value = builder.CreateLoad(types._int, src_ptr);
++      }
++      builder.CreateStore(pc_value, dst_ptr);
++      if (native_tess) {
++        auto pc_dst = builder.CreateGEP(
++            types._int, function->getArg(tess_pc_idx),
++            {builder.CreateAdd(
++                builder.CreateMul(global_patch, builder.getInt32(pHullStage->patch_constant_scalars.size())),
++                builder.getInt32(i)
++            )}
++        );
++        builder.CreateStore(pc_value, pc_dst);
+       }
+     };
+ 
++    if (native_tess) {
++      /* UTM fork: Metal tessellation factors, D3D order (edges, then inside),
++       * as MTL{Triangle,Quad}TessellationFactorsHalf */
++      for (unsigned k = 0; k < native_factor_count; k++) {
++        auto tf_dst = builder.CreateGEP(
++            types._half, function->getArg(tess_tf_idx),
++            {builder.CreateAdd(
++                builder.CreateMul(global_patch, builder.getInt32(native_factor_count)), builder.getInt32(k)
++            )}
++        );
++        builder.CreateStore(builder.CreateFPTrunc(tess_factors[k], types._half), tf_dst);
++      }
++    }
++
+     llvm::GlobalVariable *workload_count = new llvm::GlobalVariable(
+         module, types._int, false, llvm::GlobalValue::InternalLinkage, llvm::UndefValue::get(types._int),
+         "workload_count", nullptr, llvm::GlobalValue::NotThreadLocal, (uint32_t)air::AddressSpace::threadgroup
+@@ -769,7 +874,7 @@ convert_dxbc_vertex_hull_shader(
+     // clear value
+     air.CreateAtomicRMW(llvm::AtomicRMWInst::And, workload_count, builder.getInt32(0));
+ 
+-    switch (pHullStage->tessellation_domain) {
++    switch (native_tess ? microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE : pHullStage->tessellation_domain) {
+     case microsoft::D3D11_SB_TESSELLATOR_DOMAIN_ISOLINE:
+       // TESS TODO
+       break;
+@@ -803,7 +908,10 @@ convert_dxbc_vertex_hull_shader(
+ 
+     llvm::Value *meshgroup_to_dispatch = air.getInt3(1, 1, 1);
+     meshgroup_to_dispatch = builder.CreateInsertElement(
+-        meshgroup_to_dispatch, builder.CreateLoad(types._int, workload_count), (uint64_t)0
++        meshgroup_to_dispatch,
++        native_tess ? builder.getInt32(0) /* native: the tessellator runs later, in drawPatches */
++                    : (llvm::Value *)builder.CreateLoad(types._int, workload_count),
++        (uint64_t)0
+     );
+ 
+     air.CreateSetMeshProperties(meshgroup_to_dispatch);
+@@ -1149,4 +1257,286 @@ convert_dxbc_tesselator_domain_shader(
+   return llvm::Error::success();
+ }
+ 
++/* UTM fork: the domain shader as a post-tessellation vertex function for
++ * Metal's fixed-function tessellator (drawPatches).  The vertex-hull object
++ * function of the native variant wrote, per patch index across instances:
++ * control points ([output_control_point_count][max_output_register] int4),
++ * patch constant scalars and the tessellation factors.  Mesh-pipeline
++ * tessellation panics the M1 GPU firmware on iPadOS 16; this path keeps
++ * geometry amplification in fixed-function hardware. */
++llvm::Error
++convert_dxbc_domain_shader_native(
++    SM50ShaderInternal *pShaderInternal, const char *name, SM50ShaderInternal *pHullStage, llvm::LLVMContext &context,
++    llvm::Module &module, SM50_SHADER_COMPILATION_ARGUMENT_DATA *pArgs
++) {
++  using namespace microsoft;
++
++  air::FunctionSignatureBuilder func_signature;
++  auto shader_info = &(pShaderInternal->shader_info);
++
++  uint32_t max_input_register = pShaderInternal->max_input_register;
++  uint32_t max_output_register = pShaderInternal->max_output_register;
++  SM50_SHADER_GS_PASS_THROUGH_DATA *gs_passthrough = nullptr;
++  bool rasterization_disabled =
++      (args_get_data<SM50_SHADER_GS_PASS_THROUGH, SM50_SHADER_GS_PASS_THROUGH_DATA>(pArgs, &gs_passthrough) &&
++       gs_passthrough->RasterizationDisabled);
++  SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
++  SM50_SHADER_FLAG shader_flags = {};
++  SM50_SHADER_COMMON_DATA *sm50_common = nullptr;
++  if (args_get_data<SM50_SHADER_COMMON, SM50_SHADER_COMMON_DATA>(pArgs, &sm50_common)) {
++    metal_version = sm50_common->metal_version;
++    shader_flags = sm50_common->flags;
++  }
++  SM50_SHADER_ROOT_SIGNATURE_DATA *rootsig = nullptr;
++  args_get_data<SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE_DATA>(pArgs, &rootsig);
++
++  bool quad_domain = pHullStage->tessellation_domain == D3D11_SB_TESSELLATOR_DOMAIN_QUAD;
++  if (!quad_domain && pHullStage->tessellation_domain != D3D11_SB_TESSELLATOR_DOMAIN_TRI) {
++    return llvm::make_error<UnsupportedFeature>("native tessellation: only triangle and quad domains");
++  }
++
++  Prologues prologue;
++  Epilogues epilogue;
++
++  io_binding_map resource_map;
++  air::AirType types(context);
++
++  {
++    SignatureContext sig_ctx(prologue, epilogue, func_signature, resource_map);
++    sig_ctx.skip_vertex_output = rasterization_disabled;
++    for (auto &p : pShaderInternal->signature_handlers) {
++      p(sig_ctx);
++    }
++    for (auto &p : pShaderInternal->ds_vertex_output_handlers) {
++      p(sig_ctx);
++    }
++    if (!rasterization_disabled) {
++      // declare all outputs of the signature, as a vertex shader does
++      for (auto &out : pShaderInternal->output_signature) {
++        if (out.isSystemValue())
++          continue;
++        func_signature.DefineOutput(air::OutputVertex{
++            .user = out.consistentAttributeName(),
++            .type = to_msl_type(out.componentType()),
++        });
++      }
++    }
++  }
++
++  func_signature.UsePatch(quad_domain ? air::PostTessellationPatch::quad : air::PostTessellationPatch::triangle);
++  uint32_t patch_id_idx = func_signature.DefineInput(air::InputPatchID{});
++  uint32_t position_in_patch_idx = func_signature.DefineInput(air::InputPositionInPatch{
++      .patch = quad_domain ? air::PostTessellationPatch::quad : air::PostTessellationPatch::triangle
++  });
++  uint32_t cp_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++      .buffer_size = {},
++      .location_index = SM50_BINDING_INDEX_TESS_CONTROL_POINTS,
++      .array_size = 0,
++      .memory_access = air::MemoryAccess::read,
++      .address_space = air::AddressSpace::device,
++      .type = air::MSLUint{},
++      .arg_name = "tess_control_points",
++      .raster_order_group = {}
++  });
++  uint32_t pc_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++      .buffer_size = {},
++      .location_index = SM50_BINDING_INDEX_TESS_PATCH_CONSTANTS,
++      .array_size = 0,
++      .memory_access = air::MemoryAccess::read,
++      .address_space = air::AddressSpace::device,
++      .type = air::MSLUint{},
++      .arg_name = "tess_patch_constants",
++      .raster_order_group = {}
++  });
++  uint32_t patch_count_idx = func_signature.DefineInput(air::ArgumentBindingBuffer{
++      .buffer_size = {},
++      .location_index = SM50_BINDING_INDEX_TESS_PATCH_COUNT,
++      .array_size = 0,
++      .memory_access = air::MemoryAccess::read,
++      .address_space = air::AddressSpace::constant,
++      .type = air::MSLUint{},
++      .arg_name = "tess_patch_count",
++      .raster_order_group = {}
++  });
++
++  uint32_t clip_distance_out_idx = ~0u;
++  if (!rasterization_disabled && pShaderInternal->clip_distance_scalars.size()) {
++    clip_distance_out_idx =
++        func_signature.DefineOutput(air::OutputClipDistance{pShaderInternal->clip_distance_scalars.size()});
++  }
++
++  auto binding_map = rootsig ? setup_binding_rootsig(
++                                   shader_info, func_signature, module, D3D11_SB_DOMAIN_SHADER, rootsig->bytecode,
++                                   rootsig->bytecode_length
++                               )
++                             : setup_binding_table2(shader_info, func_signature, module);
++
++  uint32_t rta_idx_out = ~0u;
++  if (!rasterization_disabled && gs_passthrough && gs_passthrough->Data.RenderTargetArrayIndexReg != 255) {
++    rta_idx_out = func_signature.DefineOutput(air::OutputRenderTargetArrayIndex{});
++  }
++  uint32_t va_idx_out = ~0u;
++  if (!rasterization_disabled && gs_passthrough && gs_passthrough->Data.ViewportArrayIndexReg != 255) {
++    va_idx_out = func_signature.DefineOutput(air::OutputViewportArrayIndex{});
++  }
++
++  auto [function, function_metadata] = func_signature.CreateFunction(name, context, module, 0, rasterization_disabled);
++
++  auto entry_bb = llvm::BasicBlock::Create(context, "entry", function);
++  auto epilogue_bb = llvm::BasicBlock::Create(context, "epilogue", function);
++  llvm::IRBuilder<> builder(entry_bb);
++  llvm::raw_null_ostream nulldbg{};
++  llvm::air::AIRBuilder air(
++      {
++          .sampleNaNToZero = bool(shader_flags & SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO),
++          .defuseFma = bool(shader_flags & SM50_SHADER_FLAG_DEFUSE_FMA),
++      },
++      builder, nulldbg
++  );
++
++  setup_metal_version(module, metal_version);
++  setup_temp_register(shader_info, resource_map, types, module, builder);
++  setup_immediate_constant_buffer(shader_info, resource_map, types, module, builder);
++
++  auto hs_output_per_point_type = llvm::ArrayType::get(types._int4, pHullStage->max_output_register);
++  auto hs_output_per_patch_type =
++      llvm::ArrayType::get(hs_output_per_point_type, pHullStage->output_control_point_count);
++  auto hs_output_per_point_type_float = llvm::ArrayType::get(types._float4, pHullStage->max_output_register);
++  auto hs_output_per_patch_type_float =
++      llvm::ArrayType::get(hs_output_per_point_type_float, pHullStage->output_control_point_count);
++
++  auto global_patch = function->getArg(patch_id_idx);
++  auto patch_count = builder.CreateLoad(types._int, function->getArg(patch_count_idx));
++  // SV_PrimitiveID is the patch index within the instance
++  resource_map.patch_id = builder.CreateURem(global_patch, builder.CreateSelect(
++      builder.CreateICmpEQ(patch_count, builder.getInt32(0)), builder.getInt32(1), patch_count));
++
++  auto cp_base = builder.CreateBitCast(
++      function->getArg(cp_idx), hs_output_per_patch_type->getPointerTo((uint32_t)air::AddressSpace::device)
++  );
++  resource_map.input.ptr_int4 = builder.CreateGEP(hs_output_per_patch_type, cp_base, {global_patch});
++  resource_map.input.ptr_float4 = builder.CreateBitCast(
++      resource_map.input.ptr_int4, hs_output_per_patch_type_float->getPointerTo((uint32_t)air::AddressSpace::device)
++  );
++  resource_map.input_element_count = pHullStage->max_output_register;
++
++  resource_map.patch_constant_output.ptr_int4 =
++      builder.CreateAlloca(llvm::ArrayType::get(types._int4, std::max(max_input_register, 1u)));
++  resource_map.patch_constant_output.ptr_float4 = builder.CreateBitCast(
++      resource_map.patch_constant_output.ptr_int4,
++      llvm::ArrayType::get(types._float4, std::max(max_input_register, 1u))->getPointerTo()
++  );
++  uint32_t pc_scalar_count = pHullStage->patch_constant_scalars.size();
++  for (auto x : llvm::enumerate(pHullStage->patch_constant_scalars)) {
++    if (x.value().reg >= max_input_register)
++      continue;
++    auto src_ptr = builder.CreateGEP(
++        types._int, function->getArg(pc_idx),
++        {builder.CreateAdd(
++            builder.CreateMul(global_patch, builder.getInt32(pc_scalar_count)), builder.getInt32(x.index())
++        )}
++    );
++    auto dst_ptr = builder.CreateGEP(
++        llvm::ArrayType::get(types._int4, std::max(max_input_register, 1u)),
++        resource_map.patch_constant_output.ptr_int4,
++        {builder.getInt32(0), builder.getInt32(x.value().reg), builder.getInt32(x.value().component)}
++    );
++    builder.CreateStore(builder.CreateLoad(types._int, src_ptr), dst_ptr);
++  }
++
++  resource_map.output.ptr_int4 =
++      builder.CreateAlloca(llvm::ArrayType::get(types._int4, std::max(max_output_register, 1u)));
++  resource_map.output.ptr_float4 = builder.CreateBitCast(
++      resource_map.output.ptr_int4, llvm::ArrayType::get(types._float4, std::max(max_output_register, 1u))->getPointerTo()
++  );
++  resource_map.output_element_count = max_output_register;
++
++  {
++    // D3D domain location: (u, v, w) for triangles, (u, v) for quads
++    llvm::Value *location = function->getArg(position_in_patch_idx);
++    if (quad_domain) {
++      llvm::Value *domain = llvm::UndefValue::get(air.getFloatTy(3));
++      domain = builder.CreateInsertElement(domain, builder.CreateExtractElement(location, 0ull), 0ull);
++      domain = builder.CreateInsertElement(domain, builder.CreateExtractElement(location, 1ull), 1ull);
++      domain = builder.CreateInsertElement(domain, air.getFloat(0.0f), 2ull);
++      location = domain;
++    }
++    resource_map.domain = location;
++  }
++
++  struct context ctx {
++    .builder = builder,
++    .air = air,
++    .binding = *binding_map,
++    .llvm = context,
++    .module = module,
++    .function = function,
++    .resource = resource_map,
++    .types = types,
++    .pso_sample_mask = 0xffffffff,
++    .shader_type = pShaderInternal->shader_type,
++    .metal_version = metal_version,
++  };
++
++  IOHelper io(air, function, types, resource_map);
++
++  if (auto err = prologue.Run(io)) {
++    return err;
++  }
++  llvm::Expected<llvm::BasicBlock *> real_entry =
++      pShaderInternal->dxil ? dxil::convert_basicblocks(pShaderInternal->dxil_entry, ctx, epilogue_bb)
++                            : convert_basicblocks(pShaderInternal->entry(), ctx, epilogue_bb);
++  if (auto err = real_entry.takeError()) {
++    return err;
++  }
++  builder.CreateBr(real_entry.get());
++
++  builder.SetInsertPoint(epilogue_bb);
++  auto epilogue_result = epilogue.Run(function->getReturnType(), io);
++  if (auto err = epilogue_result.takeError()) {
++    return err;
++  }
++  auto value = epilogue_result.get();
++
++  if (value != nullptr && clip_distance_out_idx != ~0u) {
++    auto clip_distance_ty = llvm::ArrayType::get(types._float, pShaderInternal->clip_distance_scalars.size());
++    llvm::Value *clip_distance_array = llvm::ConstantAggregateZero::get(clip_distance_ty);
++    unsigned clip_distance_idx = 0;
++    for (auto &scalar : pShaderInternal->clip_distance_scalars) {
++      auto src_ptr = builder.CreateGEP(
++          resource_map.output.ptr_float4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_float4,
++          {builder.getInt32(0), builder.getInt32(scalar.reg), builder.getInt32(scalar.component)}
++      );
++      clip_distance_array =
++          builder.CreateInsertValue(clip_distance_array, builder.CreateLoad(types._float, src_ptr), {clip_distance_idx++});
++    }
++    value = builder.CreateInsertValue(value, clip_distance_array, {clip_distance_out_idx});
++  }
++
++  if (value == nullptr) {
++    builder.CreateRetVoid();
++  } else {
++    if (rta_idx_out != ~0u) {
++      auto src_ptr = builder.CreateGEP(
++          resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_int4,
++          {builder.getInt32(0), builder.getInt32(gs_passthrough->Data.RenderTargetArrayIndexReg),
++           builder.getInt32(gs_passthrough->Data.RenderTargetArrayIndexComponent)}
++      );
++      value = builder.CreateInsertValue(value, builder.CreateLoad(types._int, src_ptr), {rta_idx_out});
++    }
++    if (va_idx_out != ~0u) {
++      auto src_ptr = builder.CreateGEP(
++          resource_map.output.ptr_int4->getType()->getNonOpaquePointerElementType(), resource_map.output.ptr_int4,
++          {builder.getInt32(0), builder.getInt32(gs_passthrough->Data.ViewportArrayIndexReg),
++           builder.getInt32(gs_passthrough->Data.ViewportArrayIndexComponent)}
++      );
++      value = builder.CreateInsertValue(value, builder.CreateLoad(types._int, src_ptr), {va_idx_out});
++    }
++    builder.CreateRet(value);
++  }
++
++  module.getOrInsertNamedMetadata("air.vertex")->addOperand(function_metadata);
++  return llvm::Error::success();
++}
++
+ } // namespace dxmt::dxbc
+\ No newline at end of file
+diff --git a/src/airconv/dxbc_signature.cpp b/src/airconv/dxbc_signature.cpp
+index e6188ed..abf618e 100644
+--- a/src/airconv/dxbc_signature.cpp
++++ b/src/airconv/dxbc_signature.cpp
+@@ -815,6 +815,7 @@ void handle_signature_ds(
+   uint32_t &max_output_register = sm50_shader->max_output_register;
+   auto &func_signature = sm50_shader->func_signature;
+   auto &mesh_output_handlers = sm50_shader->mesh_output_handlers;
++  auto &vertex_output_handlers = sm50_shader->ds_vertex_output_handlers;
+   uint32_t &num_mesh_vertex_data = sm50_shader->num_mesh_vertex_data;
+ 
+   auto findOutputElement = [&](auto matcher) -> Signature {
+@@ -915,6 +916,14 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+       });
++      vertex_output_handlers.push_back([=, user = "SV_ClipDistance" + std::to_string(sig.semanticIndex())](SignatureContext &ctx) {
++        if (ctx.skip_vertex_output)
++          return;
++        uint32_t assigned_index = ctx.func_signature.DefineOutput(OutputVertex{.user = user, .type = msl_float4});
++        ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
++          return io.PopulateOutput(reg, mask, ret, assigned_index);
++        });
++      });
+       max_output_register = std::max(reg + 1, max_output_register);
+       break;
+     }
+@@ -935,6 +944,14 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, msl_float4);
+       });
++      vertex_output_handlers.push_back([=, user = "SV_CullDistance" + std::to_string(sig.semanticIndex())](SignatureContext &ctx) {
++        if (ctx.skip_vertex_output)
++          return;
++        uint32_t assigned_index = ctx.func_signature.DefineOutput(OutputVertex{.user = user, .type = msl_float4});
++        ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
++          return io.PopulateOutput(reg, mask, ret, assigned_index);
++        });
++      });
+       max_output_register = std::max(reg + 1, max_output_register);
+       break;
+     }
+@@ -943,6 +960,14 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputPosition(reg, mask, output.vertex_id);
+       });
++      vertex_output_handlers.push_back([=](SignatureContext &ctx) {
++        if (ctx.skip_vertex_output)
++          return;
++        uint32_t assigned_index = ctx.func_signature.DefineOutput(OutputPosition{.type = msl_float4});
++        ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
++          return io.PopulateOutputSanitizePosition(reg, mask, ret, assigned_index);
++        });
++      });
+       break;
+     }
+     case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX: {
+@@ -950,6 +975,14 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputRenderTargetArrayIndex(reg, mask, output.primitive_id);
+       });
++      vertex_output_handlers.push_back([=](SignatureContext &ctx) {
++        if (ctx.skip_vertex_output)
++          return;
++        uint32_t assigned_index = ctx.func_signature.DefineOutput(OutputRenderTargetArrayIndex{});
++        ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
++          return io.PopulateOutput(reg, mask, ret, assigned_index);
++        });
++      });
+       break;
+     }
+     case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX: {
+@@ -957,6 +990,14 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputViewportArrayIndex(reg, mask, output.primitive_id);
+       });
++      vertex_output_handlers.push_back([=](SignatureContext &ctx) {
++        if (ctx.skip_vertex_output)
++          return;
++        uint32_t assigned_index = ctx.func_signature.DefineOutput(OutputViewportArrayIndex{});
++        ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
++          return io.PopulateOutput(reg, mask, ret, assigned_index);
++        });
++      });
+       break;
+     }
+     default:
+@@ -988,6 +1029,17 @@ void handle_signature_ds(
+       mesh_output_handlers.push_back([=](MeshOutputContext &output, IOHelper &io) {
+         io.PopulateMeshOutputVertexData(reg, mask, mesh_vertex_data_index, output.vertex_id, type);
+       });
++      {
++        auto user = sig.consistentAttributeName();
++        vertex_output_handlers.push_back([=](SignatureContext &ctx) {
++          if (ctx.skip_vertex_output)
++            return;
++          uint32_t assigned_index = ctx.func_signature.DefineOutput(OutputVertex{.user = user, .type = type});
++          ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
++            return io.PopulateOutput(reg, mask, ret, assigned_index);
++          });
++        });
++      }
+       break;
+     }
+     default:
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 910b13c..e18b570 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -20,6 +20,7 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include "dxmt_utm_tess.hpp"
+ #include <atomic>
+ #include "Metal.hpp"
+ 
+@@ -30,6 +31,7 @@ namespace {
+  * 0 skip tessellation + GS (safe)  1 GS only        2 tess factor<=1 + GS
+  * 3 tess factor<=4 + GS            4 tess<=8 + GS   5 tess<=8, skip GS
+  * 6 tess factor<=2 + GS            7 tess factor<=3 + GS
++ * 8 native Metal tessellation (dxmt_utm_tess.hpp) + GS
+  * Default 1: any tessellation through the mesh pipeline can panic the AGX
+  * firmware on M1/iPadOS 16.3 (factor 4 always, factor 1 intermittently);
+  * geometry shaders alone are stable. */
+@@ -37,7 +39,7 @@ int UtmMeshMode() {
+   static int mode = [] {
+     const char *v = getenv("UTM_MESH_MODE");
+     int m = v ? atoi(v) : 1;
+-    return (m < 0 || m > 7) ? 1 : m;
++    return (m < 0 || m > 8) ? 1 : m;
+   }();
+   return mode;
+ }
+@@ -1522,6 +1524,56 @@ public:
+     });
+   }
+ 
++  /* UTM fork, native tessellation (dxmt_utm_tess.hpp): VS+HS object dispatch
++   * into the pass's pre-tessellation list, drawPatches into its draw list */
++  static void
++  EncodeNativeTessellationDraw(
++      ArgumentEncodingContext &enc, uint64_t draw_arguments_offset, UINT PatchCountPerInstance, UINT InstanceCount,
++      WMT::Buffer index_buffer, uint64_t index_buffer_offset
++  ) {
++    if (!PatchCountPerInstance || !InstanceCount || !enc.tess_native_hull_pso)
++      return;
++    uint64_t patch_count = uint64_t(PatchCountPerInstance) * InstanceCount;
++    uint64_t cp_size = uint64_t(enc.tess_native_output_control_point_count) *
++                       enc.tess_num_output_control_point_element * 16 * patch_count;
++    uint64_t pc_size = uint64_t(enc.tess_native_patch_constant_scalar_count) * 4 * patch_count;
++    uint64_t tf_size = uint64_t(enc.tess_native_factor_size) * patch_count;
++    auto [cp_buffer, cp_offset] = enc.allocateTempBuffer(std::max<uint64_t>(cp_size, 16), 16);
++    auto [pc_buffer, pc_offset] = enc.allocateTempBuffer(std::max<uint64_t>(pc_size, 16), 16);
++    auto [tf_buffer, tf_offset] = enc.allocateTempBuffer(std::max<uint64_t>(tf_size, 16), 16);
++
++    auto PatchPerGroup = 32 / enc.tess_threads_per_patch;
++    auto &dispatch = enc.encodePreTessRenderCommand<wmtcmd_render_dxmt_tessellation_native_dispatch>();
++    dispatch.type = WMTRenderCommandDXMTTessellationNativeDispatch;
++    dispatch.pso = enc.tess_native_hull_pso;
++    dispatch.draw_arguments_offset = enc.getFinalArgumentBufferOffset(draw_arguments_offset);
++    dispatch.index_buffer = index_buffer;
++    dispatch.index_buffer_offset = index_buffer_offset;
++    dispatch.control_point_buffer = cp_buffer;
++    dispatch.control_point_buffer_offset = cp_offset;
++    dispatch.patch_constant_buffer = pc_buffer;
++    dispatch.patch_constant_buffer_offset = pc_offset;
++    dispatch.tessellation_factor_buffer = tf_buffer;
++    dispatch.tessellation_factor_buffer_offset = tf_offset;
++    dispatch.instance_count = InstanceCount;
++    dispatch.threads_per_patch = enc.tess_threads_per_patch;
++    dispatch.patch_per_group = PatchPerGroup;
++    dispatch.patch_per_mesh_instance = (PatchCountPerInstance - 1) / PatchPerGroup + 1;
++
++    enc.bumpVisibilityResultOffset();
++    enc.resolveRenderPassBarrier();
++    auto &draw = enc.encodeRenderCommand<wmtcmd_render_dxmt_tessellation_native_draw>();
++    draw.type = WMTRenderCommandDXMTTessellationNativeDraw;
++    draw.control_point_buffer = cp_buffer;
++    draw.control_point_buffer_offset = cp_offset;
++    draw.patch_constant_buffer = pc_buffer;
++    draw.patch_constant_buffer_offset = pc_offset;
++    draw.tessellation_factor_buffer = tf_buffer;
++    draw.tessellation_factor_buffer_offset = tf_offset;
++    draw.patch_count_per_instance = PatchCountPerInstance;
++    draw.instance_count = InstanceCount;
++  }
++
+   void
+   TessellationDraw(
+       UINT NumControlPoint, UINT VertexCountPerInstance, UINT InstanceCount, UINT StartVertexLocation,
+@@ -1549,6 +1601,11 @@ public:
+         return;
+       }
+ 
++      if (UtmTessNative()) {
++        EncodeNativeTessellationDraw(enc, draw_arguments_offset, PatchCountPerInstance, InstanceCount, {}, 0);
++        return;
++      }
++
+       enc.bumpVisibilityResultOffset();
+       enc.resolveRenderPassBarrier();
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_tessellation_mesh_draw>();
+@@ -1591,6 +1648,13 @@ public:
+       }
+ 
+       auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
++      if (UtmTessNative()) {
++        EncodeNativeTessellationDraw(
++            enc, draw_arguments_offset, PatchCountPerInstance, InstanceCount, index_buffer,
++            IndexBufferOffset + index_sub_offset
++        );
++        return;
++      }
+       enc.bumpVisibilityResultOffset();
+       enc.resolveRenderPassBarrier();
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_dxmt_tessellation_mesh_draw_indexed>();
+@@ -1825,6 +1889,15 @@ public:
+   TessellationDrawIndirect(
+     UINT NumControlPoint, ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
+   ) {
++    if (UtmTessNative()) {
++      // UTM fork: drawPatches needs the patch count on the CPU
++      static bool warned = false;
++      if (!warned) {
++        warned = true;
++        WARN("utm-tess: indirect tessellation draws are not supported by native tessellation, skipped");
++      }
++      return;
++    }
+     auto max_object_threadgroups = max_object_threadgroups_;
+     if (auto bindable = GetResourceCommon(pBufferForArgs)) {
+       EmitOP([=, ArgBuffer = bindable->buffer()](ArgumentEncodingContext &enc) {
+@@ -1860,6 +1933,15 @@ public:
+   TessellationDrawIndexedIndirect(
+     UINT NumControlPoint, ID3D11Buffer *pBufferForArgs, UINT AlignedByteOffsetForArgs
+   ) {
++    if (UtmTessNative()) {
++      // UTM fork: drawPatches needs the patch count on the CPU
++      static bool warned = false;
++      if (!warned) {
++        warned = true;
++        WARN("utm-tess: indirect tessellation draws are not supported by native tessellation, skipped");
++      }
++      return;
++    }
+     auto IndexBufferOffset = state_.InputAssembler.IndexBufferOffset;
+     auto max_object_threadgroups = max_object_threadgroups_;
+ 
+@@ -5150,6 +5232,17 @@ public:
+       pso->GetPipeline(&GraphicsPipeline); // may block
+       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
+       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
++      if (UtmTessNative()) {
++        render_encoder->use_tessellation_native = 1;
++        enc.tess_native_hull_pso = GraphicsPipeline.HullPipelineState;
++        enc.tess_native_output_control_point_count = GraphicsPipeline.NumOutputControlPoint;
++        enc.tess_native_patch_constant_scalar_count = GraphicsPipeline.NumPatchConstantScalar;
++        enc.tess_native_factor_size = GraphicsPipeline.TessellationFactorSize;
++        if (!GraphicsPipeline.HullPipelineState || !GraphicsPipeline.TessellationFactorSize) {
++          render_encoder->pipeline_invalid = true;
++          return;
++        }
++      }
+       if (!GraphicsPipeline.PipelineState) {
+         render_encoder->pipeline_invalid = true;
+         return;
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 0e45448..0f0fa0c 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -44,6 +44,13 @@ struct MTL_COMPILED_TESSELLATION_MESH_PIPELINE {
+   WMT::RenderPipelineState PipelineState;
+   uint32_t NumControlPointOutputElement;
+   uint32_t ThreadsPerPatch;
++  /* UTM fork, native tessellation: PipelineState is the drawPatches PSO
++   * (domain shader as post-tessellation vertex function); HullPipelineState
++   * runs VS+HS as an object function with rasterization off */
++  WMT::RenderPipelineState HullPipelineState;
++  uint32_t NumOutputControlPoint;
++  uint32_t NumPatchConstantScalar;
++  uint32_t TessellationFactorSize; // bytes per patch
+ };
+ 
+ namespace std {
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index 2e090dc..da8186f 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -25,6 +25,7 @@ namespace {
+  * 0 skip tessellation + GS (safe)  1 GS only        2 tess factor<=1 + GS
+  * 3 tess factor<=4 + GS            4 tess<=8 + GS   5 tess<=8, skip GS
+  * 6 tess factor<=2 + GS            7 tess factor<=3 + GS
++ * 8 native Metal tessellation (drawPatches, no mesh-pipeline amplification)
+  * Default 1: any tessellation through the mesh pipeline can panic the AGX
+  * firmware on M1/iPadOS 16.3 (factor 4 always, factor 1 intermittently);
+  * geometry shaders alone are stable. */
+@@ -32,7 +33,7 @@ int UtmMeshMode() {
+   static int mode = [] {
+     const char *v = getenv("UTM_MESH_MODE");
+     int m = v ? atoi(v) : 1;
+-    return (m < 0 || m > 7) ? 1 : m;
++    return (m < 0 || m > 8) ? 1 : m;
+   }();
+   return mode;
+ }
+@@ -44,6 +45,7 @@ int UtmMeshMode() {
+ #include "d3d11_shader.hpp"
+ #include "log/log.hpp"
+ #include "thread.hpp"
++#include "dxmt_utm_tess.hpp"
+ 
+ namespace dxmt {
+ 
+@@ -75,10 +77,14 @@ public:
+     }
+ 
+     hull_reflection = pDesc->HullShader->reflection();
++    quad_domain_ = hull_reflection.TessellationDomain == 3 /* D3D11_SB_TESSELLATOR_DOMAIN_QUAD */;
+     auto &domain_reflection = pDesc->DomainShader->reflection();
+     uint32_t max_potential_factor = domain_reflection.PostTessellator.MaxPotentialTessFactor;
+ 
+-    if (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9)) {
++    if (UtmTessNative()) {
++      // fixed-function tessellator: the full D3D11 range
++      max_potential_factor = std::min(64u, max_potential_factor);
++    } else if (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple9)) {
+       // indeed this value might be too conservative
+       const int mode = UtmMeshMode();
+       const uint32_t clamp = mode == 2 ? 1u : mode == 6 ? 2u : mode == 7 ? 3u : mode == 3 ? 4u : 8u;
+@@ -90,7 +96,7 @@ public:
+       expected_tess_factor = tess_factor_config;
+       max_potential_factor = std::min(tess_factor_config, max_potential_factor);
+     }
+-    if ((float)max_potential_factor < expected_tess_factor) {
++    if (!UtmTessNative() && (float)max_potential_factor < expected_tess_factor) {
+       WARN(
+           "maxtessfactor(", expected_tess_factor, ") is too large for a mesh pipeline. Clamping to ",
+           max_potential_factor
+@@ -127,7 +133,12 @@ public:
+   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
+     ready_.wait(false, std::memory_order_acquire);
+     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
+-                  hull_reflection.ThreadsPerPatch};
++                  hull_reflection.ThreadsPerPatch, state_native_hull_,
++                  hull_reflection.NumOutputControlPoint, hull_reflection.NumPatchConstantScalar,
++                  (hull_reflection.Tessellator.OutputPrimitive != MTL_TESSELLATOR_OUTPUT_TRIANGLE_CW &&
++                   hull_reflection.Tessellator.OutputPrimitive != MTL_TESSELLATOR_TRIANGLE_CCW)
++                      ? 0u
++                      : native_factor_size_};
+   }
+ 
+   ThreadpoolWork *RunThreadpoolWork() {
+@@ -159,6 +170,11 @@ public:
+       }
+     }
+ 
++    if (UtmTessNative()) {
++      BuildNativePipelines(vhs, ds, PixelShader ? &ps : nullptr);
++      return this;
++    }
++
+     WMTMeshRenderPipelineInfo info;
+     WMT::InitializeMeshRenderPipelineInfo(info);
+ 
+@@ -255,6 +271,165 @@ public:
+   }
+ 
+ private:
++  /* UTM fork, native tessellation (dxmt_utm_tess.hpp) */
++  static WMT::Reference<WMT::Function>
++  NativeTessEmptyMeshFunction(WMT::Device device) {
++    static dxmt::mutex mutex;
++    static WMT::Reference<WMT::Function> function;
++    static bool tried = false;
++    std::lock_guard<dxmt::mutex> lock(mutex);
++    if (!tried) {
++      tried = true;
++      static const char source[] = "#include <metal_stdlib>\n"
++                                   "using namespace metal;\n"
++                                   "struct dxmt_tess_native_v { float4 p [[position]]; };\n"
++                                   "[[mesh]] void dxmt_tess_native_no_mesh(\n"
++                                   "    mesh<dxmt_tess_native_v, void, 1, 1, topology::triangle> m) {}\n";
++      WMT::Reference<WMT::Error> err;
++      auto library = device.newLibraryWithSource(source, err);
++      if (library)
++        function = library.newFunction("dxmt_tess_native_no_mesh");
++      else
++        ERR("native tessellation: empty mesh function: ", err ? err.description().getUTF8String() : "?");
++    }
++    return function;
++  }
++
++  void
++  BuildNativePipelines(MTL_COMPILED_SHADER &vhs, MTL_COMPILED_SHADER &ds, MTL_COMPILED_SHADER *ps) {
++    WMT::Reference<WMT::Error> err;
++    auto no_mesh = NativeTessEmptyMeshFunction(device_->GetMTLDevice());
++    if (!no_mesh)
++      return;
++
++    switch (hull_reflection.Tessellator.OutputPrimitive) {
++    case MTL_TESSELLATOR_OUTPUT_TRIANGLE_CW:
++    case MTL_TESSELLATOR_TRIANGLE_CCW:
++      break;
++    default:
++      ERR("native tessellation: only triangle output is supported");
++      return;
++    }
++    // MTL{Quad,Triangle}TessellationFactorsHalf
++    native_factor_size_ = quad_domain_ ? 12 : 8;
++
++    /* VS+HS: object function, nothing to rasterize; the attachment formats
++     * still have to match the render pass it is encoded in */
++    WMTMeshRenderPipelineInfo hull_info;
++    WMT::InitializeMeshRenderPipelineInfo(hull_info);
++    hull_info.object_function = vhs.Function;
++    hull_info.mesh_function = no_mesh;
++    hull_info.rasterization_enabled = false;
++    hull_info.payload_memory_length = 0;
++    for (unsigned i = 0; i < num_rtvs; i++) {
++      if (rtv_formats[i] == WMTPixelFormatInvalid)
++        continue;
++      hull_info.colors[i].pixel_format = rtv_formats[i];
++    }
++    if (depth_stencil_format != WMTPixelFormatInvalid)
++      hull_info.depth_pixel_format = depth_stencil_format;
++    if (DepthStencilPlanarFlags(depth_stencil_format) & 2)
++      hull_info.stencil_pixel_format = depth_stencil_format;
++    RemapA8ColorAttachments(hull_info, num_rtvs);
++    hull_info.raster_sample_count = SampleCount;
++    hull_info.object_tgsize_is_multiple_of_sgwidth = true;
++    {
++      std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
++      state_native_hull_ = device_->GetMTLDevice().newRenderPipelineState(hull_info, err);
++    }
++    if (state_native_hull_ == nullptr) {
++      ERR("native tessellation: failed to create VS+HS PSO: ", err.description().getUTF8String());
++      return;
++    }
++
++    /* DS as post-tessellation vertex function + PS */
++    WMTRenderPipelineInfo info;
++    WMT::InitializeRenderPipelineInfo(info);
++    info.vertex_function = ds.Function;
++    if (ps)
++      info.fragment_function = ps->Function;
++    info.rasterization_enabled = RasterizationEnabled;
++
++    uint32_t max_factor = std::clamp<uint32_t>((uint32_t)hull_reflection.Tessellator.MaxFactor, 1u, 64u);
++    switch ((microsoft::D3D11_SB_TESSELLATOR_PARTITIONING)hull_reflection.Tessellator.Partition) {
++    case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_INTEGER:
++      info.tessellation_partition_mode = WMTTessellationPartitionModeInteger;
++      break;
++    case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_POW2:
++      info.tessellation_partition_mode = WMTTessellationPartitionModePow2;
++      max_factor = 1u << (31 - __builtin_clz(max_factor));
++      break;
++    case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_FRACTIONAL_ODD:
++      info.tessellation_partition_mode = WMTTessellationPartitionModeFractionalOdd;
++      max_factor = std::max(2u, max_factor & ~1u);
++      break;
++    case microsoft::D3D11_SB_TESSELLATOR_PARTITIONING_FRACTIONAL_EVEN:
++      info.tessellation_partition_mode = WMTTessellationPartitionModeFractionalEven;
++      max_factor = std::max(2u, max_factor & ~1u);
++      break;
++    default:
++      info.tessellation_partition_mode = WMTTessellationPartitionModeInteger;
++      break;
++    }
++    info.max_tessellation_factor = max_factor;
++    // as DXMT's former native pipeline: D3D's clockwise is Metal's counter-clockwise here
++    info.tessellation_output_winding_order =
++        hull_reflection.Tessellator.OutputPrimitive == MTL_TESSELLATOR_OUTPUT_TRIANGLE_CW ? WMTWindingCounterClockwise
++                                                                                          : WMTWindingClockwise;
++    info.tessellation_factor_step = WMTTessellationFactorStepFunctionPerPatch;
++
++    for (unsigned i = 0; i < num_rtvs; i++) {
++      if (rtv_formats[i] == WMTPixelFormatInvalid)
++        continue;
++      info.colors[i].pixel_format = rtv_formats[i];
++    }
++    if (depth_stencil_format != WMTPixelFormatInvalid)
++      info.depth_pixel_format = depth_stencil_format;
++    if (DepthStencilPlanarFlags(depth_stencil_format) & 2)
++      info.stencil_pixel_format = depth_stencil_format;
++    if (pBlendState)
++      pBlendState->SetupMetalPipelineDescriptor((WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
++    RemapA8ColorAttachments(info, num_rtvs);
++    info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
++    info.raster_sample_count = SampleCount;
++
++    {
++      std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
++      state_rasterization_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++    }
++    if (state_rasterization_ == nullptr) {
++      ERR("native tessellation: failed to create drawPatches PSO: ", err.description().getUTF8String());
++      bool retried = false;
++      if (DropIntegerColorWrites(info, num_rtvs, ps_uint_output_registers, ps_sint_output_registers, false)) {
++        retried = true;
++        std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
++        state_rasterization_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++      }
++      if (state_rasterization_ == nullptr && DropIntegerColorWrites(info, num_rtvs, 0, 0, true)) {
++        retried = true;
++        std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
++        state_rasterization_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++      }
++      if (state_rasterization_ == nullptr && retried)
++        ERR("native tessellation: retry without integer color writes also failed: ",
++            err.description().getUTF8String());
++    }
++    if (state_rasterization_ == nullptr)
++      state_native_hull_ = {};
++    {
++      static bool logged = false;
++      if (!logged && state_rasterization_ != nullptr) {
++        logged = true;
++        WARN("utm-tess: native tessellation pipeline in use (", quad_domain_ ? "quad" : "triangle",
++             " domain, max factor ", max_factor, ")");
++      }
++    }
++  }
++
++  WMT::Reference<WMT::RenderPipelineState> state_native_hull_;
++  uint32_t native_factor_size_ = 0;
++  bool quad_domain_ = false;
++
+   UINT num_rtvs;
+   UINT ps_valid_render_targets;
+   UINT ps_uint_output_registers;
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index 997302a..7c2e0d7 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -1,3 +1,4 @@
++#include "dxmt_utm_tess.hpp"
+ #include "d3d11_shader.hpp"
+ #include "Metal.hpp"
+ #include "airconv_public.h"
+@@ -238,6 +239,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   h.update(variant.vertex_shader_handle->sha1());
+   h.update(variant.index_buffer_format);
+   h.update(variant.max_potential_tess_factor);
++  h.update(UtmTessNative()); // UTM fork: native tessellation variant
+   if (variant.input_layout_handle)
+     h.update(variant.input_layout_handle->sha1());
+   auto variant_digest = h.final();
+@@ -260,6 +262,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
+     pso_tess.next = common;
+     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
++    pso_tess.native_tessellation = UtmTessNative();
+ 
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+@@ -287,6 +290,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   h.update(variant.gs_passthrough);
+   h.update(variant.rasterization_disabled);
+   h.update(variant.max_potential_tess_factor);
++  h.update(UtmTessNative()); // UTM fork: post-tessellation vertex function
+   auto variant_digest = h.final();
+   std::string func_name = "ds_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+@@ -299,6 +303,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
+     pso_tess.next = common;
+     pso_tess.max_potential_tess_factor = variant.max_potential_tess_factor;
++    pso_tess.native_tessellation = UtmTessNative();
+ 
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+index ac7fcae..a1888f2 100644
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -1047,6 +1047,7 @@ public:
+         pso_tess.type = SM50_SHADER_PSO_TESSELLATOR;
+         pso_tess.next = &rootsig;
+         pso_tess.max_potential_tess_factor = max_potential_factor;
++        pso_tess.native_tessellation = 0;
+ 
+         {
+           SM50ShaderBitcode vshs_bitcode;
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index e70fff1..918d57f 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -113,7 +113,9 @@ ArgumentEncodingContext::encodeVertexBuffers(uint32_t slot_mask, uint64_t offset
+     makeResident<PipelineStage::Vertex, kind>(buffer.ptr());
+   };
+   {
+-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
++    auto &cmd = usesPreTessList<PipelineStage::Vertex, kind>()
++                    ? encodePreTessRenderCommand<wmtcmd_render_setbufferoffset>()
++                    : encodeRenderCommand<wmtcmd_render_setbufferoffset>();
+     cmd.offset = getFinalArgumentBufferOffset(offset);
+     cmd.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
+     if constexpr (kind == PipelineKind::Geometry || kind == PipelineKind::Tessellation)
+@@ -242,7 +244,8 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
+     cmd.offset = getFinalArgumentBufferOffset<true>(offset);
+     cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
+   } else {
+-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
++    auto &cmd = usesPreTessList<stage, kind>() ? encodePreTessRenderCommand<wmtcmd_render_setbufferoffset>()
++                                               : encodeRenderCommand<wmtcmd_render_setbufferoffset>();
+     cmd.offset = getFinalArgumentBufferOffset(offset);
+     cmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
+     if constexpr (stage == PipelineStage::Vertex) {
+@@ -258,7 +261,8 @@ ArgumentEncodingContext::encodeConstantBuffers(const MTL_SHADER_REFLECTION *refl
+     } else if constexpr (stage == PipelineStage::Hull) {
+       cmd.type = WMTRenderCommandSetObjectBufferOffset;
+     } else if constexpr (stage == PipelineStage::Domain) {
+-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
++      // UTM fork: native tessellation runs the domain shader as a vertex function
++      cmd.type = UtmTessNative() ? WMTRenderCommandSetVertexBufferOffset : WMTRenderCommandSetMeshBufferOffset;
+     } else if constexpr (stage == PipelineStage::Geometry) {
+       cmd.type = WMTRenderCommandSetMeshBufferOffset;
+     } else {
+@@ -430,7 +434,8 @@ ArgumentEncodingContext::encodeShaderResources(
+     cmd.offset = getFinalArgumentBufferOffset<true>(offset);
+     cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
+   } else {
+-    auto &cmd = encodeRenderCommand<wmtcmd_render_setbufferoffset>();
++    auto &cmd = usesPreTessList<stage, kind>() ? encodePreTessRenderCommand<wmtcmd_render_setbufferoffset>()
++                                               : encodeRenderCommand<wmtcmd_render_setbufferoffset>();
+     cmd.offset = getFinalArgumentBufferOffset(offset);
+     cmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
+     if constexpr (stage == PipelineStage::Vertex) {
+@@ -446,7 +451,8 @@ ArgumentEncodingContext::encodeShaderResources(
+     } else if constexpr (stage == PipelineStage::Hull) {
+       cmd.type = WMTRenderCommandSetObjectBufferOffset;
+     } else if constexpr (stage == PipelineStage::Domain) {
+-      cmd.type = WMTRenderCommandSetMeshBufferOffset;
++      // UTM fork: native tessellation runs the domain shader as a vertex function
++      cmd.type = UtmTessNative() ? WMTRenderCommandSetVertexBufferOffset : WMTRenderCommandSetMeshBufferOffset;
+     } else if constexpr (stage == PipelineStage::Geometry) {
+       cmd.type = WMTRenderCommandSetMeshBufferOffset;
+     } else {
+@@ -645,6 +651,9 @@ ArgumentEncodingContext::startRenderPass(
+   encoder_info->cmd_head.type = WMTRenderCommandNop;
+   encoder_info->cmd_head.next.set(0);
+   encoder_info->cmd_tail = (wmtcmd_base *)&encoder_info->cmd_head;
++  encoder_info->pretess_cmd_head.type = WMTRenderCommandNop;
++  encoder_info->pretess_cmd_head.next.set(0);
++  encoder_info->pretess_cmd_tail = (wmtcmd_base *)&encoder_info->pretess_cmd_head;
+   encoder_info->dsv_planar_flags = dsv_planar_flags;
+   encoder_info->dsv_readonly_flags = dsv_readonly_flags;
+   encoder_info->render_target_count = render_target_count;
+@@ -1104,6 +1113,13 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+             WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageObject
+         );
+       }
++      if (data->use_tessellation_native && (void *)data->pretess_cmd_tail != &data->pretess_cmd_head) {
++        /* UTM fork, native tessellation: every VS+HS object dispatch of the
++         * pass, then make their buffer writes visible to the vertex stage,
++         * where drawPatches' post-tessellation vertex function reads them */
++        encoder.encodeCommands(&data->pretess_cmd_head);
++        encoder.memoryBarrier(WMTBarrierScopeBuffers, WMTRenderStageObject, WMTRenderStageVertex);
++      }
+       encoder.encodeCommands(&data->cmd_head);
+       data->fence_update_vertex.forEach(
+           data->fence_update, // if a fence is updated at fragment, no need to update again pre-raster
+@@ -1467,6 +1483,15 @@ ArgumentEncodingContext::checkEncoderRelation(EncoderData *former, EncoderData *
+         r0->cmd_head.next.set(nullptr);
+         r0->cmd_tail = (wmtcmd_base *)&r0->cmd_head;
+       }
++      if ((void *)r0->pretess_cmd_tail != &r0->pretess_cmd_head) {
++        r0->pretess_cmd_tail->next.set(r1->pretess_cmd_head.next.get());
++        r1->pretess_cmd_head.next.set(r0->pretess_cmd_head.next.get());
++        if ((void *)r1->pretess_cmd_tail == &r1->pretess_cmd_head)
++          r1->pretess_cmd_tail = r0->pretess_cmd_tail;
++        r0->pretess_cmd_head.next.set(nullptr);
++        r0->pretess_cmd_tail = (wmtcmd_base *)&r0->pretess_cmd_head;
++      }
++      r1->use_tessellation_native = r0->use_tessellation_native || r1->use_tessellation_native;
+       r1->use_tessellation = r0->use_tessellation || r1->use_tessellation;
+       r1->use_geometry = r0->use_geometry || r1->use_geometry;
+       r1->use_emulated_so = r0->use_emulated_so || r1->use_emulated_so;
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index f5a69c0..9fec79f 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -18,6 +18,7 @@
+ 
+ #pragma once
+ 
++#include "dxmt_utm_tess.hpp"
+ #include "Metal.hpp"
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_command.hpp"
+@@ -196,6 +197,10 @@ struct RenderEncoderData : EncoderData {
+   std::vector<TSDispatchArgumentsMarshal> ts_arg_marshal_tasks;
+   wmtcmd_render_nop cmd_head;
+   wmtcmd_base *cmd_tail;
++  /* UTM fork, native tessellation: the pass's VS+HS object dispatches and
++   * their bindings, replayed before cmd_head behind a buffer barrier */
++  wmtcmd_render_nop pretess_cmd_head;
++  wmtcmd_base *pretess_cmd_tail;
+   WMT::Buffer allocated_argbuf;
+   uint64_t allocated_argbuf_offset;
+   uint64_t encoder_id_vertex;
+@@ -207,6 +212,7 @@ struct RenderEncoderData : EncoderData {
+   uint8_t render_target_count;
+   bool use_visibility_result = 0;
+   bool use_tessellation = 0;
++  bool use_tessellation_native = 0;
+   bool use_geometry = 0;
+   bool use_emulated_so = 0;
+   TileBarrierPSOKey tile_barrier_pso_key = {};
+@@ -322,6 +328,9 @@ GetResidencyMask(PipelineStage type, bool read, bool write) {
+     return (read ? DXMT_RESOURCE_RESIDENCY_MESH_GS_READ : DXMT_RESOURCE_RESIDENCY_NULL) |
+            (write ? DXMT_RESOURCE_RESIDENCY_MESH_GS_WRITE : DXMT_RESOURCE_RESIDENCY_NULL);
+   case PipelineStage::Domain:
++    if (UtmTessNative()) // post-tessellation vertex function
++      return (read ? DXMT_RESOURCE_RESIDENCY_VERTEX_READ : DXMT_RESOURCE_RESIDENCY_NULL) |
++             (write ? DXMT_RESOURCE_RESIDENCY_VERTEX_WRITE : DXMT_RESOURCE_RESIDENCY_NULL);
+     return (read ? DXMT_RESOURCE_RESIDENCY_MESH_READ : DXMT_RESOURCE_RESIDENCY_NULL) |
+            (write ? DXMT_RESOURCE_RESIDENCY_MESH_WRITE : DXMT_RESOURCE_RESIDENCY_NULL);
+   case PipelineStage::Compute:
+@@ -567,13 +576,45 @@ public:
+       cmd.resource = resource;
+       cmd.usage = GetUsageFromResidencyMask(requested);
+     } else {
+-      auto &cmd = encodeRenderCommand<wmtcmd_render_useresource>();
++      auto &cmd = usesPreTessList<stage, kind>() ? encodePreTessRenderCommand<wmtcmd_render_useresource>()
++                                                 : encodeRenderCommand<wmtcmd_render_useresource>();
+       cmd.type = WMTRenderCommandUseResource;
+       cmd.resource = resource;
+       cmd.usage = GetUsageFromResidencyMask(requested);
+       cmd.stages = GetStagesFromResidencyMask(requested);
+     }
+   }
++
++  /* UTM fork, native tessellation: VS/HS state of a tessellation draw
++   * belongs to the pre-tessellation command list */
++  template <PipelineStage stage, PipelineKind kind>
++  static bool
++  usesPreTessList() {
++    if constexpr (kind == PipelineKind::Tessellation &&
++                  (stage == PipelineStage::Vertex || stage == PipelineStage::Hull))
++      return UtmTessNative();
++    else
++      return false;
++  }
++
++  template <typename cmd_struct>
++  cmd_struct &
++  encodePreTessRenderCommand() {
++    assert(encoder_current->type == EncoderType::Render);
++    auto encoder = static_cast<RenderEncoderData *>(encoder_current);
++    if constexpr (is_render_draw_command<cmd_struct>) {
++      if (encoder->pipeline_invalid) {
++        auto scratch = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
++        scratch->next.set(nullptr);
++        return *scratch;
++      }
++    }
++    auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
++    encoder->pretess_cmd_tail->next.set(storage);
++    encoder->pretess_cmd_tail = (wmtcmd_base *)storage;
++    storage->next.set(nullptr);
++    return *storage;
++  }
+   template <PipelineStage stage, PipelineKind kind>
+   void
+   makeResident(Counter *counter) {
+@@ -630,6 +671,8 @@ public:
+           std::is_same<cmd_struct, wmtcmd_render_dxmt_geometry_draw_indirect>,
+           std::is_same<cmd_struct, wmtcmd_render_dxmt_geometry_draw_indexed_indirect>,
+           std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw>,
++          std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_native_dispatch>,
++          std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_native_draw>,
+           std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw_indexed>,
+           std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw_indirect>,
+           std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect>>;
+@@ -875,6 +918,11 @@ public:
+ 
+   uint32_t tess_num_output_control_point_element;
+   uint32_t tess_threads_per_patch;
++  /* UTM fork, native tessellation: from the bound tessellation pipeline */
++  WMT::RenderPipelineState tess_native_hull_pso = {};
++  uint32_t tess_native_output_control_point_count = 0;
++  uint32_t tess_native_patch_constant_scalar_count = 0;
++  uint32_t tess_native_factor_size = 0;
+ 
+ private:
+   // Declared ahead of the command helpers below, which build their pipelines through this context
+diff --git a/src/dxmt/dxmt_utm_tess.hpp b/src/dxmt/dxmt_utm_tess.hpp
+new file mode 100644
+index 0000000..f6e2f2e
+--- /dev/null
++++ b/src/dxmt/dxmt_utm_tess.hpp
+@@ -0,0 +1,24 @@
++#pragma once
++
++#include <cstdlib>
++
++namespace dxmt {
++
++/* UTM fork: tessellation through Metal's fixed-function tessellator
++ * (drawPatches) instead of the mesh pipeline, which panics the M1 GPU
++ * firmware on iPadOS 16.  UTM sets UTM_MESH_MODE=8 from Settings > UTM >
++ * Tessellation.  VS+HS still run as an object function (rasterization off)
++ * that writes control points, patch constants and factors to buffers; the
++ * render pass replays those dispatches first (a separate command list),
++ * then a buffer barrier, then its draws, where the domain shader is the
++ * post-tessellation vertex function. */
++inline bool
++UtmTessNative() {
++  static const bool native = [] {
++    const char *v = getenv("UTM_MESH_MODE");
++    return v && atoi(v) == 8;
++  }();
++  return native;
++}
++
++} // namespace dxmt
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 4e452c9..0a443ae 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1228,6 +1228,52 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+                        atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+       break;
+     }
++    case WMTRenderCommandDXMTTessellationNativeDispatch: {
++      struct wmtcmd_render_dxmt_tessellation_native_dispatch *body =
++          (struct wmtcmd_render_dxmt_tessellation_native_dispatch *)next;
++      [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
++      if (body->index_buffer)
++        [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
++                          offset:body->index_buffer_offset
++                         atIndex:SM50_BINDING_INDEX_INDEX_BUFFER];
++      [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
++      [encoder setObjectBuffer:(id<MTLBuffer>)body->control_point_buffer
++                        offset:body->control_point_buffer_offset
++                       atIndex:SM50_BINDING_INDEX_TESS_CONTROL_POINTS];
++      [encoder setObjectBuffer:(id<MTLBuffer>)body->patch_constant_buffer
++                        offset:body->patch_constant_buffer_offset
++                       atIndex:SM50_BINDING_INDEX_TESS_PATCH_CONSTANTS];
++      [encoder setObjectBuffer:(id<MTLBuffer>)body->tessellation_factor_buffer
++                        offset:body->tessellation_factor_buffer_offset
++                       atIndex:SM50_BINDING_INDEX_TESS_FACTORS];
++      [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, 1)
++          threadsPerObjectThreadgroup:MTLSizeMake(body->threads_per_patch, body->patch_per_group, 1)
++            threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
++      break;
++    }
++    case WMTRenderCommandDXMTTessellationNativeDraw: {
++      struct wmtcmd_render_dxmt_tessellation_native_draw *body =
++          (struct wmtcmd_render_dxmt_tessellation_native_draw *)next;
++      uint32_t patch_count = body->patch_count_per_instance;
++      [encoder setVertexBuffer:(id<MTLBuffer>)body->control_point_buffer
++                        offset:body->control_point_buffer_offset
++                       atIndex:SM50_BINDING_INDEX_TESS_CONTROL_POINTS];
++      [encoder setVertexBuffer:(id<MTLBuffer>)body->patch_constant_buffer
++                        offset:body->patch_constant_buffer_offset
++                       atIndex:SM50_BINDING_INDEX_TESS_PATCH_CONSTANTS];
++      [encoder setVertexBytes:&patch_count length:sizeof(patch_count) atIndex:SM50_BINDING_INDEX_TESS_PATCH_COUNT];
++      [encoder setTessellationFactorBuffer:(id<MTLBuffer>)body->tessellation_factor_buffer
++                                    offset:body->tessellation_factor_buffer_offset
++                            instanceStride:0];
++      [encoder drawPatches:0
++                      patchStart:0
++                      patchCount:(NSUInteger)body->patch_count_per_instance * body->instance_count
++                patchIndexBuffer:nil
++          patchIndexBufferOffset:0
++                   instanceCount:1
++                    baseInstance:0];
++      break;
++    }
+     case WMTRenderCommandDXMTTessellationMeshDraw: {
+       struct wmtcmd_render_dxmt_tessellation_mesh_draw *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw *)next;
+       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 194abe5..b93fa57 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1229,6 +1229,9 @@ enum WMTRenderCommandType : uint16_t {
+   WMTRenderCommandSetBlendFactor,
+   WMTRenderCommandSetStencilRef,
+   WMTRenderCommandSetDepthStencilState,
++  /* UTM fork: native tessellation (see src/dxmt/dxmt_utm_tess.hpp) */
++  WMTRenderCommandDXMTTessellationNativeDispatch,
++  WMTRenderCommandDXMTTessellationNativeDraw,
+ };
+ 
+ struct wmtcmd_render_nop {
+@@ -1612,6 +1615,44 @@ struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect {
+   uint32_t patch_per_group;
+ };
+ 
++/* UTM fork, native tessellation: VS+HS object dispatch (rasterization off)
++ * writing control points, patch constants and Metal tessellation factors */
++struct wmtcmd_render_dxmt_tessellation_native_dispatch {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t pso;
++  uint64_t draw_arguments_offset;
++  obj_handle_t index_buffer; /* 0 for non-indexed draws */
++  uint64_t index_buffer_offset;
++  obj_handle_t control_point_buffer;
++  uint64_t control_point_buffer_offset;
++  obj_handle_t patch_constant_buffer;
++  uint64_t patch_constant_buffer_offset;
++  obj_handle_t tessellation_factor_buffer;
++  uint64_t tessellation_factor_buffer_offset;
++  uint32_t instance_count;
++  uint32_t threads_per_patch;
++  uint32_t patch_per_group;
++  uint32_t patch_per_mesh_instance;
++};
++
++/* UTM fork, native tessellation: drawPatches over every patch of the draw,
++ * the domain shader as the post-tessellation vertex function */
++struct wmtcmd_render_dxmt_tessellation_native_draw {
++  enum WMTRenderCommandType type;
++  uint16_t reserved[3];
++  struct WMTMemoryPointer next;
++  obj_handle_t control_point_buffer;
++  uint64_t control_point_buffer_offset;
++  obj_handle_t patch_constant_buffer;
++  uint64_t patch_constant_buffer_offset;
++  obj_handle_t tessellation_factor_buffer;
++  uint64_t tessellation_factor_buffer_offset;
++  uint32_t patch_count_per_instance;
++  uint32_t instance_count;
++};
++
+ struct wmtcmd_render_dispatch_threads_per_tile {
+   enum WMTRenderCommandType type;
+   uint16_t reserved[3];
