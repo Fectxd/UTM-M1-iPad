@@ -1,0 +1,7 @@
+# Upstream the triton-next series applies to (see README.md).
+REPO=https://github.com/utmapp/mesa
+BRANCH=dev/neptune-next
+COMMIT=e78ec2db39f1b9b4149a044362f9d4bee0f60383
+# Must equal the viogpu3d INF DriverVer (build/Driver.RHEL.props upstream),
+# or dxgkrnl fails AddDevice with 0xC0000182 (code 31).
+UMD_VERSION=100.6.101.58000
