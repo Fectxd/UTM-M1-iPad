@@ -15,5 +15,11 @@ present gate) does not apply to the reworked present path upstream, and was
 a performance change.  The build tooling (`patches/triton/tools/ecwrap.c`)
 and `UMD_VERSION` are shared with `patches/triton`.
 
-Untested as of 2027-01-02: the branch is Mesa rebased far forward, so the
-meson options of the workflow may need updating if the build fails.
+Does not build as of 2027-01-02 (run 53190223996): the branch's new
+`src/virtio/virtio-gpu/virtio_wddm_uapi.h` (used by `src/virtio/wddm`, which
+Triton now links) is generated for GCC/clang (`__attribute__((packed))`),
+while this workflow builds with MSVC.  Its escape tags and PCI ids also look
+like the interface of a newer kernel driver than viogpu-wddm's `neptune`
+pin (see the `akre` branches of utmapp/viogpu-wddm and utmapp/mesa), so the
+guest side likely has to move together with a new KMD.  Kept for when that
+settles.
