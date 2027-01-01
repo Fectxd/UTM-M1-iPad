@@ -225,6 +225,64 @@ private func utmFdCensus() -> (total: Int, byType: [Int: Int])? {
     return (count, byType)
 }
 
+@_silgen_name("proc_pidfdinfo")
+private func utm_proc_pidfdinfo(_ pid: Int32, _ fd: Int32, _ flavor: Int32,
+                                _ buffer: UnsafeMutableRawPointer?, _ size: Int32) -> Int32
+
+/// Which POSIX shm objects the shm descriptors refer to: distinct objects,
+/// how many descriptors hold each (a shared texture is held by its exporter,
+/// the virtio-gpu resource table and each importer, so a leak shows up as
+/// objects left with a telltale holder count), their sizes, and their names
+/// with the trailing nonce stripped.  One proc_pidfdinfo(PROC_PIDFDPSHMINFO)
+/// per shm descriptor, only when a census line is logged.
+private func utmShmCensus() -> String? {
+    let PROC_PIDLISTFDS: Int32 = 1
+    let PROC_PIDFDPSHMINFO: Int32 = 5
+    let entrySize = 8
+    let needed = utm_proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, nil, 0)
+    guard needed > 0 else { return nil }
+    let capacity = Int(needed) + 64 * entrySize
+    let list = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 4)
+    defer { list.deallocate() }
+    let got = utm_proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, list, Int32(capacity))
+    guard got > 0 else { return nil }
+    // struct pshm_fdinfo: proc_fileinfo (24) + pshm_info { vinfo_stat (136),
+    // uint64 pshm_mappaddr, char pshm_name[MAXPATHLEN] }
+    let infoSize = 24 + 136 + 8 + 1024
+    let info = UnsafeMutableRawPointer.allocate(byteCount: infoSize, alignment: 8)
+    defer { info.deallocate() }
+    var holders: [UInt64: Int] = [:]
+    var sizes: [UInt64: Int64] = [:]
+    var names: [String: Int] = [:]
+    var fds = 0
+    for i in 0..<(Int(got) / entrySize) {
+        guard list.load(fromByteOffset: i * entrySize + 4, as: UInt32.self) == 3 else { continue }
+        let fd = list.load(fromByteOffset: i * entrySize, as: Int32.self)
+        guard utm_proc_pidfdinfo(getpid(), fd, PROC_PIDFDPSHMINFO, info, Int32(infoSize)) >= Int32(infoSize - 1024) else {
+            continue
+        }
+        fds += 1
+        let ino = info.load(fromByteOffset: 24 + 8, as: UInt64.self)
+        holders[ino, default: 0] += 1
+        sizes[ino] = info.load(fromByteOffset: 24 + 88, as: Int64.self)
+        let rawName = String(cString: info.advanced(by: 24 + 136 + 8).assumingMemoryBound(to: CChar.self))
+        let name = rawName.trimmingCharacters(in: CharacterSet.decimalDigits.union(CharacterSet(charactersIn: ".-_")))
+        names[name.isEmpty ? "(none)" : name, default: 0] += 1
+    }
+    var byHolders = [0, 0, 0, 0] // objects held by 1, 2, 3, 4+ descriptors
+    var bySize = [0, 0, 0, 0]    // < 64 KiB, < 1 MiB, < 8 MiB, >= 8 MiB
+    var totalBytes: Int64 = 0
+    for (ino, n) in holders {
+        byHolders[min(n, 4) - 1] += 1
+        let size = sizes[ino] ?? 0
+        totalBytes += size
+        bySize[size < 65536 ? 0 : size < 1 << 20 ? 1 : size < 8 << 20 ? 2 : 3] += 1
+    }
+    let topNames = names.sorted { $0.value > $1.value }.prefix(4).map { "\($0.key) \($0.value)" }.joined(separator: ", ")
+    return "FD shm: \(fds) fds -> \(holders.count) objects (held by 1/2/3/4+ fds: \(byHolders[0])/\(byHolders[1])/\(byHolders[2])/\(byHolders[3]); " +
+        "<64K/<1M/<8M/>=8M: \(bySize[0])/\(bySize[1])/\(bySize[2])/\(bySize[3]); \(totalBytes >> 20) MiB; names: \(topNames))"
+}
+
 private func startFdMonitor() {
     // PROX_FDTYPE_*: 1 vnode (files), 2 socket, 3 POSIX shm, 4 POSIX sem,
     // 5 kqueue, 6 pipe
@@ -247,6 +305,9 @@ private func startFdMonitor() {
             logger.error("\(line) -- above 75 % of the limit")
         } else {
             logger.info("\(line)")
+        }
+        if let shm = utmShmCensus() {
+            logger.info("\(shm)")
         }
     }
     timer.resume()
