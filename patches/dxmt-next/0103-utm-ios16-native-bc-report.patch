@@ -17,7 +17,7 @@ log shows "utm-bc-native: enabled" and no BC-emulation initialisation.
  1 file changed, 8 insertions(+), 2 deletions(-)
 
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index d55b0ef..b32ec21 100644
+index 3f61d84..24a8248 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -8,6 +8,7 @@
@@ -28,7 +28,7 @@ index d55b0ef..b32ec21 100644
  #if TARGET_OS_OSX
  #import <Cocoa/Cocoa.h>
  #else
-@@ -1424,8 +1425,13 @@ _MTLDevice_supportsBCTextureCompression(void *obj) {
+@@ -1426,8 +1427,13 @@ _MTLDevice_supportsBCTextureCompression(void *obj) {
     * report. */
    if (@available(ios 16.4, tvos 16.4, visionos 1.0, *))
      params->ret = [(id<MTLDevice>)params->handle supportsBCTextureCompression];

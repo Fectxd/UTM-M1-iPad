@@ -1062,7 +1062,7 @@ index bb6fbce..0000000
 -
 -#endif /* DXMT_NATIVE_EVENT_H */
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 1798bbd..66abebc 100644
+index 5725f26..0b3c5c1 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -2766,6 +2766,12 @@ _MTLSharedEvent_setWin32EventAtValue(void *obj) {

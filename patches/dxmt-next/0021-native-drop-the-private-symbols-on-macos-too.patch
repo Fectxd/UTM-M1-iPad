@@ -54,7 +54,7 @@ index a26fad4..85aa539 100644
  extern void MTLSetShaderCachePath(NSString* path);
  extern NSString* MTLGetShaderCachePath();
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 66abebc..25df24b 100644
+index 0b3c5c1..63b7c5a 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -3089,15 +3089,17 @@ _MTLDevice_newSharedTexture(void *obj) {

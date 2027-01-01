@@ -97,7 +97,7 @@ index 85aa539..2f0c8dc 100644
  extern void MTLSetShaderCachePath(NSString* path);
  extern NSString* MTLGetShaderCachePath();
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 25df24b..d55b0ef 100644
+index 63b7c5a..4e029df 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -564,7 +564,7 @@ _MTLCommandEncoder_endEncoding(void *obj) {
