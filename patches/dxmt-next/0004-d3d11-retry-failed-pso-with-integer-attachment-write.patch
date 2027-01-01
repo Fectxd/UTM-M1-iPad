@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Fri, 17 Jul 2026 10:16:38 -0700
+Subject: [PATCH] d3d11: retry failed PSO with integer-attachment writes
+ dropped
+
+D3D11 leaves color writes undefined when a shader output and its RTV
+have mismatched component types (a float4 PS output on a Uint
+attachment); Metal instead fails the whole pipeline.  When
+newRenderPipelineState fails, drop writes to integer color attachments
+and retry so the rest of the pass still renders, in all three pipeline
+flavors (ordinary, tessellation, geometry).  Metal still type-checks
+statically, so the retry may itself fail; the command-build guard then
+drops those draws.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+(cherry picked from commit b2252bb7397c3a09a5b712b4f3fc037cec2b16eb)
+---
+ src/d3d11/d3d11_pipeline.cpp    | 26 +++++++++++++++++++++++++-
+ src/d3d11/d3d11_pipeline.hpp    | 31 +++++++++++++++++++++++++++++++
+ src/d3d11/d3d11_pipeline_gs.cpp | 22 +++++++++++++++++++++-
+ src/d3d11/d3d11_pipeline_ts.cpp | 24 ++++++++++++++++++++++++
+ 4 files changed, 101 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+index 8ea32be..77da46a 100644
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -100,7 +100,31 @@ public:
+ 
+     if (state_ == nullptr) {
+       ERR("Failed to create PSO: ", err.description().getUTF8String());
+-      return this;
++      /* D3D11 leaves color writes undefined when the shader output and
++       * RTV component types mismatch; Metal instead fails the whole
++       * pipeline (seen with a float4-output PS on a Uint attachment).
++       * Drop writes to integer attachments and retry so the rest of
++       * the pass still renders. */
++      bool retry = false;
++      for (unsigned i = 0; i < num_rtvs; i++) {
++        if (!IsIntegerColorFormat(info.colors[i].pixel_format))
++          continue;
++        if (info.colors[i].write_mask == 0 && !info.colors[i].blending_enabled)
++          continue;
++        info.colors[i].write_mask = 0;
++        info.colors[i].blending_enabled = false;
++        retry = true;
++      }
++      if (retry) {
++        state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++        if (state_ != nullptr)
++          WARN("Created PSO with writes to integer color attachment(s) dropped");
++        else
++          ERR("PSO retry without integer color writes also failed: ",
++              err.description().getUTF8String());
++      }
++      if (state_ == nullptr)
++        return this;
+     }
+ 
+     TRACE("Compiled 1 PSO");
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+index 1a9c4f4..9ab5885 100644
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -140,6 +140,37 @@ template <> struct equal_to<MTL_GRAPHICS_PIPELINE_DESC> {
+ 
+ namespace dxmt {
+ 
++/* True for pure integer (Uint/Sint) color formats.  Used to drop color
++ * writes when Metal rejects a pipeline over a shader-output/attachment
++ * component-type mismatch, which D3D11 leaves undefined. */
++inline bool
++IsIntegerColorFormat(WMTPixelFormat format) {
++  switch (format) {
++  case WMTPixelFormatR8Uint:
++  case WMTPixelFormatR8Sint:
++  case WMTPixelFormatR16Uint:
++  case WMTPixelFormatR16Sint:
++  case WMTPixelFormatRG8Uint:
++  case WMTPixelFormatRG8Sint:
++  case WMTPixelFormatR32Uint:
++  case WMTPixelFormatR32Sint:
++  case WMTPixelFormatRG16Uint:
++  case WMTPixelFormatRG16Sint:
++  case WMTPixelFormatRGBA8Uint:
++  case WMTPixelFormatRGBA8Sint:
++  case WMTPixelFormatRGB10A2Uint:
++  case WMTPixelFormatRG32Uint:
++  case WMTPixelFormatRG32Sint:
++  case WMTPixelFormatRGBA16Uint:
++  case WMTPixelFormatRGBA16Sint:
++  case WMTPixelFormatRGBA32Uint:
++  case WMTPixelFormatRGBA32Sint:
++    return true;
++  default:
++    return false;
++  }
++}
++
+ class MTLCompiledGraphicsPipeline : public ThreadpoolWork {
+ public:
+   /**
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+index efa605e..d045be7 100644
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -135,7 +135,27 @@ public:
+ 
+     if (state_mesh_ == nullptr) {
+       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());
+-      return this;
++      /* Same undefined-behavior escape hatch as the ordinary graphics
++       * PSO path: drop color writes to integer attachments the shader
++       * output type can't match and retry. */
++      bool retry = false;
++      for (unsigned i = 0; i < num_rtvs; i++) {
++        if (!IsIntegerColorFormat(info.colors[i].pixel_format))
++          continue;
++        if (info.colors[i].write_mask == 0 && !info.colors[i].blending_enabled)
++          continue;
++        info.colors[i].write_mask = 0;
++        info.colors[i].blending_enabled = false;
++        retry = true;
++      }
++      if (retry) {
++        state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
++        if (state_mesh_ != nullptr)
++          WARN("Created mesh PSO with writes to integer color attachment(s) dropped");
++        else
++          ERR("Mesh PSO retry without integer color writes also failed: ",
++              err.description().getUTF8String());
++      }
+     }
+     return this;
+   }
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+index 8b7f1f3..f9c00ab 100644
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -179,6 +179,30 @@ public:
+     if (state_rasterization_ == nullptr) {
+       ERR("Failed to create tessellation raster PSO: ",
+           err.description().getUTF8String());
++      /* Same undefined-behavior escape hatch as the ordinary graphics
++       * PSO path: drop color writes to integer attachments the shader
++       * output type can't match and retry. */
++      bool retry = false;
++      for (unsigned i = 0; i < num_rtvs; i++) {
++        if (!IsIntegerColorFormat(info.colors[i].pixel_format))
++          continue;
++        if (info.colors[i].write_mask == 0 && !info.colors[i].blending_enabled)
++          continue;
++        info.colors[i].write_mask = 0;
++        info.colors[i].blending_enabled = false;
++        retry = true;
++      }
++      if (retry) {
++        std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
++        state_rasterization_ =
++            device_->GetMTLDevice().newRenderPipelineState(info, err);
++        if (state_rasterization_ != nullptr)
++          WARN("Created tessellation raster PSO with writes to integer "
++               "color attachment(s) dropped");
++        else
++          ERR("Tessellation PSO retry without integer color writes also "
++              "failed: ", err.description().getUTF8String());
++      }
+     }
+ 
+     return this;

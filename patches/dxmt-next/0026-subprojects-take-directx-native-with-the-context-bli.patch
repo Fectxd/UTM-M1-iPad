@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Fri, 4 Dec 2026 12:35:16 -0800
+Subject: [PATCH] subprojects: take directx-native with the context blit
+
+The next commit exports d3d11_context_blt, whose prototype and
+dxn_rect directx-native declares from 6ba0766 ("embedder: add an
+optional d3d11_context_blt") on.  Pin the wrap there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit a1373e4482a2fc209145697ab5f699821dffb3e7)
+---
+ subprojects/directx-native.wrap | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/subprojects/directx-native.wrap b/subprojects/directx-native.wrap
+index ab390f6..91e2190 100644
+--- a/subprojects/directx-native.wrap
++++ b/subprojects/directx-native.wrap
+@@ -1,6 +1,6 @@
+ [wrap-git]
+ url = https://github.com/osy/directx-native.git
+-revision = 7258be1c56cdbf1e55c56b1bc4a866169c8ca0da
++revision = 6ba07663d846517c59b14cb6cd3c01dfc7c9868f
+ depth = 1
+ 
+ [provide]

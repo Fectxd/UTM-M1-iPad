@@ -63,6 +63,16 @@ static void *startProcess(void *args) {
     } else {
         unsetenv("UTM_ELIDE_LOAD");
     }
+    /* UTM fork: tessellation through DXMT's Metal mesh pipelines (Settings >
+     * UTM > Tessellation).  Off leaves DXMT's default (UTM_MESH_MODE 1: skip
+     * tessellation draws, keep geometry shaders), because on M1 / iPadOS 16
+     * tessellation has panicked the GPU firmware; on selects mode 4 (factor
+     * <= 8, the pre-Apple9 clamp upstream uses). */
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"DXMTTessellation"]) {
+        setenv("UTM_MESH_MODE", "4", 1);
+    } else {
+        unsetenv("UTM_MESH_MODE");
+    }
     /* UTM fork: experimental scheduling switches (Settings > UTM). */
     if ([NSUserDefaults.standardUserDefaults boolForKey:@"NPTRingInteractive"]) {
         setenv("NPT_RING_QOS", "interactive", 1);

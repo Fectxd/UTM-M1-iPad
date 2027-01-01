@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 14:12:53 +0800
+Subject: [PATCH] d3d11: track hazards on IMMUTABLE resources uploaded
+ after creation
+
+UTM fork (Neptune).  Under Neptune the guest creates IMMUTABLE resources
+empty and uploads their contents right after (no pInitialData reaches
+DXMT), so an untracked / GPU-read-only IMMUTABLE texture could be sampled
+before the upload landed; Direct2D then cached the empty result (missing
+card shadows in Word).  Track hazards like DEFAULT, and only mark the
+allocation GPU-read-only when initial data was supplied.
+
+In UTM builds since ced18de (2026-12-22); fixed the missing Word card
+shadows.
+---
+ src/d3d11/d3d11_resource_helper.cpp | 9 ++++++---
+ src/d3d11/d3d11_texture_device.cpp  | 4 ++--
+ 2 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/src/d3d11/d3d11_resource_helper.cpp b/src/d3d11/d3d11_resource_helper.cpp
+index bff5cdc..09413da 100644
+--- a/src/d3d11/d3d11_resource_helper.cpp
++++ b/src/d3d11/d3d11_resource_helper.cpp
+@@ -387,9 +387,12 @@ CreateMTLTextureDescriptorInternal(
+     options |= WMTResourceStorageModeManaged;
+     break;
+   case D3D11_USAGE_IMMUTABLE:
+-    options |= WMTResourceStorageModeManaged | // FIXME: switch to
+-                                                 // ResourceStorageModePrivate
+-               WMTResourceHazardTrackingModeUntracked;
++    /* UTM fork: under Neptune the guest creates IMMUTABLE resources empty and
++     * uploads their contents right after (no pInitialData reaches DXMT), so
++     * an untracked IMMUTABLE texture can be sampled before that upload lands
++     * (Direct2D then caches the empty result: Word's card shadows).  Track
++     * hazards like DEFAULT. */
++    options |= WMTResourceStorageModeManaged;
+     break;
+   case D3D11_USAGE_DYNAMIC:
+     options |=
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index d3dd002..f20bae9 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -467,7 +467,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+ 
+     Flags<TextureAllocationFlag> flags;
+     flags.set(TextureAllocationFlag::GpuPrivate);
+-    if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
++    if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE && pInitialData)
+       flags.set(TextureAllocationFlag::GpuReadonly);
+     if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
+       flags.set(TextureAllocationFlag::ShaderReadonly);
+@@ -530,7 +530,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+   flags.set(finalDesc.CPUAccessFlags ? TextureAllocationFlag::GpuManaged : TextureAllocationFlag::GpuPrivate);
+   if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
+     flags.set(TextureAllocationFlag::ShaderReadonly);
+-  if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE)
++  if (finalDesc.Usage == D3D11_USAGE_IMMUTABLE && pInitialData)
+     flags.set(TextureAllocationFlag::GpuReadonly);
+   if (single_subresource && (finalDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)) {
+     Rc<RenamableTexturePool> renamable = new RenamableTexturePool(texture.ptr(), 32, flags);

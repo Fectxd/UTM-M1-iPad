@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Guyette <joshguyette@yahoo.com>
+Date: Tue, 3 Nov 2026 04:56:04 -0600
+Subject: [PATCH] native: use the Microsoft x64 calling convention on x86_64
+
+The native build defined STDMETHODCALLTYPE, __stdcall and WINAPI as empty,
+so on x86_64 macOS every D3D entry point and COM method used the System V
+convention. Embedders built against the Windows ABI (virglrenderer's
+Neptune backend declares NPT_STDMETHODCALLTYPE as ms_abi on x86_64 macOS,
+as d3dmetal-native does) pass arguments in rcx/rdx/r8/r9, so D3D11CreateDevice
+read its outputs from the wrong registers and spun on a garbage pointer.
+
+Define them as __attribute__((ms_abi)) on x86_64, make STDMETHOD and the
+IUnknown methods carry the convention so overrides match, and leave arm64
+unchanged (it has a single convention).
+
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Josh Guyette <joshguyette@yahoo.com>
+(cherry picked from commit 014a3226b67d520aeb16a1b7c3ca42aba4c10da1)
+---
+ include/native/windows/unknwn.h       |  8 ++++----
+ include/native/windows/windows_base.h | 19 +++++++++++++------
+ 2 files changed, 17 insertions(+), 10 deletions(-)
+
+diff --git a/include/native/windows/unknwn.h b/include/native/windows/unknwn.h
+index 71216db..63fb631 100644
+--- a/include/native/windows/unknwn.h
++++ b/include/native/windows/unknwn.h
+@@ -11,14 +11,14 @@ struct IUnknown {
+ 
+ public:
+ 
+-  virtual HRESULT QueryInterface(REFIID riid, void** ppvObject) = 0;
++  virtual HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) = 0;
+   template<class Q>
+-  HRESULT STDMETHODCALLTYPE QueryInterface(Q **pp) {
++  HRESULT QueryInterface(Q **pp) {
+     return QueryInterface(__uuidof(Q), (void **)pp);
+   }
+ 
+-  virtual ULONG AddRef()  = 0;
+-  virtual ULONG Release() = 0;
++  virtual ULONG STDMETHODCALLTYPE AddRef()  = 0;
++  virtual ULONG STDMETHODCALLTYPE Release() = 0;
+ 
+ };
+ #else
+diff --git a/include/native/windows/windows_base.h b/include/native/windows/windows_base.h
+index b547278..0b63019 100644
+--- a/include/native/windows/windows_base.h
++++ b/include/native/windows/windows_base.h
+@@ -205,9 +205,16 @@ typedef struct RGNDATA {
+   char          Buffer[1];
+ } RGNDATA,*PRGNDATA,*NPRGNDATA,*LPRGNDATA;
+ 
+-// Ignore these.
+-#define STDMETHODCALLTYPE
+-#define __stdcall
++// Neptune (virglrenderer) calls every D3D entry point and COM method with
++// the Microsoft x64 convention on x86_64 macOS, as it does for D3DMetal; on
++// arm64 the two conventions are the same.
++#if defined(__x86_64__)
++#define DXMT_NATIVE_MS_ABI __attribute__((ms_abi))
++#else
++#define DXMT_NATIVE_MS_ABI
++#endif
++#define STDMETHODCALLTYPE DXMT_NATIVE_MS_ABI
++#define __stdcall DXMT_NATIVE_MS_ABI
+ 
+ #define CONST const
+ #define CONST_VTBL const
+@@ -289,7 +296,7 @@ typedef struct RGNDATA {
+ #define DXGI_ERROR_SDK_COMPONENT_MISSING         ((HRESULT)0x887A002D)
+ #define DXGI_ERROR_ALREADY_EXISTS                ((HRESULT)0x887A0036)
+ 
+-#define WINAPI
++#define WINAPI DXMT_NATIVE_MS_ABI
+ #define WINUSERAPI
+ 
+ #define RGB(r,g,b)          ((COLORREF)(((BYTE)(r)|((WORD)((BYTE)(g))<<8))|(((DWORD)(BYTE)(b))<<16)))
+@@ -298,8 +305,8 @@ typedef struct RGNDATA {
+     ((HRESULT) (((unsigned long)(sev)<<31) | ((unsigned long)(fac)<<16) | ((unsigned long)(code))) )
+ 
+ #ifdef __cplusplus
+-#define STDMETHOD(name) virtual HRESULT name
+-#define STDMETHOD_(type, name) virtual type name
++#define STDMETHOD(name) virtual HRESULT STDMETHODCALLTYPE name
++#define STDMETHOD_(type, name) virtual type STDMETHODCALLTYPE name
+ #else
+ #define STDMETHOD(name) HRESULT (STDMETHODCALLTYPE *name)
+ #define STDMETHOD_(type, name) type (STDMETHODCALLTYPE *name)

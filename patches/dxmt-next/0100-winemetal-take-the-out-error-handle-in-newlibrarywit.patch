@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 12:36:59 +0800
+Subject: [PATCH] winemetal: take the out-error handle in newLibraryWithSource
+
+Upstream added this call site after the UTM port's out_handle() change,
+so it still passed &error.handle and would leak a previous error.
+---
+ src/winemetal/Metal.hpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 8633c48..43ee781 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -864,7 +864,7 @@ public:
+ 
+   Reference<Library>
+   newLibraryWithSource(std::string_view view, Error &error) {
+-    return Reference<Library>(MTLDevice_newLibraryWithSource(handle, view.data(), view.length(), &error.handle));
++    return Reference<Library>(MTLDevice_newLibraryWithSource(handle, view.data(), view.length(), error.out_handle()));
+   }
+ 
+   Reference<ComputePipelineState>

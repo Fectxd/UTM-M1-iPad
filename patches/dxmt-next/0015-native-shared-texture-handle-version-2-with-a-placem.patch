@@ -1,0 +1,269 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Sat, 15 Aug 2026 19:23:59 -0700
+Subject: [PATCH] native: shared-texture handle version 2 with a placement
+ offset
+
+dxmt_shared_texture_handle gains `offset`, the byte offset of the surface
+within its fd; a surface placed in a shared heap by another backend is a
+window into the heap's one object. Imports map from the page floor of the
+offset and place the texture at the delta inside the buffer, and a re-export
+carries the offset back out.
+
+The layout version becomes 2, in lockstep with d3dmetal-native and the Neptune
+render server: every peer that builds or reads the POD declares the same
+version, and an import refuses a handle whose version differs rather than read
+a layout it does not have.
+
+An imported texture's row pitch and offset must be multiples of the
+format's linear-texture alignment (minimumLinearTextureAlignmentFor-
+PixelFormat), what Metal takes for a linear texture over a buffer; a
+descriptor with others is refused (E_INVALIDARG).
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+(cherry picked from commit fb031fae6df4150677cd2f007d4683c462e26c55)
+---
+ src/d3d11/d3d11_texture_device.cpp        |  4 +--
+ src/d3d11/d3d11_texture_shared_native.cpp | 34 +++++++++++++++++++----
+ src/d3d11/d3d11_texture_shared_native.hpp | 11 ++++----
+ src/dxmt-native/dxmt_native.h             |  7 ++++-
+ src/dxmt/dxmt_texture.cpp                 | 14 +++++-----
+ src/dxmt/dxmt_texture.hpp                 |  8 ++++--
+ 6 files changed, 54 insertions(+), 24 deletions(-)
+
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index b657226..9ccf6ca 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -445,7 +445,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+       Rc<TextureAllocation> shm_allocation;
+       shm_texture_pod pod;
+       HRESULT hr = AllocateShmLinearTexture2D(
+-          pDevice, finalDesc, info, -1, 0, 0, shm_texture, shm_allocation, pod
++          pDevice, finalDesc, info, -1, 0, 0, 0, shm_texture, shm_allocation, pod
+       );
+       if (FAILED(hr))
+         return hr;
+@@ -645,7 +645,7 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
+   Rc<TextureAllocation> allocation;
+   shm_texture_pod own_pod;
+   HRESULT hr = AllocateShmLinearTexture2D(
+-      pDevice, finalDesc, info, pod->fd, pod->stride, pod->size, texture, allocation, own_pod
++      pDevice, finalDesc, info, pod->fd, pod->stride, pod->size, pod->offset, texture, allocation, own_pod
+   );
+   if (FAILED(hr))
+     return hr;
+diff --git a/src/d3d11/d3d11_texture_shared_native.cpp b/src/d3d11/d3d11_texture_shared_native.cpp
+index 54bcd27..3bc1b34 100644
+--- a/src/d3d11/d3d11_texture_shared_native.cpp
++++ b/src/d3d11/d3d11_texture_shared_native.cpp
+@@ -80,8 +80,8 @@ anon_shm_file(uint64_t size) {
+ HRESULT
+ AllocateShmLinearTexture2D(
+     MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info, int import_fd,
+-    uint64_t import_stride, uint64_t import_size, Rc<Texture> &out_texture, Rc<TextureAllocation> &out_allocation,
+-    shm_texture_pod &out_pod
++    uint64_t import_stride, uint64_t import_size, uint64_t import_offset, Rc<Texture> &out_texture,
++    Rc<TextureAllocation> &out_allocation, shm_texture_pod &out_pod
+ ) {
+   /* Metal linear (buffer-backed) textures: 2D, single subresource, no
+    * compressed/depth formats, no MSAA.  Real shared-texture traffic is
+@@ -125,7 +125,27 @@ AllocateShmLinearTexture2D(
+     logical_size = bytes_per_image;
+   }
+ 
+-  const uint64_t mapped_size = page_align(logical_size);
++  /* The surface may start part-way into the object (a texture placed in a
++   * shared heap); mmap needs a page-aligned file offset, so map from the page
++   * floor and place the texture at the delta inside the buffer. */
++  const uint64_t offset = import_fd >= 0 ? import_offset : 0;
++  const uint64_t map_floor = offset & ~(page_align(1) - 1);
++  const uint64_t delta = offset - map_floor;
++  if (import_fd >= 0) {
++    /* Metal takes a linear texture only at a row pitch and an offset that
++     * are multiples of the format's linear alignment. */
++    const uint64_t alignment =
++        std::max<uint64_t>(1, pDevice->GetMTLDevice().minimumLinearTextureAlignmentForPixelFormat(format_desc.PixelFormat));
++    if (stride % alignment || delta % alignment) {
++      ERR("shm texture: import stride/offset not aligned for a linear texture");
++      return E_INVALIDARG;
++    }
++  }
++  if (delta > UINT32_MAX || logical_size > UINT64_MAX - delta) {
++    ERR("shm texture: import offset out of range");
++    return E_INVALIDARG;
++  }
++  const uint64_t mapped_size = page_align(delta + logical_size);
+ 
+   int fd = import_fd >= 0 ? import_fd : anon_shm_file(mapped_size);
+   if (fd < 0) {
+@@ -137,13 +157,13 @@ AllocateShmLinearTexture2D(
+     /* Accessing pages past the shm object's actual size raises SIGBUS, so
+      * the mapping must be backed in full. */
+     struct stat st;
+-    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < mapped_size) {
++    if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < map_floor + mapped_size) {
+       ERR("shm texture: shm object smaller than descriptor size");
+       return E_INVALIDARG;
+     }
+   }
+ 
+-  void *mapped = mmap(nullptr, mapped_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  void *mapped = mmap(nullptr, mapped_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)map_floor);
+   if (mapped == MAP_FAILED) {
+     ERR("shm texture: mmap failed: ", errno);
+     if (import_fd < 0)
+@@ -180,7 +200,8 @@ AllocateShmLinearTexture2D(
+     flags.set(TextureAllocationFlag::ShaderReadonly);
+ 
+   Rc<Texture> texture = new Texture((unsigned)logical_size, (unsigned)stride, linear_info, pDevice->GetMTLDevice());
+-  Rc<TextureAllocation> allocation = texture->allocateFromBuffer(std::move(buffer), mapped, flags);
++  Rc<TextureAllocation> allocation =
++      texture->allocateFromBuffer(std::move(buffer), (uint8_t *)mapped + delta, (unsigned)delta, flags);
+   if (!allocation->texture()) {
+     ERR("shm texture: linear texture creation failed (stride=", stride, ")");
+     /* buffer reference died with `allocation`; its deallocator munmaps. */
+@@ -211,6 +232,7 @@ AllocateShmLinearTexture2D(
+   out_pod.cpu_access = finalDesc.CPUAccessFlags;
+   out_pod.stride = stride;
+   out_pod.size = logical_size;
++  out_pod.offset = offset;
+ 
+   out_texture = std::move(texture);
+   out_allocation = std::move(allocation);
+diff --git a/src/d3d11/d3d11_texture_shared_native.hpp b/src/d3d11/d3d11_texture_shared_native.hpp
+index 4ec4749..bbec5f3 100644
+--- a/src/d3d11/d3d11_texture_shared_native.hpp
++++ b/src/d3d11/d3d11_texture_shared_native.hpp
+@@ -25,7 +25,7 @@ namespace dxmt {
+  * handle type; alias it so the internal code has one source of truth. */
+ using shm_texture_pod = dxmt_shared_texture_handle;
+ 
+-static_assert(sizeof(shm_texture_pod) == 64, "wire format");
++static_assert(sizeof(shm_texture_pod) == 72, "wire format");
+ 
+ /*
+  * Build a linear shm-backed texture for `finalDesc` (already normalized by
+@@ -33,8 +33,9 @@ static_assert(sizeof(shm_texture_pod) == 64, "wire format");
+  *
+  * import_fd < 0: create a fresh anonymous shm region (producer);
+  * import_fd >= 0: map the given fd (consumer; the fd is NOT consumed) and
+- * use import_stride/import_size verbatim — the byte-exact contract with the
+- * producer.
++ * use import_stride/import_size/import_offset verbatim — the byte-exact
++ * contract with the producer (the surface starts import_offset bytes into
++ * the fd).
+  *
+  * On success out_pod is fully filled and owns a NEW fd (close it when the
+  * owning resource dies), and out_texture/out_allocation hold the linear
+@@ -42,8 +43,8 @@ static_assert(sizeof(shm_texture_pod) == 64, "wire format");
+  */
+ HRESULT AllocateShmLinearTexture2D(
+     MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info, int import_fd,
+-    uint64_t import_stride, uint64_t import_size, Rc<Texture> &out_texture, Rc<TextureAllocation> &out_allocation,
+-    shm_texture_pod &out_pod
++    uint64_t import_stride, uint64_t import_size, uint64_t import_offset, Rc<Texture> &out_texture,
++    Rc<TextureAllocation> &out_allocation, shm_texture_pod &out_pod
+ );
+ 
+ } // namespace dxmt
+diff --git a/src/dxmt-native/dxmt_native.h b/src/dxmt-native/dxmt_native.h
+index 1470e14..be58bae 100644
+--- a/src/dxmt-native/dxmt_native.h
++++ b/src/dxmt-native/dxmt_native.h
+@@ -43,7 +43,7 @@ dxmt_wait_status dxmt_event_wait(void* handle, uint64_t timeout_ns);
+ /* == Cross-process shared textures ========================================= */
+ 
+ #define DXMT_SHARED_TEXTURE_MAGIC 0x58544D44u /* 'DMTX' */
+-#define DXMT_SHARED_HANDLE_VERSION 1u
++#define DXMT_SHARED_HANDLE_VERSION 2u
+ 
+ typedef struct dxmt_shared_texture_handle {
+     uint32_t magic;         /* DXMT_SHARED_TEXTURE_MAGIC */
+@@ -55,6 +55,11 @@ typedef struct dxmt_shared_texture_handle {
+     uint32_t bind_flags, misc_flags, cpu_access;
+     uint64_t stride;        /* bytesPerRow, byte-exact for the consumer */
+     uint64_t size;          /* logical stride*height (NOT page-padded) */
++    uint64_t offset;        /* byte offset of the surface within `fd`; 0 for
++                               a surface that owns its whole object, nonzero
++                               for a surface placed in a shared heap (one
++                               object backs the heap). Not necessarily
++                               page-aligned. */
+ } dxmt_shared_texture_handle;
+ 
+ #ifdef __cplusplus
+diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
+index 94e2b40..8a9bc15 100644
+--- a/src/dxmt/dxmt_texture.cpp
++++ b/src/dxmt/dxmt_texture.cpp
+@@ -56,15 +56,15 @@ TextureView::TextureView(TextureAllocation *allocation, unsigned index, TextureV
+ }
+ 
+ TextureAllocation::TextureAllocation(
+-    Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
+-    unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
++    Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_texture, unsigned offset,
++    const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+ ) :
+     descriptor(descriptor),
+-    mappedMemory(mapped_buffer),
++    mappedMemory(mapped_texture),
+     buffer_(std::move(buffer)),
+     flags_(flags) {
+   auto info_copy = info;
+-  obj_ = buffer_.newTexture(info_copy, 0, bytes_per_row);
++  obj_ = buffer_.newTexture(info_copy, offset, bytes_per_row);
+ 
+   gpuResourceID = info_copy.gpu_resource_id;
+   machPort = 0;
+@@ -197,7 +197,7 @@ Texture::allocate(Flags<TextureAllocationFlag> flags) {
+     buffer_info.memory.set(wsi::aligned_malloc(bytes_per_image_, DXMT_PAGE_SIZE));
+ #endif
+     auto buffer = device_.newBuffer(buffer_info);
+-    return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), info, bytes_per_row_, flags);
++    return new TextureAllocation(this, std::move(buffer), buffer_info.memory.get(), 0, info, bytes_per_row_, flags);
+   }
+   auto texture = flags.test(TextureAllocationFlag::Shared) ? device_.newSharedTexture(info) : device_.newTexture(info);
+   return new TextureAllocation(this, std::move(texture), info, flags);
+@@ -224,13 +224,13 @@ Texture::allocate(Flags<TextureAllocationFlag> flags, WMT::Heap heap, uint64_t h
+ 
+ Rc<TextureAllocation>
+ Texture::allocateFromBuffer(
+-    WMT::Reference<WMT::Buffer> &&buffer, void *mapped, Flags<TextureAllocationFlag> flags
++    WMT::Reference<WMT::Buffer> &&buffer, void *mapped, unsigned offset, Flags<TextureAllocationFlag> flags
+ ) {
+   assert(bytes_per_image_ && "allocateFromBuffer requires the linear-texture ctor");
+   WMTTextureInfo info = info_; // copy
+   info.mach_port = 0;
+   info.options = WMTResourceHazardTrackingModeUntracked; // StorageModeShared
+-  return new TextureAllocation(this, std::move(buffer), mapped, info, bytes_per_row_, flags);
++  return new TextureAllocation(this, std::move(buffer), mapped, offset, info, bytes_per_row_, flags);
+ }
+ 
+ Rc<TextureAllocation>
+diff --git a/src/dxmt/dxmt_texture.hpp b/src/dxmt/dxmt_texture.hpp
+index cbaf1d8..ddb2f79 100644
+--- a/src/dxmt/dxmt_texture.hpp
++++ b/src/dxmt/dxmt_texture.hpp
+@@ -153,8 +153,8 @@ public:
+ 
+ private:
+   TextureAllocation(
+-      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_buffer, const WMTTextureInfo &info,
+-      unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
++      Texture *descriptor, WMT::Reference<WMT::Buffer> &&buffer, void *mapped_texture, unsigned offset,
++      const WMTTextureInfo &info, unsigned bytes_per_row, Flags<TextureAllocationFlag> flags
+   );
+   TextureAllocation(
+       Texture *descriptor, WMT::Reference<WMT::Texture> &&texture, const WMTTextureInfo &textureDescriptor,
+@@ -282,7 +282,9 @@ public:
+    * the (bytes_per_image, bytes_per_row, ...) ctor).  Used by the native
+    * shm-backed shared-texture path. */
+   Rc<TextureAllocation>
+-  allocateFromBuffer(WMT::Reference<WMT::Buffer> &&buffer, void *mapped, Flags<TextureAllocationFlag> flags);
++  allocateFromBuffer(
++      WMT::Reference<WMT::Buffer> &&buffer, void *mapped, unsigned offset, Flags<TextureAllocationFlag> flags
++  );
+ 
+   TextureView &view(TextureViewKey key);
+   TextureView &view(TextureViewKey key, TextureAllocation *allocation);

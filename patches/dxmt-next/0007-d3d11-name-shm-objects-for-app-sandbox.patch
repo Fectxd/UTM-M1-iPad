@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Sat, 25 Jul 2026 20:01:19 -0700
+Subject: [PATCH] d3d11: name shm objects for App Sandbox
+
+An App Sandbox container denies POSIX shm names outside the app group: the
+name must be prefixed with the group identifier instead of '/'.  Take that
+prefix from APP_SANDBOX_GROUP_ID when it is set and non-empty, and reject an
+identifier longer than PSHMNAMLEN - 2 with EINVAL, since the name still has
+to fit PSHMNAMLEN (31) including the slash and one nonce digit.
+
+The prefix leaves no room for the dxmt tag or the pid, so a sandboxed name is
+just as much of the nonce as still fits -- eight hex digits while the prefix
+is at most 22 chars, down to one at the limit.  The retry loop draws a fresh
+nonce every attempt either way, so a shorter nonce only costs collision odds,
+not correctness; the unsandboxed name is unchanged.
+
+Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>
+(cherry picked from commit 2a2eca8f2b53c26d4297bdca6672829b7ae1c5f4)
+---
+ src/d3d11/d3d11_texture_shared_native.cpp | 29 +++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_texture_shared_native.cpp b/src/d3d11/d3d11_texture_shared_native.cpp
+index 4af9fc6..1200d25 100644
+--- a/src/d3d11/d3d11_texture_shared_native.cpp
++++ b/src/d3d11/d3d11_texture_shared_native.cpp
+@@ -8,10 +8,16 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <sys/mman.h>
++#include <sys/posix_shm.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ 
++/* An app group prefix must leave room for "/" and one nonce digit within
++ * PSHMNAMLEN. */
++#define APP_SANDBOX_GROUP_ID_MAX (PSHMNAMLEN - 2)
++
+ namespace dxmt {
+ 
+ static uint64_t
+@@ -24,10 +30,29 @@ page_align(uint64_t n) {
+  * the only name. */
+ static int
+ anon_shm_file(uint64_t size) {
++  /* Under App Sandbox a shm name must live in the app group container, i.e. be
++   * prefixed with the group identifier instead of '/'; anything else is
++   * denied.  The prefix leaves no room for the tag or the pid, so a sandboxed
++   * name is just as much of the nonce as still fits -- eight hex digits while
++   * the prefix is at most 22 chars, down to one at the limit. */
++  const char *group = getenv("APP_SANDBOX_GROUP_ID");
++  if (group && !group[0])
++    group = nullptr;
++  if (group && strlen(group) > APP_SANDBOX_GROUP_ID_MAX) {
++    ERR("shm texture: APP_SANDBOX_GROUP_ID is ", strlen(group), " chars, at most ", APP_SANDBOX_GROUP_ID_MAX, " fit");
++    errno = EINVAL;
++    return -1;
++  }
++  const size_t nonce_room = group ? PSHMNAMLEN - strlen(group) - 1 : 8;
++  const unsigned nonce_digits = nonce_room < 8 ? (unsigned)nonce_room : 8;
++
+   for (int attempt = 0; attempt < 64; attempt++) {
+     /* macOS PSHMNAMLEN caps shm names at 31 chars. */
+-    char name[32];
+-    snprintf(name, sizeof(name), "/dxmt-%x-%08x", getpid(), arc4random());
++    char name[PSHMNAMLEN + 1];
++    if (group)
++      snprintf(name, sizeof(name), "%s/%0*x", group, (int)nonce_digits, arc4random() >> (32 - 4 * nonce_digits));
++    else
++      snprintf(name, sizeof(name), "/dxmt-%x-%08x", getpid(), arc4random());
+     int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+     if (fd < 0) {
+       if (errno == EEXIST)

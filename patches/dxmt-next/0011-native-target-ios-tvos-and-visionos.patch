@@ -1,0 +1,1310 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Sun, 2 Aug 2026 14:54:03 -0700
+Subject: [PATCH] native: target iOS, tvOS and visionOS
+
+The native build now cross-compiles for the headless Apple platforms
+(iOS/tvOS/visionOS and their simulators), keyed off meson's
+host_machine.subsystem(), which every Apple cross file must now declare.
+Everything resting on AppKit or the CoreGraphics display list is
+compiled out: no swapchains, monitors or adapters, so displays report a
+generic SDR profile and the display-setting store is inert.  MetalFX is
+linked only where the SDK ships it (no simulator does; visionOS has no
+temporal scaler), and the airconv CLI is built only where it can run.
+
+The AIR a shader carries has to name the platform it will be loaded on,
+so the triple, air.version, SDK-version flag and the metallib container
+header (platform/OS fields as emitted by Apple's tools per -sdk) all
+follow the build target now instead of hardcoding macOS; the VERS tags
+are derived from the module's own air.version metadata.  The bitcode is
+also downgraded the way Apple's tools do it: the optimization pipeline
+infers attributes (mustprogress, nofree, nosync, willreturn) that older
+OSes' AIR readers predate, and an unknown attribute is a fatal
+"LLVM ERROR" inside MTLCompilerService -- observed on iOS 16.3, and
+macOS 13's reader is of the same vintage.
+
+Runtime fixes for the same floor: MTLCopyAllDevices only reached the
+other platforms in iOS 18 (weak-linked, so calling it earlier jumps to
+NULL) and is replaced by the one-device array it would have returned;
+supportsBCTextureCompression is 16.4+ and reports false before that;
+the managed storage mode degrades to shared where only shared exists;
+and the shader cache falls back to NSSearchPathForDirectoriesInDomains
+where the app sandbox denies the dirhelper lookup behind confstr.
+
+Verified on an iPad Pro (M2, iPadOS 16.3.1): the full offscreen D3D11
+suite passes with rendered images bit-identical to macOS.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+(cherry picked from commit b601860c2eba9730652dc31a2f0bbe4ab7f8c331)
+---
+ docs/DEVELOPMENT.md                       |  27 +++
+ dxmt.conf                                 |   8 +-
+ meson.build                               |  43 ++++-
+ src/airconv/airconv_context.cpp           |  10 +-
+ src/airconv/airconv_metal_target.hpp      |  66 +++++++
+ src/airconv/darwin/meson.build            |  18 +-
+ src/airconv/dxbc_converter.cpp            |  28 ++-
+ src/airconv/meson.build                   |   2 +-
+ src/airconv/metallib_writer.cpp           | 127 +++++++++----
+ src/airconv/metallib_writer.hpp           |  18 +-
+ src/d3d11/d3d11_texture_shared_native.cpp |   7 +-
+ src/dxmt/dxmt_device.cpp                  |  21 ++-
+ src/dxmt/meson.build                      |   2 +-
+ src/nativemetal/meson.build               |  14 +-
+ src/winemetal/unix/cache.c                |  15 +-
+ src/winemetal/unix/winemetal_unix.c       | 206 +++++++++++++++++++++-
+ 16 files changed, 523 insertions(+), 89 deletions(-)
+ create mode 100644 src/airconv/airconv_metal_target.hpp
+
+diff --git a/docs/DEVELOPMENT.md b/docs/DEVELOPMENT.md
+index 8c770d7..ad4df92 100644
+--- a/docs/DEVELOPMENT.md
++++ b/docs/DEVELOPMENT.md
+@@ -94,6 +94,33 @@ meson setup -Dnative_llvm_path=</path/to/llvm> --buildtype release
+ meson compile -C build
+ ```
+ 
++#### Other Apple platforms
++
++The native build also targets iOS, tvOS and visionOS, plus their simulators.
++Those are **headless**: no swapchains, no monitors, no adapters, so everything
++resting on AppKit or the CoreGraphics display list is compiled out. watchOS is
++not a target -- it ships no Metal framework.
++
++The platform comes from meson's [`host_machine.subsystem()`][subsystem], so the
++cross file has to declare it:
++
++```ini
++[host_machine]
++system = 'darwin'
++subsystem = 'ios'   # macos | ios | ios-simulator | tvos | tvos-simulator
++                    # | visionos | visionos-simulator
++```
++
++**A cross file that leaves `subsystem` out fails to configure** with
++`ERROR: Subsystem not defined or could not be autodetected` -- meson only
++auto-detects it for native builds, where it comes out as `macos`. This applies
++to macOS cross files too, which used to work without it.
++
++LLVM has to be built for the target platform, the same as for any other cross
++build; the `airconv` command line tool is only built where it can be run.
++
++[subsystem]: https://mesonbuild.com/Reference-tables.html#subsystem-names-since-120
++
+ #### Side notes on building x86_64 target from arm64 device/environment
+ 
+ Apparently the simplist solution is to use a x86_64 shell, but you can also set following environment variables
+diff --git a/dxmt.conf b/dxmt.conf
+index 4ef8057..c4d86cc 100644
+--- a/dxmt.conf
++++ b/dxmt.conf
+@@ -59,9 +59,11 @@
+ # d3d11.ignoreMapFlagNoWait = False
+ 
+ # Set Metal version of converted shaders
+-# - 300 : Metal 3.0, supported by macOS 13 Ventura and above
+-# - 310 : Metal 3.1, supported by macOS 14 Sonoma and above
+-# - 320 : Metal 3.2, supported by macOS 15 Sequoia and above
++# - 300 : Metal 3.0, supported by macOS 13 Ventura / iOS 16 / tvOS 16 and above
++# - 310 : Metal 3.1, supported by macOS 14 Sonoma / iOS 17 / tvOS 17 and above,
++#         and by visionOS 1, whose floor it already is
++# - 320 : Metal 3.2, supported by macOS 15 Sequoia / iOS 18 / tvOS 18 /
++#         visionOS 2 and above
+ # If not specified or specified version is not supported, then use the latest
+ # version supported by current system.
+ #
+diff --git a/meson.build b/meson.build
+index ff14149..dbf7ea1 100644
+--- a/meson.build
++++ b/meson.build
+@@ -112,16 +112,55 @@ else
+   wrc_generator = generator(wrc, output : [ '@BASENAME@_ignored.h' ], arguments : [ '@OUTPUT@' ] )
+ endif
+ 
++# Which Apple platform we are building for.  Note host_machine.subsystem() is
++# fatal when a cross file leaves it out -- it is only auto-detected for native
++# builds -- so every Apple cross file used with this project has to declare it.
++apple_subsystem = host_machine.system() == 'darwin' ? host_machine.subsystem() : ''
++
++# metal_sdk: the xcrun SDK the shader compiler runs against.
++# air_platform: the OS component of the AIR triple, which must match the SDK --
++#   an AIR module built for one platform will not load on another.
++# metal_min: lowest OS carrying everything we use (bindless argument buffers,
++#   mesh shaders, MetalFX).  visionOS is Metal 3.1 from 1.0, and the compiler
++#   clamps up to AIR 2.6 there whatever -std says.
++apple_platforms = {
++  'macos'              : { 'metal_sdk' : 'macosx',          'air_platform' : 'macos',           'metal_min' : '13.0' },
++  'ios'                : { 'metal_sdk' : 'iphoneos',        'air_platform' : 'ios',             'metal_min' : '16.0' },
++  'ios-simulator'      : { 'metal_sdk' : 'iphonesimulator', 'air_platform' : 'ios',             'metal_min' : '16.0', 'simulator' : true },
++  'tvos'               : { 'metal_sdk' : 'appletvos',       'air_platform' : 'tvos',            'metal_min' : '16.0' },
++  'tvos-simulator'     : { 'metal_sdk' : 'appletvsimulator','air_platform' : 'tvos',            'metal_min' : '16.0', 'simulator' : true },
++  'visionos'           : { 'metal_sdk' : 'xros',            'air_platform' : 'xros',            'metal_min' : '1.0'  },
++  'visionos-simulator' : { 'metal_sdk' : 'xrsimulator',     'air_platform' : 'xros',            'metal_min' : '1.0',  'simulator' : true },
++}
++
++if not dxmt_crossbuild
++  if apple_subsystem == 'watchos' or apple_subsystem == 'watchos-simulator'
++    error('watchOS ships no Metal framework, so DXMT cannot target it')
++  endif
++  if not apple_platforms.has_key(apple_subsystem)
++    error('unsupported Apple subsystem \'' + apple_subsystem + '\'')
++  endif
++  apple_platform = apple_platforms[apple_subsystem]
++  metal_sdk = apple_platform['metal_sdk']
++  # Simulator AIR is a distinct target from the device's, hence the suffix.
++  metal_air_target = '--target=air64-apple-' + apple_platform['air_platform'] + apple_platform['metal_min'] + (
++    apple_platform.get('simulator', false) ? '-simulator' : '')
++else
++  # Cross build: the shaders still have to run on the host's macOS.
++  metal_sdk = 'macosx'
++  metal_air_target = '--target=air64-apple-macos13.0'
++endif
++
+ xcrun = find_program('xcrun')
+ 
+ metalir_generator = generator(xcrun,
+   output    : [ '@BASENAME@.air'],
+-  arguments : [ '-sdk', 'macosx', 'metal', '-o', '@OUTPUT@', '-c', '@INPUT@', '@EXTRA_ARGS@'],
++  arguments : [ '-sdk', metal_sdk, 'metal', '-o', '@OUTPUT@', '-c', '@INPUT@', '@EXTRA_ARGS@'],
+ )
+ 
+ metallib_generator = generator(xcrun,
+   output    : [ '@BASENAME@.metallib'],
+-  arguments : [ '-sdk', 'macosx', 'metallib', '-o', '@OUTPUT@', '@INPUT@'],
++  arguments : [ '-sdk', metal_sdk, 'metallib', '-o', '@OUTPUT@', '@INPUT@'],
+ )
+ 
+ xxd = find_program('xxd')
+diff --git a/src/airconv/airconv_context.cpp b/src/airconv/airconv_context.cpp
+index 3b0047d..a703b7e 100644
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -30,6 +30,7 @@
+ #include "air_samplepos.h"
+ #include "air_tessellation.h"
+ 
++#include "airconv_metal_target.hpp"
+ #include "transforms/lower_16bit_texread.hpp"
+ #include "transforms/simdgroup_implicit_membarrier.hpp"
+ 
+@@ -39,16 +40,17 @@ namespace dxmt {
+ 
+ void initializeModule(llvm::Module &M) {
+   M.setSourceFileName("airconv_generated.metal");
+-  // Baseline; setup_metal_version() raises this along with the AIR version once
+-  // the caller's Metal version is known.
+-  M.setTargetTriple("air64-apple-macosx13.0.0");
++  // Baseline for the platform we were built for; setup_metal_version() raises
++  // the version along with the AIR version once the caller's is known.
++  auto baseline = GetMetalTarget(SM50_SHADER_METAL_300);
++  M.setTargetTriple(baseline.triple);
+   M.setDataLayout(
+     "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:"
+     "64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-"
+     "v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:"
+     "16:32"
+   );
+-  M.setSDKVersion(VersionTuple(13, 0));
++  M.setSDKVersion(VersionTuple(baseline.os_major, baseline.os_minor));
+   M.addModuleFlag(Module::ModFlagBehavior::Error, "wchar_size", 4);
+   M.addModuleFlag(Module::ModFlagBehavior::Max, "frame-pointer", 2);
+   M.addModuleFlag(Module::ModFlagBehavior::Max, "air.max_device_buffers", 31);
+diff --git a/src/airconv/airconv_metal_target.hpp b/src/airconv/airconv_metal_target.hpp
+new file mode 100644
+index 0000000..3239caa
+--- /dev/null
++++ b/src/airconv/airconv_metal_target.hpp
+@@ -0,0 +1,66 @@
++#pragma once
++
++#include "airconv_public.h"
++#include <cstdint>
++#include <string>
++
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
++
++namespace dxmt {
++
++/*
++ * The AIR triple a generated shader carries has to name the platform it will be
++ * loaded on -- a module built for one Apple OS will not load on another -- so it
++ * follows the platform this library was built for, not the host that built it.
++ * A Wine cross build has no TARGET_OS_* and correctly falls through to macOS.
++ */
++struct MetalTarget {
++  uint32_t air_minor;  /* air.version 2.<air_minor> */
++  uint32_t msl_minor;  /* air.language_version Metal 3.<msl_minor> */
++  uint32_t os_major;
++  uint32_t os_minor;
++  std::string triple;
++};
++
++inline MetalTarget
++GetMetalTarget(SM50_SHADER_METAL_VERSION metal_version) {
++  MetalTarget target;
++
++#if defined(TARGET_OS_VISION) && TARGET_OS_VISION
++  const char *os = "xros";
++  /* visionOS is Metal 3.1 from 1.0 on; there is no 3.0 to ask for, and the
++   * Metal compiler clamps up to AIR 2.6 there whatever -std says. */
++  switch (metal_version) {
++  case SM50_SHADER_METAL_320: target = {7, 2, 2, 0, {}}; break;
++  default:                    target = {6, 1, 1, 0, {}}; break;
++  }
++#else
++#if defined(TARGET_OS_TV) && TARGET_OS_TV
++  const char *os = "tvos";
++  const uint32_t v300 = 16, v310 = 17, v320 = 18;
++#elif defined(TARGET_OS_IOS) && TARGET_OS_IOS
++  const char *os = "ios";
++  const uint32_t v300 = 16, v310 = 17, v320 = 18;
++#else
++  const char *os = "macosx";
++  const uint32_t v300 = 13, v310 = 14, v320 = 15;
++#endif
++  switch (metal_version) {
++  case SM50_SHADER_METAL_320: target = {7, 2, v320, 0, {}}; break;
++  case SM50_SHADER_METAL_310: target = {6, 1, v310, 0, {}}; break;
++  default:                    target = {5, 0, v300, 0, {}}; break;
++  }
++#endif
++
++  target.triple = std::string("air64-apple-") + os + std::to_string(target.os_major) + "." +
++                  std::to_string(target.os_minor) + ".0";
++#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
++  /* Simulator AIR is a separate target from the device's. */
++  target.triple += "-simulator";
++#endif
++  return target;
++}
++
++} // namespace dxmt
+diff --git a/src/airconv/darwin/meson.build b/src/airconv/darwin/meson.build
+index f3be424..6ea133b 100644
+--- a/src/airconv/darwin/meson.build
++++ b/src/airconv/darwin/meson.build
+@@ -42,10 +42,14 @@ airconv_dep_darwin = declare_dependency(
+   link_args           : [ llvm_ld_flags_darwin, llvm_deps ] # meh
+ )
+ 
+-executable('airconv', airconv_src + airconv_cli_src,
+-  include_directories : [ dxmt_include_path, llvm_include_path_darwin ],
+-  cpp_args            : [ airconv_args ],
+-  dependencies        : [ dxbc_parser_native_dep ],
+-  link_args           : [ llvm_ld_flags_darwin, llvm_deps ],
+-  native              : dxmt_crossbuild
+-)
+\ No newline at end of file
++# A developer tool, so it is only built where it can be run.  The headless
++# platforms cross-compile and could not launch it anyway.
++if dxmt_crossbuild or apple_subsystem == 'macos'
++  executable('airconv', airconv_src + airconv_cli_src,
++    include_directories : [ dxmt_include_path, llvm_include_path_darwin ],
++    cpp_args            : [ airconv_args ],
++    dependencies        : [ dxbc_parser_native_dep ],
++    link_args           : [ llvm_ld_flags_darwin, llvm_deps ],
++    native              : dxmt_crossbuild
++  )
++endif
+\ No newline at end of file
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 1cff44c..e3d8c1d 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -2,6 +2,7 @@
+ #include "DXBCParser/BlobContainer.h"
+ #include "DXBCParser/ShaderBinary.h"
+ #include "airconv_error.hpp"
++#include "airconv_metal_target.hpp"
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/IR/BasicBlock.h"
+ #include "llvm/IR/Constants.h"
+@@ -208,31 +209,22 @@ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_v
+ 
+   // AIR version, MSL version and the deployment target in the triple all move
+   // together; a module claiming one and carrying another is rejected.
+-  uint32_t air_minor, msl_minor, macos_major;
+-  switch (metal_version) {
+-  case SM50_SHADER_METAL_320:
+-    air_minor = 7, msl_minor = 2, macos_major = 15;
+-    break;
+-  case SM50_SHADER_METAL_310:
+-    air_minor = 6, msl_minor = 1, macos_major = 14;
+-    break;
+-  default:
+-    air_minor = 5, msl_minor = 0, macos_major = 13;
+-    break;
+-  }
++  auto target = GetMetalTarget(metal_version);
+ 
+-  airVersion->addOperand(
+-      MDTuple::get(context, {createUnsignedInteger(2), createUnsignedInteger(air_minor), createUnsignedInteger(0)})
+-  );
++  airVersion->addOperand(MDTuple::get(
++      context, {createUnsignedInteger(2), createUnsignedInteger(target.air_minor), createUnsignedInteger(0)}
++  ));
+   airLangVersion->addOperand(MDTuple::get(
+-      context, {createString("Metal"), createUnsignedInteger(3), createUnsignedInteger(msl_minor), createUnsignedInteger(0)}
++      context,
++      {createString("Metal"), createUnsignedInteger(3), createUnsignedInteger(target.msl_minor),
++       createUnsignedInteger(0)}
+   ));
+-  module.setTargetTriple("air64-apple-macosx" + std::to_string(macos_major) + ".0.0");
++  module.setTargetTriple(target.triple);
+   // Not setSDKVersion(): that appends a second module flag and the baseline one
+   // initializeModule() wrote would keep winning the lookup.
+   module.setModuleFlag(
+       Module::ModFlagBehavior::Warning, "SDK Version",
+-      ConstantAsMetadata::get(ConstantDataArray::get(context, ArrayRef<uint32_t>{macos_major, 0u}))
++      ConstantAsMetadata::get(ConstantDataArray::get(context, ArrayRef<uint32_t>{target.os_major, target.os_minor}))
+   );
+ }
+ 
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index 19cdbe6..568e146 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -75,7 +75,7 @@ airconv_shaders = [
+ 
+ airconv_shaders_ir = metalir_generator.process(
+   airconv_shaders,
+-  extra_args: ['-std=metal3.0', '--target=air64-apple-macos13.0'],
++  extra_args: ['-std=metal3.0', metal_air_target],
+ )
+ airconv_shaders_header = hexdump_generator.process(airconv_shaders_ir)
+ 
+diff --git a/src/airconv/metallib_writer.cpp b/src/airconv/metallib_writer.cpp
+index 3424b51..545d831 100644
+--- a/src/airconv/metallib_writer.cpp
++++ b/src/airconv/metallib_writer.cpp
+@@ -1,6 +1,12 @@
+ #include "metallib_writer.hpp"
+ #include "llvm/Bitcode/BitcodeWriter.h"
++#include "llvm/IR/Attributes.h"
+ #include "llvm/IR/Constants.h"
++#include "llvm/IR/InstrTypes.h"
++
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
+ 
+ using namespace llvm;
+ 
+@@ -17,7 +23,28 @@ struct InputAttribute {
+   // TODO: extend patch/control point here
+ };
+ 
+-void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
++/* Second integer of a metadata tuple like !{i32 2, i32 6, i32 0}. */
++static bool
++get_version_pair(const llvm::Module &module, StringRef md_name, uint16_t ops[2], unsigned first_op) {
++  auto named = module.getNamedMetadata(md_name);
++  if (!named || !named->getNumOperands())
++    return false;
++  auto tuple = named->getOperand(0);
++  if (tuple->getNumOperands() < first_op + 2)
++    return false;
++  for (unsigned i = 0; i < 2; i++) {
++    auto cam = dyn_cast<ConstantAsMetadata>(tuple->getOperand(first_op + i).get());
++    if (!cam)
++      return false;
++    auto ci = dyn_cast<ConstantInt>(cam->getValue());
++    if (!ci)
++      return false;
++    ops[i] = (uint16_t)ci->getZExtValue();
++  }
++  return true;
++}
++
++void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
+ 
+   SmallVector<char, 0> bitcode;
+   SmallVector<char, 0> public_metadata;
+@@ -26,12 +53,52 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
+ 
+   uint32_t fn_count = 0;
+ 
++  /* The optimization pipeline infers attributes the AIR bitcode readers in
++   * older OSes predate; an unknown attribute is a fatal "LLVM ERROR: Unknown
++   * attribute kind" inside MTLCompilerService (observed on iOS 16.3, whose
++   * reader also predates macOS 14's).  Apple's own tools strip these on
++   * serialization -- a metallib built with -sdk iphoneos keeps only the
++   * LLVM-8-era set -- so do the same.  Hints only, no semantic loss. */
++  AttributeMask incompatible;
++  incompatible.addAttribute(Attribute::MustProgress);
++  incompatible.addAttribute(Attribute::NoFree);
++  incompatible.addAttribute(Attribute::NoSync);
++  incompatible.addAttribute(Attribute::WillReturn);
++  incompatible.addAttribute(Attribute::NoUndef);
++  incompatible.addAttribute(Attribute::NoCallback);
++  for (auto &F : module) {
++    F.removeFnAttrs(incompatible);
++    F.removeRetAttrs(incompatible);
++    for (unsigned i = 0; i < F.arg_size(); i++)
++      F.removeParamAttrs(i, incompatible);
++    for (auto &BB : F)
++      for (auto &I : BB)
++        if (auto *CB = dyn_cast<CallBase>(&I)) {
++          CB->removeFnAttrs(incompatible);
++          CB->removeRetAttrs(incompatible);
++          for (unsigned i = 0; i < CB->arg_size(); i++)
++            CB->removeParamAttrs(i, incompatible);
++        }
++  }
++
+   raw_svector_ostream bitcode_stream(bitcode);
+   WriteBitcodeToFile(module, bitcode_stream, false, nullptr, true);
+ 
+   auto hash =
+     compute_sha256_hash((const uint8_t *)bitcode.data(), bitcode.size());
+ 
++  /* The VERS tags have to state what the bitcode actually is: the loader
++   * cross-checks them against the module's own air.version. */
++  MTLB_VERS_TAG vers{};
++  uint16_t pair[2];
++  vers.airVersionMajor = 2, vers.airVersionMinor = 6;
++  if (get_version_pair(module, "air.version", pair, 0))
++    vers.airVersionMajor = pair[0], vers.airVersionMinor = pair[1];
++  vers.languageVersionMajor = 3, vers.languageVersionMinor = 1;
++  /* air.language_version is !{!"Metal", major, minor, patch} */
++  if (get_version_pair(module, "air.language_version", pair, 1))
++    vers.languageVersionMajor = pair[0], vers.languageVersionMinor = pair[1];
++
+   raw_svector_ostream public_metadata_stream(public_metadata);
+   raw_svector_ostream private_metadata_stream(private_metadata);
+ 
+@@ -60,12 +127,7 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
+           .PrivateMetadataOffset = private_metadata_stream.tell(),
+           .BitcodeOffset = 0, // ??
+         });
+-        function_def_stream << value(MTLB_VERS_TAG{
+-          .airVersionMajor = 2,
+-          .airVersionMinor = 6,
+-          .languageVersionMajor = 3,
+-          .languageVersionMinor = 1,
+-        });
++        function_def_stream << value(vers);
+         while (fn->getNumOperands() > 3 && isa<MDTuple>(fn->getOperand(3).get())
+         ) {
+           auto maybe_patch_tuple = cast<MDTuple>(fn->getOperand(3).get());
+@@ -179,12 +241,7 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
+           .PrivateMetadataOffset = private_metadata_stream.tell(),
+           .BitcodeOffset = 0, // ??
+         });
+-        function_def_stream << value(MTLB_VERS_TAG{
+-          .airVersionMajor = 2,
+-          .airVersionMinor = 6,
+-          .languageVersionMajor = 3,
+-          .languageVersionMinor = 1,
+-        });
++        function_def_stream << value(vers);
+         function_def_stream << "ENDT";
+         public_metadata_stream << value(4);
+         public_metadata_stream << "ENDT";
+@@ -213,12 +270,7 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
+           .PrivateMetadataOffset = private_metadata_stream.tell(),
+           .BitcodeOffset = 0, // ??
+         });
+-        function_def_stream << value(MTLB_VERS_TAG{
+-          .airVersionMajor = 2,
+-          .airVersionMinor = 6,
+-          .languageVersionMajor = 3,
+-          .languageVersionMinor = 1,
+-        });
++        function_def_stream << value(vers);
+         function_def_stream << "ENDT";
+ 
+         std::vector<InputAttribute> attributes;
+@@ -307,12 +359,7 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
+           .PrivateMetadataOffset = private_metadata_stream.tell(),
+           .BitcodeOffset = 0, // ??
+         });
+-        function_def_stream << value(MTLB_VERS_TAG{
+-          .airVersionMajor = 2,
+-          .airVersionMinor = 6,
+-          .languageVersionMajor = 3,
+-          .languageVersionMinor = 1,
+-        });
++        function_def_stream << value(vers);
+         function_def_stream << "ENDT";
+ 
+         SmallVector<char, 0> fn_public_metadata;
+@@ -348,12 +395,7 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
+           .PrivateMetadataOffset = private_metadata_stream.tell(),
+           .BitcodeOffset = 0, // ??
+         });
+-        function_def_stream << value(MTLB_VERS_TAG{
+-          .airVersionMajor = 2,
+-          .airVersionMinor = 6,
+-          .languageVersionMajor = 3,
+-          .languageVersionMinor = 1,
+-        });
++        function_def_stream << value(vers);
+         function_def_stream << "ENDT";
+ 
+         SmallVector<char, 0> fn_public_metadata;
+@@ -391,12 +433,33 @@ void MetallibWriter::Write(const llvm::Module &module, raw_ostream &OS) {
+   header.BitcodeSize = bitcode.size();
+ 
+   header.Type = FileType::MTLBType_Executable; // executable
+-  header.Platform = Platform::MTLBPlatform_macOS;
+   header.VersionMajor = 2;
+   header.VersionMinor = 7;
++  /* Like the AIR triple, the container names the platform it will be loaded
++   * on, so it follows the platform this library was built for (a Wine cross
++   * build has no TARGET_OS_* and falls through to macOS).  A mismatch is
++   * "This library format is not supported on this platform" at load. */
++#if defined(TARGET_OS_VISION) && TARGET_OS_VISION
++  header.Platform = Platform::MTLBPlatform_Embedded;
++  header.OS = TARGET_OS_SIMULATOR ? OS::MTLBOS_visionOSSimulator : OS::MTLBOS_visionOS;
++  header.OSVersionMajor = 1;
++  header.OSVersionMinor = 0;
++#elif defined(TARGET_OS_TV) && TARGET_OS_TV
++  header.Platform = Platform::MTLBPlatform_Embedded;
++  header.OS = TARGET_OS_SIMULATOR ? OS::MTLBOS_tvOSSimulator : OS::MTLBOS_tvOS;
++  header.OSVersionMajor = 16;
++  header.OSVersionMinor = 0;
++#elif defined(TARGET_OS_IOS) && TARGET_OS_IOS
++  header.Platform = Platform::MTLBPlatform_Embedded;
++  header.OS = TARGET_OS_SIMULATOR ? OS::MTLBOS_iOSSimulator : OS::MTLBOS_iOS;
++  header.OSVersionMajor = 16;
++  header.OSVersionMinor = 0;
++#else
++  header.Platform = Platform::MTLBPlatform_macOS;
+   header.OS = OS::MTLBOS_macOS;
+   header.OSVersionMajor = 14;
+   header.OSVersionMinor = 4;
++#endif
+ 
+   // write to stream
+   OS << value(header);
+diff --git a/src/airconv/metallib_writer.hpp b/src/airconv/metallib_writer.hpp
+index e51a29d..7a2f129 100644
+--- a/src/airconv/metallib_writer.hpp
++++ b/src/airconv/metallib_writer.hpp
+@@ -25,7 +25,13 @@ enum class MTLBFourCC : uint32_t {
+ 
+ const uint32_t MTLB_Magic = MTLB_FOURCC('M', 'T', 'L', 'B');
+ 
+-enum class Platform : uint16_t { MTLBPlatform_macOS = 0x8001 };
++/* Values as emitted by Apple's metal/metallib tools per -sdk; the runtime
++ * loader rejects a container whose platform does not match the OS with
++ * "This library format is not supported on this platform". */
++enum class Platform : uint16_t {
++  MTLBPlatform_macOS = 0x8001,
++  MTLBPlatform_Embedded = 0x0001, /* every non-mac platform, simulators included */
++};
+ 
+ enum class FileType : uint8_t {
+   MTLBType_Executable = 0x00,
+@@ -33,6 +39,12 @@ enum class FileType : uint8_t {
+ 
+ enum class OS : uint8_t {
+   MTLBOS_macOS = 0x81,
++  MTLBOS_iOS = 0x82,
++  MTLBOS_tvOS = 0x83,
++  MTLBOS_iOSSimulator = 0x87,
++  MTLBOS_tvOSSimulator = 0x88,
++  MTLBOS_visionOS = 0x8b,
++  MTLBOS_visionOSSimulator = 0x8c,
+ };
+ 
+ typedef struct __attribute__((packed)) {
+@@ -117,7 +129,9 @@ static_assert(sizeof(MTLB_VATY) == 2, "");
+ class MetallibWriter {
+ 
+ public:
+-  void Write(const llvm::Module &module, llvm::raw_ostream &OS);
++  /* Downgrades the module's attributes in place before serializing: the AIR
++   * bitcode readers in older OSes predate several LLVM attributes. */
++  void Write(llvm::Module &module, llvm::raw_ostream &OS);
+ };
+ 
+ } // namespace dxmt::metallib
+\ No newline at end of file
+diff --git a/src/d3d11/d3d11_texture_shared_native.cpp b/src/d3d11/d3d11_texture_shared_native.cpp
+index 1200d25..54bcd27 100644
+--- a/src/d3d11/d3d11_texture_shared_native.cpp
++++ b/src/d3d11/d3d11_texture_shared_native.cpp
+@@ -10,8 +10,13 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/mman.h>
+-#include <sys/posix_shm.h>
+ #include <sys/stat.h>
++#if __has_include(<sys/posix_shm.h>)
++#include <sys/posix_shm.h>
++#else
++/* Only macOS exposes the header; the kernel limit is the same everywhere. */
++#define PSHMNAMLEN 31
++#endif
+ #include <unistd.h>
+ 
+ /* An app group prefix must leave room for "/" and one nonce digit within
+diff --git a/src/dxmt/dxmt_device.cpp b/src/dxmt/dxmt_device.cpp
+index 65e47a3..dc62b1b 100644
+--- a/src/dxmt/dxmt_device.cpp
++++ b/src/dxmt/dxmt_device.cpp
+@@ -2,6 +2,7 @@
+ #include "config/config.hpp"
+ #include "dxmt_command_queue.hpp"
+ #include "Metal.hpp"
++#include <TargetConditionals.h>
+ 
+ namespace dxmt {
+ 
+@@ -25,7 +26,7 @@ public:
+   };
+ 
+   DeviceImpl(const DEVICE_DESC &desc) : device_(desc.device), cmd_queue_(device_) {
+-    uint64_t macos_major_version = 0, macos_minor_version = 0;
++    uint64_t os_major_version = 0, os_minor_version = 0;
+     int version_conf = Config::getInstance().getOption<int>("dxmt.shaderMetalVersion", 0);
+     switch (version_conf) {
+     case WMTMetal300:
+@@ -37,10 +38,20 @@ public:
+       metal_version_ = WMTMetalVersionMax;
+       break;
+     }
+-    WMTGetOSVersion(&macos_major_version, &macos_minor_version, nullptr);
+-    if (macos_major_version >= 15) {
++    WMTGetOSVersion(&os_major_version, &os_minor_version, nullptr);
++    /* Which OS release brought which Metal version differs per platform, and
++     * WMTGetOSVersion reports whichever OS we are actually running on. */
++#if TARGET_OS_OSX
++    const uint64_t v310 = 14, v320 = 15;
++#elif TARGET_OS_VISION
++    /* visionOS is Metal 3.1 from 1.0 on -- it has no 3.0. */
++    const uint64_t v310 = 0, v320 = 2;
++#else /* iOS, tvOS */
++    const uint64_t v310 = 17, v320 = 18;
++#endif
++    if (os_major_version >= v320) {
+       metal_version_ = std::min(WMTMetal320, metal_version_);
+-    } else if (macos_major_version >= 14) {
++    } else if (os_major_version >= v310) {
+       metal_version_ = std::min(WMTMetal310, metal_version_);
+     } else {
+       metal_version_ = std::min(WMTMetal300, metal_version_);
+@@ -52,7 +63,7 @@ public:
+       metal_version_ = std::min(WMTMetal310, metal_version_);
+       max_object_threadgroups_ = 1024;
+       // macOS 26 bug: setShouldMaximizeConcurrentCompilation crashes on AMDGPU
+-      if (!(macos_major_version >= 16 && macos_major_version <= 26 && macos_minor_version < 2))
++      if (!(os_major_version >= 16 && os_major_version <= 26 && os_minor_version < 2))
+         device_.setShouldMaximizeConcurrentCompilation(true);
+     } else {
+       max_object_threadgroups_ = -1ull;
+diff --git a/src/dxmt/meson.build b/src/dxmt/meson.build
+index b719220..f49cfec 100644
+--- a/src/dxmt/meson.build
++++ b/src/dxmt/meson.build
+@@ -33,7 +33,7 @@ dxmt_shaders = [
+ # defaults to, which is far newer than anything these shaders use.
+ dxmt_shaders_ir = metalir_generator.process(
+   dxmt_shaders,
+-  extra_args: ['-std=metal3.0', '--target=air64-apple-macos13.0'],
++  extra_args: ['-std=metal3.0', metal_air_target],
+ )
+ 
+ dxmt_shaders_lib = metallib_generator.process(dxmt_shaders_ir)
+diff --git a/src/nativemetal/meson.build b/src/nativemetal/meson.build
+index 7c67129..03de223 100644
+--- a/src/nativemetal/meson.build
++++ b/src/nativemetal/meson.build
+@@ -8,12 +8,22 @@ winemetal_link_depends = []
+ 
+ winemetal_ld_args = [
+   '-weak_framework', 'CoreFoundation', '-weak_framework', 'Metal',
+-  '-framework', 'MetalFX', '-weak_framework', 'Foundation',
++  '-weak_framework', 'Foundation',
+   '-weak_framework', 'CoreGraphics', '-weak_framework', 'QuartzCore',
+-  '-weak_framework', 'ColorSync',   '-weak_framework', 'Cocoa',
++  '-weak_framework', 'ColorSync',
+   '-lsqlite3',
+ ]
+ 
++if apple_subsystem == 'macos'
++  # AppKit, for the display and window queries the headless platforms compile out.
++  winemetal_ld_args += [ '-weak_framework', 'Cocoa' ]
++endif
++
++if not apple_platform.get('simulator', false)
++  # No simulator SDK ships MetalFX; the scalers are compiled out there.
++  winemetal_ld_args += [ '-framework', 'MetalFX' ]
++endif
++
+ winemetal_lib = static_library('winemetal', winemetal_src,
+   dependencies        : [ airconv_dep_darwin ],
+   include_directories : [ dxmt_include_path, include_directories('.') ],
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index f5a36e7..a26fad4 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -22,14 +22,21 @@
+ static inline NSString *
+ resolve_cache_dir(NSString *path, bool path_is_file) {
+   if (![path hasPrefix:@"/"]) {
++    NSString *base = nil;
+     char buf[PATH_MAX];
+     size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
+ 
+-    if (!len) {
+-      return nil;
++    if (len) {
++      base = [NSString stringWithUTF8String:buf];
++    } else {
++      /* An app sandbox can deny the dirhelper lookup behind confstr (seen on
++       * iOS); the container's Caches directory is the same place asked
++       * differently. */
++      NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
++      if (!dirs.count)
++        return nil;
++      base = dirs.firstObject;
+     }
+-
+-    NSString *base = [NSString stringWithUTF8String:buf];
+     path = [base stringByAppendingPathComponent:path];
+   }
+   [[NSFileManager defaultManager] createDirectoryAtPath:path_is_file ? [path stringByDeletingLastPathComponent] : path
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 1a4ba43..1798bbd 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1,13 +1,44 @@
+ #include <stdatomic.h>
+ #include <dlfcn.h>
++#include <TargetConditionals.h>
++/*
++ * Only macOS runs the Wine variant and drives a window.  The other Apple
++ * platforms build the headless -native variant -- no swapchains, monitors or
++ * adapters -- so everything resting on AppKit or the CoreGraphics display list
++ * is compiled out below.  The unix call slots stay: both thunk tables are
++ * indexed by ordinal, so a removed entry would shift every one after it.
++ */
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import <Foundation/Foundation.h>
++#endif
+ #import <ColorSync/ColorSync.h>
+ #import <CoreFoundation/CFRunLoop.h>
+ #import <Metal/Metal.h>
++/* No simulator SDK ships MetalFX at all, and visionOS has the spatial scaler
++ * but not the temporal one.  A device that reports neither as supported never
++ * reaches the encode paths. */
++#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
++#define DXMT_HAS_METALFX 0
++#define DXMT_HAS_METALFX_TEMPORAL 0
++#elif TARGET_OS_VISION
++#define DXMT_HAS_METALFX 1
++#define DXMT_HAS_METALFX_TEMPORAL 0
++#else
++#define DXMT_HAS_METALFX 1
++#define DXMT_HAS_METALFX_TEMPORAL 1
++#endif
++#if DXMT_HAS_METALFX
+ #import <MetalFX/MetalFX.h>
++#endif
+ #import <QuartzCore/QuartzCore.h>
+-#include "objc/objc-runtime.h"
++/* objc-runtime.h is a macOS-only umbrella over these two. */
++#include "objc/message.h"
++#include "objc/runtime.h"
++#if TARGET_OS_OSX
+ #include <bootstrap.h>
++#endif
+ #include <mach/mach_port.h>
+ #include <sys/mman.h>
+ #define WINEMETAL_API
+@@ -56,7 +87,17 @@ _NSArray_count(void *obj) {
+ static NTSTATUS
+ _MTLCopyAllDevices(void *obj) {
+   struct unixcall_generic_obj_ret *params = obj;
++#if TARGET_OS_OSX
+   params->ret = (obj_handle_t)MTLCopyAllDevices();
++#else
++  /* MTLCopyAllDevices only reached the other platforms in the 18.0-era SDKs
++   * (and the frameworks are weak-linked, so calling it earlier jumps to NULL).
++   * There is exactly one GPU; hand back the same one-element array it would
++   * have returned. */
++  id<MTLDevice> device = MTLCreateSystemDefaultDevice();
++  params->ret = (obj_handle_t)(device ? [[NSArray alloc] initWithObjects:&device count:1] : [NSArray new]);
++  [device release];
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -153,6 +194,23 @@ _MTLCommandBuffer_encodeSignalEvent(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++/*
++ * WMTResourceOptions is numerically MTLResourceOptions, so this is a cast --
++ * except for the managed storage mode, which only macOS has.  Everywhere else
++ * memory is unified, and shared is what managed degenerates to: same CPU
++ * visibility, no explicit didModifyRange: flush.
++ */
++static MTLResourceOptions
++to_metal_resource_options(uint64_t options) {
++#if !TARGET_OS_OSX
++  /* Spelled with the WMT constants: MTLResourceStorageModeManaged is itself
++   * API_UNAVAILABLE(ios) and cannot be named here. */
++  if ((options & MTLResourceStorageModeMask) == WMTResourceStorageModeManaged)
++    options = (options & ~(uint64_t)MTLResourceStorageModeMask) | WMTResourceStorageModeShared;
++#endif
++  return (MTLResourceOptions)options;
++}
++
+ static NTSTATUS
+ _MTLDevice_newBuffer(void *obj) {
+   struct unixcall_mtldevice_newbuffer *params = obj;
+@@ -162,10 +220,10 @@ _MTLDevice_newBuffer(void *obj) {
+   if (info->memory.ptr) {
+     buffer = [device newBufferWithBytesNoCopy:info->memory.ptr
+                                        length:info->length
+-                                      options:(enum MTLResourceOptions)info->options
++                                      options:to_metal_resource_options(info->options)
+                                   deallocator:NULL];
+   } else {
+-    buffer = [device newBufferWithLength:info->length options:(enum MTLResourceOptions)info->options];
++    buffer = [device newBufferWithLength:info->length options:to_metal_resource_options(info->options)];
+     info->memory.ptr = [buffer storageMode] == MTLStorageModePrivate ? NULL : [buffer contents];
+   }
+   params->ret = (obj_handle_t)buffer;
+@@ -186,7 +244,7 @@ _MTLDevice_newBufferMapped(void *obj) {
+   uint64_t length = info->length;
+   id<MTLBuffer> buffer = [device newBufferWithBytesNoCopy:memory
+                                                    length:length
+-                                                  options:(enum MTLResourceOptions)info->options
++                                                  options:to_metal_resource_options(info->options)
+                                               deallocator:^(void *ptr, NSUInteger len) {
+                                                 munmap(ptr, len);
+                                               }];
+@@ -276,7 +334,7 @@ fill_texture_descriptor(MTLTextureDescriptor *desc, struct WMTTextureInfo *info)
+   desc.mipmapLevelCount = info->mipmap_level_count;
+   desc.sampleCount = info->sample_count;
+   desc.usage = (MTLTextureUsage)info->usage;
+-  desc.resourceOptions = (MTLResourceOptions)info->options;
++  desc.resourceOptions = to_metal_resource_options(info->options);
+ };
+ 
+ void
+@@ -1325,7 +1383,11 @@ _MTLTexture_replaceRegion(void *obj) {
+ static NTSTATUS
+ _MTLBuffer_didModifyRange(void *obj) {
+   struct unixcall_generic_obj_uint64_uint64_ret *params = obj;
++#if TARGET_OS_OSX
+   [(id<MTLBuffer>)params->handle didModifyRange:NSMakeRange(params->arg, params->ret)];
++#else
++  (void)params; /* no managed storage off macOS, so nothing to flush */
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -1354,7 +1416,17 @@ _MTLDevice_supportsFamily(void *obj) {
+ static NTSTATUS
+ _MTLDevice_supportsBCTextureCompression(void *obj) {
+   struct unixcall_generic_obj_uint64_ret *params = obj;
++#if TARGET_OS_OSX
+   params->ret = [(id<MTLDevice>)params->handle supportsBCTextureCompression];
++#else
++  /* The property only reached the other platforms in 16.4; the accessor is not
++   * there to call before that, and neither is the hardware support it would
++   * report. */
++  if (@available(ios 16.4, tvos 16.4, visionos 1.0, *))
++    params->ret = [(id<MTLDevice>)params->handle supportsBCTextureCompression];
++  else
++    params->ret = false;
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -1448,6 +1520,7 @@ static const int SIGNALS[] = {
+ 
+ static NTSTATUS
+ _MTLDevice_newTemporalScaler(void *obj) {
++#if DXMT_HAS_METALFX_TEMPORAL
+   struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
+   MTLFXTemporalScalerDescriptor *desc = [[MTLFXTemporalScalerDescriptor alloc] init];
+   const struct WMTFXTemporalScalerInfo *info = params->info.ptr;
+@@ -1487,10 +1560,16 @@ _MTLDevice_newTemporalScaler(void *obj) {
+ 
+   [desc release];
+   return STATUS_SUCCESS;
++#else
++  struct unixcall_mtldevice_newfxtemporalscaler *params = obj;
++  params->ret = 0;
++  return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS
+ _MTLDevice_newSpatialScaler(void *obj) {
++#if DXMT_HAS_METALFX
+   struct unixcall_mtldevice_newfxspatialscaler *params = obj;
+   MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
+   const struct WMTFXSpatialScalerInfo *info = params->info.ptr;
+@@ -1503,10 +1582,16 @@ _MTLDevice_newSpatialScaler(void *obj) {
+   params->ret = (obj_handle_t)[desc newSpatialScalerWithDevice:(id<MTLDevice>)params->device];
+   [desc release];
+   return STATUS_SUCCESS;
++#else
++  struct unixcall_mtldevice_newfxspatialscaler *params = obj;
++  params->ret = 0;
++  return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS
+ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
++#if DXMT_HAS_METALFX_TEMPORAL
+   struct unixcall_mtlcommandbuffer_temporal_scale *params = obj;
+   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
+   id<MTLFXTemporalScaler> scaler = (id<MTLFXTemporalScaler>)params->scaler;
+@@ -1528,10 +1613,15 @@ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
+   scaler.preExposure = props->pre_exposure;
+   [scaler encodeToCommandBuffer:cmdbuf];
+   return STATUS_SUCCESS;
++#else
++  (void)obj; /* no temporal scaler was ever created */
++  return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS
+ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
++#if DXMT_HAS_METALFX
+   struct unixcall_mtlcommandbuffer_spatial_scale *params = obj;
+   id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
+   id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)params->scaler;
+@@ -1540,6 +1630,10 @@ _MTLCommandBuffer_encodeSpatialScale(void *obj) {
+   scaler.fence = (id<MTLFence>)params->fence;
+   [scaler encodeToCommandBuffer:cmdbuf];
+   return STATUS_SUCCESS;
++#else
++  (void)obj; /* no spatial scaler was ever created */
++  return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS
+@@ -1637,16 +1731,28 @@ _MetalLayer_nextDrawable(void *obj) {
+ 
+ static NTSTATUS
+ _MTLDevice_supportsFXSpatialScaler(void *obj) {
++#if DXMT_HAS_METALFX
+   struct unixcall_generic_obj_uint64_ret *params = obj;
+   params->ret = [MTLFXSpatialScalerDescriptor supportsDevice:(id<MTLDevice>)params->handle];
+   return STATUS_SUCCESS;
++#else
++  struct unixcall_generic_obj_uint64_ret *params = obj;
++  params->ret = false;
++  return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS
+ _MTLDevice_supportsFXTemporalScaler(void *obj) {
++#if DXMT_HAS_METALFX_TEMPORAL
+   struct unixcall_generic_obj_uint64_ret *params = obj;
+   params->ret = [MTLFXTemporalScalerDescriptor supportsDevice:(id<MTLDevice>)params->handle];
+   return STATUS_SUCCESS;
++#else
++  struct unixcall_generic_obj_uint64_ret *params = obj;
++  params->ret = false;
++  return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS
+@@ -1659,7 +1765,9 @@ _MetalLayer_setProps(void *obj) {
+     layer.opaque = props->opaque;
+     layer.framebufferOnly = props->framebuffer_only;
+     layer.contentsScale = props->contents_scale;
++#if TARGET_OS_OSX
+     layer.displaySyncEnabled = props->display_sync_enabled;
++#endif
+     layer.drawableSize = CGSizeMake(props->drawable_width, props->drawable_height);
+     layer.pixelFormat = to_metal_pixel_format(props->pixel_format);
+   });
+@@ -1675,7 +1783,11 @@ _MetalLayer_getProps(void *obj) {
+   props->opaque = layer.opaque;
+   props->framebuffer_only = layer.framebufferOnly;
+   props->contents_scale = layer.contentsScale;
++#if TARGET_OS_OSX
+   props->display_sync_enabled = layer.displaySyncEnabled;
++#else
++  props->display_sync_enabled = true; /* always on where it cannot be turned off */
++#endif
+   props->drawable_height = layer.drawableSize.height;
+   props->drawable_width = layer.drawableSize.width;
+   props->pixel_format = layer.pixelFormat;
+@@ -1888,6 +2000,8 @@ _MTLDevice_setShouldMaximizeConcurrentCompilation(void *args) {
+   if (@available(macOS 13.3, *)) {
+     [(id<MTLDevice>)params->handle setShouldMaximizeConcurrentCompilation:(BOOL)params->arg];
+   }
++#else
++  (void)params; /* macOS-only hint */
+ #endif
+   return STATUS_SUCCESS;
+ }
+@@ -2309,7 +2423,9 @@ _MetalLayer_setColorSpace(void *obj) {
+     return STATUS_SUCCESS;
+   execute_on_main(^{
+     layer.colorspace = ref;
++#if !TARGET_OS_TV /* tvOS has no opt-in: the layer is EDR-capable or it is not */
+     layer.wantsExtendedDynamicRangeContent = WMT_COLORSPACE_IS_HDR(colorspace);
++#endif
+     CGColorSpaceRelease(ref);
+   });
+   params->ret = true;
+@@ -2319,13 +2435,21 @@ _MetalLayer_setColorSpace(void *obj) {
+ static NTSTATUS
+ _WMTGetPrimaryDisplayId(void *obj) {
+   struct unixcall_generic_obj_ret *params = obj;
++#if TARGET_OS_OSX
+   params->ret = CGMainDisplayID();
++#else
++  params->ret = 0; /* headless: no displays to enumerate */
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS
+ _WMTGetSecondaryDisplayId(void *obj) {
+   struct unixcall_generic_obj_ret *params = obj;
++#if !TARGET_OS_OSX
++  params->ret = 0;
++  return STATUS_SUCCESS;
++#else
+   params->ret = kCGNullDirectDisplay;
+ 
+   uint32_t count = 0;
+@@ -2349,6 +2473,7 @@ _WMTGetSecondaryDisplayId(void *obj) {
+   }
+ 
+   return STATUS_SUCCESS;
++#endif
+ }
+ 
+ typedef struct icc_XYZ_t {
+@@ -2396,6 +2521,7 @@ GetDisplayColorGamut(ColorSyncProfileRef profile, struct WMTDisplayDescription *
+          );
+ }
+ 
++#if TARGET_OS_OSX
+ NSScreen *
+ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
+   for (NSScreen *screen in [NSScreen screens]) {
+@@ -2406,12 +2532,24 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
+   }
+   return nil;
+ }
++#endif
+ 
+ static NTSTATUS
+ _WMTGetDisplayDescription(void *obj) {
+   struct unixcall_generic_obj_ptr_noret *params = obj;
+-  CGDirectDisplayID display_id = params->handle;
+   struct WMTDisplayDescription *desc_out = params->arg.ptr;
++#if !TARGET_OS_OSX
++  /* No display to describe, so report the generic profile and SDR. */
++  ColorSyncProfileRef generic = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);
++  if (generic) {
++    GetDisplayColorGamut(generic, desc_out);
++    CFRelease(generic);
++  }
++  desc_out->maximum_edr_color_component_value = 1.0;
++  desc_out->maximum_reference_edr_color_component_value = 0.0;
++  desc_out->maximum_potential_edr_color_component_value = 1.0;
++#else
++  CGDirectDisplayID display_id = params->handle;
+   ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
+   ColorSyncProfileRef fallback = NULL;
+   if (!profile || !GetDisplayColorGamut(profile, desc_out)) {
+@@ -2437,6 +2575,7 @@ _WMTGetDisplayDescription(void *obj) {
+     CFRelease(profile);
+   if (fallback)
+     CFRelease(fallback);
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -2456,6 +2595,10 @@ _MetalLayer_getEDRValue(void *obj) {
+   value->maximum_edr_color_component_value = 1.0;
+   value->maximum_potential_edr_color_component_value = 1.0;
+ 
++#if !TARGET_OS_OSX
++  (void)layer; /* headless: SDR, as initialised above */
++  return STATUS_SUCCESS;
++#else
+   if (![layer.delegate isKindOfClass:NSView.class])
+     return STATUS_SUCCESS;
+ 
+@@ -2473,6 +2616,7 @@ _MetalLayer_getEDRValue(void *obj) {
+   value->maximum_potential_edr_color_component_value = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+ 
+   return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS
+@@ -2496,9 +2640,13 @@ _MTLLibrary_newFunctionWithConstants(void *obj) {
+ static NTSTATUS
+ _WMTQueryDisplaySetting(void *obj) {
+   struct unixcall_query_display_setting *params = obj;
+-  CGDirectDisplayID display_id = params->display_id;
+   struct WMTHDRMetadata *value = params->hdr_metadata.ptr;
+   params->ret = false;
++#if !TARGET_OS_OSX
++  (void)value; /* headless: nothing ever recorded a setting */
++  return STATUS_SUCCESS;
++#else
++  CGDirectDisplayID display_id = params->display_id;
+   struct DisplaySetting *setting = &g_display_settings[display_id == CGMainDisplayID()];
+   if (setting->version) {
+     *value = setting->hdr_metadata;
+@@ -2506,11 +2654,16 @@ _WMTQueryDisplaySetting(void *obj) {
+     params->ret = true;
+   }
+   return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS
+ _WMTUpdateDisplaySetting(void *obj) {
+   struct unixcall_update_display_setting *params = obj;
++#if !TARGET_OS_OSX
++  (void)params; /* headless: no display to configure */
++  return STATUS_SUCCESS;
++#else
+   CGDirectDisplayID display_id = params->display_id;
+   const struct WMTHDRMetadata *value = params->hdr_metadata.ptr;
+   struct DisplaySetting *setting = &g_display_settings[display_id == CGMainDisplayID()];
+@@ -2522,6 +2675,7 @@ _WMTUpdateDisplaySetting(void *obj) {
+     setting->version = 0;
+   }
+   return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS
+@@ -2532,6 +2686,11 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
+ 
+   @autoreleasepool {
+   params->version = 0;
++#if !TARGET_OS_OSX
++  (void)layer;
++  (void)hdr_metadata_out; /* headless: version 0 means "no setting" */
++  return STATUS_SUCCESS;
++#else
+   if (![layer.delegate isKindOfClass:NSView.class])
+     return STATUS_SUCCESS;
+ 
+@@ -2556,6 +2715,7 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
+   }
+ 
+   return STATUS_SUCCESS;
++#endif
+ }
+ 
+ static NTSTATUS
+@@ -2712,8 +2872,10 @@ static NTSTATUS
+ _MTLBuffer_updateContents(void *obj) {
+   struct unixcall_mtlbuffer_updatecontents *params = obj;
+   memcpy((void *)((char *)[(id<MTLBuffer>)params->buffer contents] + params->offset), params->data.ptr, params->length);
++#if TARGET_OS_OSX
+   if ([(id<MTLBuffer>)params->buffer storageMode] == MTLStorageModeManaged)
+     [(id<MTLBuffer>)params->buffer didModifyRange:NSMakeRange(params->offset, params->length)];
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -2769,15 +2931,28 @@ _DispatchData_alloc_init(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++/* No simulator SDK declares MTLSharedTextureHandle -- cross-process texture
++ * sharing does not exist there. */
++#if defined(TARGET_OS_SIMULATOR) && TARGET_OS_SIMULATOR
++#define DXMT_HAS_SHARED_TEXTURE 0
++#else
++#define DXMT_HAS_SHARED_TEXTURE 1
++
+ @interface MTLSharedTextureHandle ()
+ 
+ - (MTLSharedTextureHandle *)initWithMachPort:(mach_port_t)port;
+ - (mach_port_t)createMachPort;
+ 
+ @end
++#endif
+ 
+ static NTSTATUS
+ _MTLDevice_newSharedTexture(void *obj) {
++#if !DXMT_HAS_SHARED_TEXTURE
++  struct unixcall_mtldevice_newtexture *params = obj;
++  params->ret = 0;
++  return STATUS_SUCCESS;
++#else
+   struct unixcall_mtldevice_newtexture *params = obj;
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   struct WMTTextureInfo *info = params->info.ptr;
+@@ -2802,13 +2977,22 @@ _MTLDevice_newSharedTexture(void *obj) {
+   }
+ 
+   return STATUS_SUCCESS;
++#endif
+ }
+ 
++/* The bootstrap server is macOS-only: <bootstrap.h> is in no other SDK, and the
++ * name namespace is unreachable from a sandboxed app anyway. */
++#if TARGET_OS_OSX
+ /* Private API to register a mach port with the bootstrap server */
+ extern kern_return_t bootstrap_register2(mach_port_t bp, name_t service_name, mach_port_t sp, int flags);
++#endif
+ 
+ static NTSTATUS
+ _WMTBootstrapRegister(void *obj) {
++#if !TARGET_OS_OSX
++  (void)obj;
++  return STATUS_UNSUCCESSFUL;
++#else
+   struct unixcall_bootstrap *params = obj;
+   mach_port_t rp = params->mach_port;
+   mach_port_t bp;
+@@ -2818,10 +3002,15 @@ _WMTBootstrapRegister(void *obj) {
+   NTSTATUS ret = bootstrap_register2(bp, params->name, rp, 0) != KERN_SUCCESS ? STATUS_UNSUCCESSFUL : STATUS_SUCCESS;
+   mach_port_deallocate(mach_task_self(), bp);
+   return ret;
++#endif
+ }
+ 
+ static NTSTATUS
+ _WMTBootstrapLookUp(void *obj) {
++#if !TARGET_OS_OSX
++  (void)obj;
++  return STATUS_UNSUCCESSFUL;
++#else
+   struct unixcall_bootstrap *params = obj;
+   mach_port_t rp = 0;
+   mach_port_t bp;
+@@ -2832,6 +3021,7 @@ _WMTBootstrapLookUp(void *obj) {
+   mach_port_deallocate(mach_task_self(), bp);
+   params->mach_port = rp;
+   return ret;
++#endif
+ }
+ 
+ @protocol MTLDeviceSPI <MTLDevice>
+@@ -3077,6 +3267,8 @@ _MTLCommandQueue_addResidencySet(void *obj) {
+     id<MTLResidencySet> set = (id<MTLResidencySet>)params->arg;
+     [queue addResidencySet:set];
+   }
++#else
++  (void)params; /* residency sets never created here (newResidencySet returns 0) */
+ #endif
+   return STATUS_SUCCESS;
+ }

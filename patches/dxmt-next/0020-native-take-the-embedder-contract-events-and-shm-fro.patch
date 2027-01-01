@@ -1,0 +1,1385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Tue, 13 Oct 2026 17:27:43 -0700
+Subject: [PATCH] native: take the embedder contract, events and shm from
+ directx-native
+
+dxmt_native_event.c, the anonymous-shm allocator and the 'DMTX' handle
+struct were hand-kept copies of what d3dmetal-native and the Neptune
+render server also carry.  They now come from directx-native (statically
+linked subproject, pinned in subprojects/directx-native.wrap):
+
+- GetSharedHandle/OpenSharedResource carry a dxn_shared_texture (one
+  linear plane), validated with dxn_shared_check.  Lockstep ABI break:
+  'DMTX' v2 is gone.
+- The events are dxn_event_*; the SetEventOnCompletion block pins the
+  event with dxn_event_duplicate instead of a private core ref, and
+  dup_fd hands out a close-on-exec fd.  The exports shrink to what an
+  embedder uses (create / close / dup_fd) plus wait for native apps;
+  dxmt_event_signal and dxmt_event_clear, which nothing called, are gone.
+- A pin lasts no longer than its fence.  Metal never retracts a
+  notification, and a pending one retains its MTLSharedEvent, so each
+  SetEventOnCompletion value a fence never reaches would keep its event
+  (three fds once dup_fd has been called) for the life of the process.
+  The pin is a record the MTLSharedEvent lists as well as the block, and
+  MTLSharedEvent_cancelWin32Events (unixcall 139; a no-op under Wine,
+  which pins nothing) ends the records left when the fence goes: an
+  ID3D11Fence's once the device queue has run the work its last Signal
+  queued (the queue value is read under the device lock with the flush
+  that committed that Signal), a dxmt::Fence's (D3D12) once its event
+  reaches the highest value signalled on it, which queued GPU work may
+  still be on its way to, and likewise when a rewind moves the fence onto
+  a new event.  A value reached by then still sets its event; the others
+  are closed unsignalled, and the event is raised to UINT64_MAX so that
+  Metal lets the blocks and the event go.
+- The shm texture backing is dxn_shm_create/dxn_shm_page_align.
+- dxmt_native_abi_version reports DXN_ABI_VERSION for the render
+  server's load-time check.
+- directx-native's diagnostics go to the dxmt Logger.
+
+tests/native fence_event_release abandons 32 waits on a value the fence
+never reaches: releasing the fence gives every fd back, and a value the
+queued Signal reaches still sets its event.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 44e865cedc869cd5f0f9612100f3fcafe821204e)
+---
+ .gitignore                                |   5 +-
+ meson.build                               |   6 +
+ src/d3d11/d3d11_context_imm.cpp           |   8 +
+ src/d3d11/d3d11_fence.cpp                 |   7 +
+ src/d3d11/d3d11_fence.hpp                 |   6 +
+ src/d3d11/d3d11_texture_device.cpp        |  28 +-
+ src/d3d11/d3d11_texture_shared_native.cpp | 100 ++-----
+ src/d3d11/d3d11_texture_shared_native.hpp |  10 +-
+ src/dxmt-native/dxmt-native.pc.in         |   2 +-
+ src/dxmt-native/dxmt_native.cpp           |  46 +++-
+ src/dxmt-native/dxmt_native.exports       |   3 +-
+ src/dxmt-native/dxmt_native.h             |  54 ++--
+ src/dxmt/dxmt_fence.cpp                   |  17 ++
+ src/dxmt/dxmt_fence.hpp                   |   3 +
+ src/nativemetal/meson.build               |   4 +-
+ src/winemetal/unix/dxmt_native_event.c    | 308 ----------------------
+ src/winemetal/unix/dxmt_native_event.h    |  54 ----
+ src/winemetal/unix/winemetal_unix.c       | 134 +++++++++-
+ src/winemetal/winemetal.h                 |   7 +
+ src/winemetal/winemetal_thunks.c          |   9 +
+ src/winemetal/winemetal_thunks.h          |   6 +
+ subprojects/directx-native.wrap           |   7 +
+ tests/native/d3d11_test.cpp               |  61 +++++
+ 23 files changed, 367 insertions(+), 518 deletions(-)
+ delete mode 100644 src/winemetal/unix/dxmt_native_event.c
+ delete mode 100644 src/winemetal/unix/dxmt_native_event.h
+ create mode 100644 subprojects/directx-native.wrap
+
+diff --git a/.gitignore b/.gitignore
+index c31da9c..d21a2de 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -16,4 +16,7 @@ ref.sh
+ *.js
+ *.test
+ releases
+-prefixes
+\ No newline at end of file
++prefixes
++# directx-native checkout (meson wrap-git)
++/subprojects/directx-native
++/subprojects/.wraplock
+diff --git a/meson.build b/meson.build
+index f2794f8..2dba719 100644
+--- a/meson.build
++++ b/meson.build
+@@ -254,6 +254,12 @@ if dxmt_crossbuild
+ endif
+ 
+ subdir('libs')
++if not dxmt_crossbuild
++  directx_native_dep = dependency('directx-native',
++    fallback        : [ 'directx-native', 'directx_native_dep' ],
++    default_options : [ 'install_headers=true', 'tests=false' ])
++endif
++
+ subdir('src')
+ 
+ if get_option('enable_tests')
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 9e37c6b..9b4105b 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -621,11 +621,19 @@ public:
+     std::lock_guard<d3d11_device_mutex> lock(mutex);
+     auto fence = static_cast<MTLD3D11Fence *>(pFence);
+ 
++    /* One hold of the (recursive) device lock over the signal, its flush and
++     * the read of the event id that flush committed: an event query ended
++     * on another thread in between would move the id on to a chunk nothing
++     * may ever commit, and the fence's release would wait for it. */
++    std::lock_guard<d3d11_device_mutex> lock(mutex);
+     InvalidateCurrentPass();
+     EmitOP([event = fence->event, Value](ArgumentEncodingContext &enc) mutable {
+       enc.signalEvent(std::move(event), Value);
+     });
+     Flush();
++    uint64_t done = cmd_queue.GetCurrentEventSeqId();
++    if (done > fence->queue_value_after_signals.load(std::memory_order_relaxed))
++      fence->queue_value_after_signals.store(done, std::memory_order_release);
+ 
+     return S_OK;
+   }
+diff --git a/src/d3d11/d3d11_fence.cpp b/src/d3d11/d3d11_fence.cpp
+index 0bdce7b..e175cab 100644
+--- a/src/d3d11/d3d11_fence.cpp
++++ b/src/d3d11/d3d11_fence.cpp
+@@ -11,9 +11,16 @@ public:
+       MTLD3D11DeviceChild<MTLD3D11Fence>(pDevice) {
+     this->event = std::move(event);
+     local_kmt = handle;
++    queue_event = pDevice->GetDXMTDevice().queue().event;
+   };
+ 
+   ~MTLD3D11FenceImpl() {
++    /* Nothing raises the fence after its last reference goes but the GPU
++     * work its Signals queued, so a SetEventOnCompletion value that work
++     * does not reach is never reached; end those registrations then, or
++     * each keeps its event (and the event's fds) for good. */
++    uint64_t after = queue_value_after_signals.load(std::memory_order_acquire);
++    MTLSharedEvent_cancelWin32Events(event.handle, after ? queue_event.handle : NULL_OBJECT_HANDLE, after);
+     if (local_kmt) {
+       D3DKMT_DESTROYSYNCHRONIZATIONOBJECT destroy = {};
+       destroy.hSyncObject = local_kmt;
+diff --git a/src/d3d11/d3d11_fence.hpp b/src/d3d11/d3d11_fence.hpp
+index 497123e..92c5e0f 100644
+--- a/src/d3d11/d3d11_fence.hpp
++++ b/src/d3d11/d3d11_fence.hpp
+@@ -1,12 +1,18 @@
+ #pragma once
+ #include "d3d11_device.hpp"
+ #include "util_d3dkmt.h"
++#include <atomic>
+ 
+ namespace dxmt {
+ 
+ struct MTLD3D11Fence : public ID3D11Fence {
+   WMT::Reference<WMT::SharedEvent> event;
+   D3DKMT_HANDLE local_kmt = 0;
++  /* The device queue's event, and the value it reaches once the last
++   * ID3D11DeviceContext4::Signal of this fence has run: no GPU raise of
++   * `event` is queued past it. */
++  WMT::Reference<WMT::SharedEvent> queue_event;
++  std::atomic<uint64_t> queue_value_after_signals = 0;
+ };
+ 
+ HRESULT
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index 9ccf6ca..d3dd002 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -176,7 +176,7 @@ public:
+ 
+   ~DeviceTexture() {
+ #ifndef _WIN32
+-    if (shm_pod_.magic == DXMT_SHARED_TEXTURE_MAGIC && shm_pod_.fd >= 0)
++    if (shm_pod_.magic == DXN_SHARED_TEXTURE_MAGIC && shm_pod_.fd >= 0)
+       close(shm_pod_.fd);
+ #endif
+     if (local_kmt_) {
+@@ -326,7 +326,7 @@ public:
+ #ifndef _WIN32
+     /* Legacy-handle semantics: the same POD pointer every call, valid for
+      * the texture's lifetime, never closed by the caller. */
+-    if (shm_pod_.magic == DXMT_SHARED_TEXTURE_MAGIC) {
++    if (shm_pod_.magic == DXN_SHARED_TEXTURE_MAGIC) {
+       *pSharedHandle = reinterpret_cast<HANDLE>(&shm_pod_);
+       return S_OK;
+     }
+@@ -599,7 +599,7 @@ ImportSharedTextureInternal(
+ 
+ #ifndef _WIN32
+ 
+-/* Native: hResource is a pointer to the exporter's shm_texture_pod, with
++/* Native: hResource is a pointer to the exporter's dxn_shared_texture, with
+  * the fd field already valid in this process.  The fd is dup'd internally;
+  * the caller keeps ownership of its copy. */
+ HRESULT
+@@ -615,23 +615,23 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
+     return S_FALSE;
+ 
+   const auto *pod = reinterpret_cast<const shm_texture_pod *>(hResource);
+-  if (pod->magic != DXMT_SHARED_TEXTURE_MAGIC || pod->version != DXMT_SHARED_HANDLE_VERSION || pod->fd < 0) {
++  if (!dxn_shared_check(pod, DXN_SHARED_TEXTURE_MAGIC, sizeof(*pod)) || pod->fd < 0 || pod->plane_count != 1) {
+     WARN("ImportSharedTexture: bad shm descriptor");
+     return E_INVALIDARG;
+   }
+ 
+   D3D11_TEXTURE2D_DESC1 desc = {};
+-  desc.Width = pod->width;
+-  desc.Height = pod->height;
+-  desc.MipLevels = pod->mip_levels;
+-  desc.ArraySize = pod->array_size;
+-  desc.Format = (DXGI_FORMAT)pod->dxgi_format;
+-  desc.SampleDesc.Count = pod->sample_count;
++  desc.Width = pod->meta.width;
++  desc.Height = pod->meta.height;
++  desc.MipLevels = pod->meta.mip_levels;
++  desc.ArraySize = pod->meta.array_size;
++  desc.Format = (DXGI_FORMAT)pod->meta.dxgi_format;
++  desc.SampleDesc.Count = pod->meta.sample_count;
+   desc.SampleDesc.Quality = 0;
+   desc.Usage = D3D11_USAGE_DEFAULT;
+-  desc.BindFlags = pod->bind_flags;
+-  desc.CPUAccessFlags = pod->cpu_access;
+-  desc.MiscFlags = pod->misc_flags;
++  desc.BindFlags = pod->meta.bind_flags;
++  desc.CPUAccessFlags = pod->meta.cpu_access_flags;
++  desc.MiscFlags = pod->meta.misc_flags;
+   desc.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
+ 
+   WMTTextureInfo info;
+@@ -645,7 +645,7 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
+   Rc<TextureAllocation> allocation;
+   shm_texture_pod own_pod;
+   HRESULT hr = AllocateShmLinearTexture2D(
+-      pDevice, finalDesc, info, pod->fd, pod->stride, pod->size, pod->offset, texture, allocation, own_pod
++      pDevice, finalDesc, info, pod->fd, pod->planes[0].pitch, pod->size, pod->planes[0].offset, texture, allocation, own_pod
+   );
+   if (FAILED(hr))
+     return hr;
+diff --git a/src/d3d11/d3d11_texture_shared_native.cpp b/src/d3d11/d3d11_texture_shared_native.cpp
+index 3bc1b34..e083df4 100644
+--- a/src/d3d11/d3d11_texture_shared_native.cpp
++++ b/src/d3d11/d3d11_texture_shared_native.cpp
+@@ -11,72 +11,12 @@
+ #include <string.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+-#if __has_include(<sys/posix_shm.h>)
+-#include <sys/posix_shm.h>
+-#else
+-/* Only macOS exposes the header; the kernel limit is the same everywhere. */
+-#define PSHMNAMLEN 31
+-#endif
+ #include <unistd.h>
+ 
+-/* An app group prefix must leave room for "/" and one nonce digit within
+- * PSHMNAMLEN. */
+-#define APP_SANDBOX_GROUP_ID_MAX (PSHMNAMLEN - 2)
++#include <directx-native/dxn_shm.h>
+ 
+ namespace dxmt {
+ 
+-static uint64_t
+-page_align(uint64_t n) {
+-  const uint64_t page = (uint64_t)getpagesize();
+-  return (n + page - 1) & ~(page - 1);
+-}
+-
+-/* Anonymous shm: exclusively-created then immediately unlinked, so the fd is
+- * the only name. */
+-static int
+-anon_shm_file(uint64_t size) {
+-  /* Under App Sandbox a shm name must live in the app group container, i.e. be
+-   * prefixed with the group identifier instead of '/'; anything else is
+-   * denied.  The prefix leaves no room for the tag or the pid, so a sandboxed
+-   * name is just as much of the nonce as still fits -- eight hex digits while
+-   * the prefix is at most 22 chars, down to one at the limit. */
+-  const char *group = getenv("APP_SANDBOX_GROUP_ID");
+-  if (group && !group[0])
+-    group = nullptr;
+-  if (group && strlen(group) > APP_SANDBOX_GROUP_ID_MAX) {
+-    ERR("shm texture: APP_SANDBOX_GROUP_ID is ", strlen(group), " chars, at most ", APP_SANDBOX_GROUP_ID_MAX, " fit");
+-    errno = EINVAL;
+-    return -1;
+-  }
+-  const size_t nonce_room = group ? PSHMNAMLEN - strlen(group) - 1 : 8;
+-  const unsigned nonce_digits = nonce_room < 8 ? (unsigned)nonce_room : 8;
+-
+-  for (int attempt = 0; attempt < 64; attempt++) {
+-    /* macOS PSHMNAMLEN caps shm names at 31 chars. */
+-    char name[PSHMNAMLEN + 1];
+-    if (group)
+-      snprintf(name, sizeof(name), "%s/%0*x", group, (int)nonce_digits, arc4random() >> (32 - 4 * nonce_digits));
+-    else
+-      snprintf(name, sizeof(name), "/dxmt-%x-%08x", getpid(), arc4random());
+-    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+-    if (fd < 0) {
+-      if (errno == EEXIST)
+-        continue;
+-      return -1;
+-    }
+-    shm_unlink(name);
+-    if (ftruncate(fd, (off_t)size) != 0) {
+-      close(fd);
+-      return -1;
+-    }
+-    int fdflags = fcntl(fd, F_GETFD);
+-    if (fdflags >= 0)
+-      fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC);
+-    return fd;
+-  }
+-  return -1;
+-}
+-
+ HRESULT
+ AllocateShmLinearTexture2D(
+     MTLD3D11Device *pDevice, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info, int import_fd,
+@@ -129,7 +69,7 @@ AllocateShmLinearTexture2D(
+    * shared heap); mmap needs a page-aligned file offset, so map from the page
+    * floor and place the texture at the delta inside the buffer. */
+   const uint64_t offset = import_fd >= 0 ? import_offset : 0;
+-  const uint64_t map_floor = offset & ~(page_align(1) - 1);
++  const uint64_t map_floor = offset & ~(dxn_shm_page_align(1) - 1);
+   const uint64_t delta = offset - map_floor;
+   if (import_fd >= 0) {
+     /* Metal takes a linear texture only at a row pitch and an offset that
+@@ -145,9 +85,9 @@ AllocateShmLinearTexture2D(
+     ERR("shm texture: import offset out of range");
+     return E_INVALIDARG;
+   }
+-  const uint64_t mapped_size = page_align(delta + logical_size);
++  const uint64_t mapped_size = dxn_shm_page_align(delta + logical_size);
+ 
+-  int fd = import_fd >= 0 ? import_fd : anon_shm_file(mapped_size);
++  int fd = import_fd >= 0 ? import_fd : dxn_shm_create(mapped_size);
+   if (fd < 0) {
+     ERR("shm texture: shm_open failed: ", errno);
+     return E_FAIL;
+@@ -212,27 +152,31 @@ AllocateShmLinearTexture2D(
+ 
+   /* The POD owns a fresh fd in both directions so an opened texture can be
+    * re-exported and outlive the descriptor it was opened from. */
+-  int pod_fd = import_fd >= 0 ? dup(fd) : fd;
++  int pod_fd = import_fd >= 0 ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : fd;
+   if (pod_fd < 0) {
+     ERR("shm texture: dup failed: ", errno);
+     return E_FAIL;
+   }
+ 
+-  out_pod.magic = DXMT_SHARED_TEXTURE_MAGIC;
+-  out_pod.version = DXMT_SHARED_HANDLE_VERSION;
++  out_pod = {};
++  DXN_SHARED_INIT(&out_pod, DXN_SHARED_TEXTURE_MAGIC);
+   out_pod.fd = pod_fd;
+-  out_pod.width = finalDesc.Width;
+-  out_pod.height = finalDesc.Height;
+-  out_pod.dxgi_format = finalDesc.Format;
+-  out_pod.mip_levels = finalDesc.MipLevels;
+-  out_pod.array_size = finalDesc.ArraySize;
+-  out_pod.sample_count = finalDesc.SampleDesc.Count;
+-  out_pod.bind_flags = finalDesc.BindFlags;
+-  out_pod.misc_flags = finalDesc.MiscFlags;
+-  out_pod.cpu_access = finalDesc.CPUAccessFlags;
+-  out_pod.stride = stride;
++  out_pod.meta.width = finalDesc.Width;
++  out_pod.meta.height = finalDesc.Height;
++  out_pod.meta.mip_levels = finalDesc.MipLevels;
++  out_pod.meta.array_size = finalDesc.ArraySize;
++  out_pod.meta.dxgi_format = finalDesc.Format;
++  out_pod.meta.sample_count = finalDesc.SampleDesc.Count;
++  out_pod.meta.sample_quality = finalDesc.SampleDesc.Quality;
++  out_pod.meta.usage = finalDesc.Usage;
++  out_pod.meta.bind_flags = finalDesc.BindFlags;
++  out_pod.meta.cpu_access_flags = finalDesc.CPUAccessFlags;
++  out_pod.meta.misc_flags = finalDesc.MiscFlags;
++  out_pod.meta.texture_layout = finalDesc.TextureLayout;
++  out_pod.plane_count = 1;
++  out_pod.planes[0].offset = offset;
++  out_pod.planes[0].pitch = stride;
+   out_pod.size = logical_size;
+-  out_pod.offset = offset;
+ 
+   out_texture = std::move(texture);
+   out_allocation = std::move(allocation);
+diff --git a/src/d3d11/d3d11_texture_shared_native.hpp b/src/d3d11/d3d11_texture_shared_native.hpp
+index bbec5f3..bb2235f 100644
+--- a/src/d3d11/d3d11_texture_shared_native.hpp
++++ b/src/d3d11/d3d11_texture_shared_native.hpp
+@@ -4,7 +4,7 @@
+  * On Windows/Wine the MISC_SHARED path rides D3DKMT + mach-port shared
+  * IOSurfaces; neither exists in a native macOS build.  Here a shared
+  * texture is instead one linear plane of anonymous shared memory:
+- * IDXGIResource::GetSharedHandle returns a pointer to the POD below, whose
++ * IDXGIResource::GetSharedHandle returns a pointer to a dxn_shared_texture, whose
+  * fd travels to the peer process via SCM_RIGHTS.  A peer may mmap the fd
+  * directly, so the texture's pixels MUST live in the shm at the recorded
+  * stride — achieved with a linear MTLTexture over a
+@@ -21,11 +21,9 @@
+ 
+ namespace dxmt {
+ 
+-/* The GetSharedHandle/OpenSharedResource wire format is the embedder
+- * handle type; alias it so the internal code has one source of truth. */
+-using shm_texture_pod = dxmt_shared_texture_handle;
+-
+-static_assert(sizeof(shm_texture_pod) == 72, "wire format");
++/* The GetSharedHandle/OpenSharedResource wire format is directx-native's
++ * shared-texture descriptor (its layout is asserted there). */
++using shm_texture_pod = dxn_shared_texture;
+ 
+ /*
+  * Build a linear shm-backed texture for `finalDesc` (already normalized by
+diff --git a/src/dxmt-native/dxmt-native.pc.in b/src/dxmt-native/dxmt-native.pc.in
+index a70ec39..1b928da 100644
+--- a/src/dxmt-native/dxmt-native.pc.in
++++ b/src/dxmt-native/dxmt-native.pc.in
+@@ -6,4 +6,4 @@ Name: dxmt-native
+ Description: DXMT native D3D-on-Metal backend
+ Version: @version@
+ Libs: -L${libdir} -ldxmt-native
+-Cflags: -I${includedir}/dxmt-native
++Cflags: -I${includedir}/dxmt-native -I${includedir}
+diff --git a/src/dxmt-native/dxmt_native.cpp b/src/dxmt-native/dxmt_native.cpp
+index 84f51db..7f802ab 100644
+--- a/src/dxmt-native/dxmt_native.cpp
++++ b/src/dxmt-native/dxmt_native.cpp
+@@ -14,12 +14,54 @@
+ #include "dxmt_native.h"
+ #include "../d3d11/d3d11_resource.hpp"
+ 
++#include <directx-native/dxn_log.h>
++
+ namespace dxmt {
+ 
+ Logger Logger::s_instance("dxmt.log");
+ 
++namespace {
++
++/* directx-native's diagnostics (events, shm) land in the same log. */
++void
++dxn_log_forward(dxn_log_level level, const char *message, void *) {
++  switch (level) {
++  case DXN_LOG_ERROR: Logger::err(message); break;
++  case DXN_LOG_WARN: Logger::warn(message); break;
++  case DXN_LOG_INFO: Logger::info(message); break;
++  default: Logger::debug(message); break;
++  }
++}
++
++[[maybe_unused]] const bool dxn_log_installed = (dxn_set_log_callback(dxn_log_forward, nullptr), true);
++
++} // namespace
++
+ } // namespace dxmt
+ 
++/* The embedder API's events are directx-native's, under the dxmt_ prefix. */
++extern "C" void *
++dxmt_event_create(int manual_reset, int initial_state) {
++  return dxn_event_create(manual_reset, initial_state);
++}
++
++extern "C" void
++dxmt_event_close(void *handle) {
++  dxn_event_close(handle);
++}
++
++extern "C" int
++dxmt_event_dup_fd(void *handle) {
++  return dxn_event_dup_fd(handle);
++}
++
++extern "C" dxn_wait_status
++dxmt_event_wait(void *handle, uint64_t timeout_ns) {
++  return dxn_event_wait(handle, timeout_ns);
++}
++
++extern "C" DXN_DEFINE_NATIVE_ABI_VERSION(dxmt_)
++
+ extern "C" int32_t
+ dxmt_d3d11_buffer_bind_external_fd(void *d3d11_buffer, int fd, uint64_t backing_length, uint32_t cookie) {
+   if (!d3d11_buffer)
+@@ -34,11 +76,11 @@ dxmt_d3d11_buffer_bind_external_fd(void *d3d11_buffer, int fd, uint64_t backing_
+ }
+ 
+ extern "C" int
+-dxmt_d3d11_buffer_external_cookie(void *d3d11_buffer, void *mapped_ptr, uint32_t *out_cookie) {
++dxmt_d3d11_buffer_external_cookie(void *d3d11_buffer, const void *mapped_ptr, uint32_t *out_cookie) {
+   if (!d3d11_buffer)
+     return -1;
+   return dxmt::GetResourceCommon(static_cast<ID3D11Resource *>(d3d11_buffer))
+-                 ->dynamicBufferExternalCookie(mapped_ptr, out_cookie)
++                 ->dynamicBufferExternalCookie(const_cast<void *>(mapped_ptr), out_cookie)
+              ? 0
+              : -1;
+ }
+diff --git a/src/dxmt-native/dxmt_native.exports b/src/dxmt-native/dxmt_native.exports
+index 6b69f42..904cf71 100644
+--- a/src/dxmt-native/dxmt_native.exports
++++ b/src/dxmt-native/dxmt_native.exports
+@@ -24,10 +24,9 @@ _D3D10CoreRegisterLayers
+ 
+ # Embedder API — src/dxmt-native/dxmt_native.h
+ _dxmt_event_create
+-_dxmt_event_signal
+-_dxmt_event_clear
+ _dxmt_event_close
+ _dxmt_event_dup_fd
+ _dxmt_event_wait
++_dxmt_native_abi_version
+ _dxmt_d3d11_buffer_bind_external_fd
+ _dxmt_d3d11_buffer_external_cookie
+diff --git a/src/dxmt-native/dxmt_native.h b/src/dxmt-native/dxmt_native.h
+index 0395643..4c036a7 100644
+--- a/src/dxmt-native/dxmt_native.h
++++ b/src/dxmt-native/dxmt_native.h
+@@ -1,13 +1,16 @@
+ /*
+  * dxmt-native embedder API.
+  *
+- *  - dxmt_event_*: kqueue-backed Win32-style events whose dup_fd() view is
+- *    a pipe fd that survives SCM_RIGHTS (see
+- *    src/winemetal/unix/dxmt_native_event.c).
+- *  - dxmt_shared_texture_handle: the POD that
++ *  - dxmt_event_*: directx-native's Win32-style events (dxn_event.h),
++ *    kqueue-backed, whose dup_fd() view is a pipe fd that survives
++ *    SCM_RIGHTS.  create / close / dup_fd are the embedder API
++ *    (dxn_embedder.h); wait is for native apps that block on one.
++ *  - dxn_shared_texture (dxn_shared.h): the descriptor that
+  *    IDXGIResource::GetSharedHandle returns a pointer to and
+  *    ID3D11Device::OpenSharedResource accepts (see
+  *    src/d3d11/d3d11_texture_shared_native.cpp).
++ *  - dxmt_native_abi_version: the DXN_ABI_VERSION this image was built
++ *    with (dxn_embedder.h).
+  */
+ 
+ #ifndef DXMT_NATIVE_H
+@@ -15,30 +18,27 @@
+ 
+ #include <stdint.h>
+ 
++#include <directx-native/dxn_embedder.h>
++#include <directx-native/dxn_event.h>
++#include <directx-native/dxn_shared.h>
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+ /* == Win32-style events ==================================================== */
+ 
+-#define DXMT_WAIT_INFINITE UINT64_MAX
+-
+-typedef enum dxmt_wait_status {
+-    DXMT_WAIT_SIGNALED = 0,
+-    DXMT_WAIT_TIMEOUT  = 1,
+-    DXMT_WAIT_FAILED   = -1, /* not an event handle */
+-} dxmt_wait_status;
+-
+ /* Create a Win32-style event. Returns an opaque handle to pass wherever the
+  * D3D API takes an event HANDLE (ID3D11Fence::SetEventOnCompletion). */
+ void* dxmt_event_create(int manual_reset, int initial_state);
+-void  dxmt_event_signal(void* handle);
+-void  dxmt_event_clear(void* handle);
+ void  dxmt_event_close(void* handle);
+ /* A NEW poll(2)-able fd mirroring the event's signaled state; survives
+  * SCM_RIGHTS to another process. Caller closes it. */
+ int   dxmt_event_dup_fd(void* handle);
+-dxmt_wait_status dxmt_event_wait(void* handle, uint64_t timeout_ns);
++/* WaitForSingleObject on one of these events. */
++dxn_wait_status dxmt_event_wait(void* handle, uint64_t timeout_ns);
++
++uint32_t dxmt_native_abi_version(void);
+ 
+ /* == Embedder-shared DYNAMIC buffer storage ================================ */
+ 
+@@ -55,29 +55,7 @@ int32_t dxmt_d3d11_buffer_bind_external_fd(void *d3d11_buffer, int fd, uint64_t
+                                            uint32_t cookie);
+ /* 0 and the cookie if mapped_ptr (from ID3D11DeviceContext::Map) is a shared
+  * allocation of that buffer, -1 if it is ordinary device memory. */
+-int dxmt_d3d11_buffer_external_cookie(void *d3d11_buffer, void *mapped_ptr, uint32_t *out_cookie);
+-
+-/* == Cross-process shared textures ========================================= */
+-
+-#define DXMT_SHARED_TEXTURE_MAGIC 0x58544D44u /* 'DMTX' */
+-#define DXMT_SHARED_HANDLE_VERSION 2u
+-
+-typedef struct dxmt_shared_texture_handle {
+-    uint32_t magic;         /* DXMT_SHARED_TEXTURE_MAGIC */
+-    uint32_t version;       /* DXMT_SHARED_HANDLE_VERSION */
+-    int32_t  fd;            /* process-local; send via SCM_RIGHTS, then patch */
+-    uint32_t width, height;
+-    uint32_t dxgi_format;   /* DXGI_FORMAT */
+-    uint32_t mip_levels, array_size, sample_count;
+-    uint32_t bind_flags, misc_flags, cpu_access;
+-    uint64_t stride;        /* bytesPerRow, byte-exact for the consumer */
+-    uint64_t size;          /* logical stride*height (NOT page-padded) */
+-    uint64_t offset;        /* byte offset of the surface within `fd`; 0 for
+-                               a surface that owns its whole object, nonzero
+-                               for a surface placed in a shared heap (one
+-                               object backs the heap). Not necessarily
+-                               page-aligned. */
+-} dxmt_shared_texture_handle;
++int dxmt_d3d11_buffer_external_cookie(void *d3d11_buffer, const void *mapped_ptr, uint32_t *out_cookie);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/src/dxmt/dxmt_fence.cpp b/src/dxmt/dxmt_fence.cpp
+index 37b1e82..2eb0474 100644
+--- a/src/dxmt/dxmt_fence.cpp
++++ b/src/dxmt/dxmt_fence.cpp
+@@ -36,8 +36,25 @@ Fence::Fence(WMT::Device device) : device_(device) {
+   reset();
+ }
+ 
++/* Once a fence is gone, or rewound onto a new event, nothing raises its
++ * event past the highest value signalled on it, which queued GPU work (a
++ * queue does not keep the fence alive) may still be on its way to; a
++ * SetEventOnCompletion value above it is never reached.  End those
++ * registrations when the event gets there, or each keeps its event (and the
++ * event's fds) for good. */
++void
++Fence::cancelEvents() {
++  MTLSharedEvent_cancelWin32Events(event_.handle, event_.handle, last_signaled_);
++}
++
++Fence::~Fence() {
++  cancelEvents();
++}
++
+ void
+ Fence::reset() {
++  if (event_.handle != NULL_OBJECT_HANDLE)
++    cancelEvents();
+   this->event_ = device_.newSharedEvent();
+ }
+ 
+diff --git a/src/dxmt/dxmt_fence.hpp b/src/dxmt/dxmt_fence.hpp
+index 652b202..660988e 100644
+--- a/src/dxmt/dxmt_fence.hpp
++++ b/src/dxmt/dxmt_fence.hpp
+@@ -73,8 +73,11 @@ public:
+   void reset();
+ 
+   Fence(WMT::Device device);
++  ~Fence();
+ 
+ private:
++  void cancelEvents();
++
+   WMT::Device device_;
+   WMT::Reference<WMT::SharedEvent> event_;
+   uint64_t last_signaled_ = 0;
+diff --git a/src/nativemetal/meson.build b/src/nativemetal/meson.build
+index 03de223..7d76c19 100644
+--- a/src/nativemetal/meson.build
++++ b/src/nativemetal/meson.build
+@@ -2,7 +2,6 @@ winemetal_src = [
+   '../winemetal/winemetal_thunks.c',
+   '../winemetal/unix/winemetal_unix.c',
+   '../winemetal/unix/cache.c',
+-  '../winemetal/unix/dxmt_native_event.c',
+ ]
+ winemetal_link_depends = []
+ 
+@@ -25,7 +24,7 @@ if not apple_platform.get('simulator', false)
+ endif
+ 
+ winemetal_lib = static_library('winemetal', winemetal_src,
+-  dependencies        : [ airconv_dep_darwin ],
++  dependencies        : [ airconv_dep_darwin, directx_native_dep ],
+   include_directories : [ dxmt_include_path, include_directories('.') ],
+   c_args              : ['-ObjC'],
+ )
+@@ -33,6 +32,7 @@ winemetal_lib = static_library('winemetal', winemetal_src,
+ # The frameworks ride along to whatever links this, i.e. the single dylib.
+ winemetal_dep = declare_dependency(
+   link_with           : [ winemetal_lib ],
++  dependencies        : [ directx_native_dep ],
+   include_directories : [ include_directories('../winemetal') ],
+   link_args           : winemetal_ld_args,
+ )
+diff --git a/src/winemetal/unix/dxmt_native_event.c b/src/winemetal/unix/dxmt_native_event.c
+deleted file mode 100644
+index ef414aa..0000000
+--- a/src/winemetal/unix/dxmt_native_event.c
++++ /dev/null
+@@ -1,308 +0,0 @@
+-/*
+- * Native Win32-style events, kqueue-backed.  See dxmt_native_event.h for the
+- * model: the kqueue trigger is the signaled state, plus a lazily-created
+- * pipe mirror for the cross-process pollable fd.
+- *
+- *  - manual-reset registers EVFILT_USER without EV_CLEAR (the trigger stays
+- *    pending, every waiter/poller sees it until an explicit clear);
+- *    auto-reset registers with EV_CLEAR (retrieval consumes the trigger).
+- *  - clearing deletes and re-adds the registration — the only way to
+- *    un-trigger EVFILT_USER.
+- *  - the exported fd is a pipe: signal writes a token, clear drains it.
+- *    pipe_mtx orders lazy creation against signal so a first-dup racing a
+- *    signal never loses the edge.
+- */
+-
+-#include "dxmt_native_event.h"
+-
+-#include <errno.h>
+-#include <fcntl.h>
+-#include <pthread.h>
+-#include <stdatomic.h>
+-#include <stdlib.h>
+-#include <string.h>
+-#include <sys/event.h>
+-#include <time.h>
+-#include <unistd.h>
+-
+-#define EVT_MAGIC 0x54564544u /* 'DEVT' */
+-
+-struct dxmt_evt_core {
+-  _Atomic uint32_t refs;
+-  int manual_reset; /* immutable after creation */
+-  int kq;           /* the signaled state; immutable after creation */
+-  pthread_mutex_t pipe_mtx;
+-  int pipe_r; /* read end handed out (dup'd) by dxmt_event_dup_fd */
+-  int pipe_w; /* write end poked alongside the kqueue trigger */
+-};
+-
+-struct dxmt_evt {
+-  uint32_t magic;
+-  struct dxmt_evt_core *core;
+-};
+-
+-static struct dxmt_evt *
+-as_event(void *h) {
+-  struct dxmt_evt *e = h;
+-  if (!e || e->magic != EVT_MAGIC)
+-    return NULL;
+-  return e;
+-}
+-
+-static int
+-event_register(int kq, int manual_reset) {
+-  struct kevent ev;
+-  uint16_t flags = EV_ADD | EV_ENABLE;
+-  if (!manual_reset)
+-    flags |= EV_CLEAR;
+-  EV_SET(&ev, 1, EVFILT_USER, flags, 0, 0, NULL);
+-  return kevent(kq, &ev, 1, NULL, 0, NULL) == 0;
+-}
+-
+-static void
+-set_cloexec_nonblock(int fd) {
+-  int fdflags = fcntl(fd, F_GETFD);
+-  if (fdflags >= 0)
+-    fcntl(fd, F_SETFD, fdflags | FD_CLOEXEC);
+-  int stflags = fcntl(fd, F_GETFL);
+-  if (stflags >= 0)
+-    fcntl(fd, F_SETFL, stflags | O_NONBLOCK);
+-}
+-
+-/* Peek at the signaled state.  Manual-reset: a zero-timeout read is
+- * non-consuming (no EV_CLEAR).  Auto-reset: the read consumes the trigger,
+- * so re-arm it with NOTE_TRIGGER — a waiter whose wakeup this stole is
+- * re-woken by the re-trigger, and the state stays signaled throughout. */
+-static int
+-event_peek_signaled(struct dxmt_evt_core *c) {
+-  struct kevent out;
+-  struct timespec zero = {0, 0};
+-  if (kevent(c->kq, NULL, 0, &out, 1, &zero) <= 0)
+-    return 0;
+-  if (!c->manual_reset) {
+-    struct kevent ev;
+-    EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+-    kevent(c->kq, &ev, 1, NULL, 0, NULL);
+-  }
+-  return 1;
+-}
+-
+-static void
+-pipe_write_token(int w) {
+-  if (w < 0)
+-    return;
+-  const uint8_t b = 1;
+-  ssize_t n;
+-  do {
+-    n = write(w, &b, 1);
+-  } while (n < 0 && errno == EINTR);
+-  /* EAGAIN: a token is already pending — the "signaled" edge is preserved. */
+-}
+-
+-static void
+-pipe_drain(int r) {
+-  if (r < 0)
+-    return;
+-  uint8_t buf[64];
+-  ssize_t n;
+-  do {
+-    n = read(r, buf, sizeof(buf));
+-  } while (n > 0 || (n < 0 && errno == EINTR));
+-}
+-
+-static int
+-event_ensure_pipe(struct dxmt_evt_core *c) {
+-  pthread_mutex_lock(&c->pipe_mtx);
+-  if (c->pipe_r >= 0) {
+-    pthread_mutex_unlock(&c->pipe_mtx);
+-    return 1;
+-  }
+-  int fds[2];
+-  if (pipe(fds) != 0) {
+-    pthread_mutex_unlock(&c->pipe_mtx);
+-    return 0;
+-  }
+-  set_cloexec_nonblock(fds[0]);
+-  set_cloexec_nonblock(fds[1]);
+-  c->pipe_r = fds[0];
+-  c->pipe_w = fds[1];
+-  /* Prime the pipe if the event is already signaled so a dup taken after
+-   * the signal still reports readable. */
+-  if (event_peek_signaled(c))
+-    pipe_write_token(c->pipe_w);
+-  pthread_mutex_unlock(&c->pipe_mtx);
+-  return 1;
+-}
+-
+-static void
+-event_signal_core(struct dxmt_evt_core *c) {
+-  struct kevent ev;
+-  EV_SET(&ev, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+-  kevent(c->kq, &ev, 1, NULL, 0, NULL);
+-  /* Trigger is set; take the lock only to poke the pipe.  A first-dup that
+-   * publishes the pipe after this trigger observes it via its post-creation
+-   * peek, so the token is never lost. */
+-  pthread_mutex_lock(&c->pipe_mtx);
+-  pipe_write_token(c->pipe_w);
+-  pthread_mutex_unlock(&c->pipe_mtx);
+-}
+-
+-static void
+-event_clear_core(struct dxmt_evt_core *c) {
+-  struct kevent ev;
+-  EV_SET(&ev, 1, EVFILT_USER, EV_DELETE, 0, 0, NULL);
+-  kevent(c->kq, &ev, 1, NULL, 0, NULL);
+-  event_register(c->kq, c->manual_reset);
+-  pthread_mutex_lock(&c->pipe_mtx);
+-  pipe_drain(c->pipe_r);
+-  pthread_mutex_unlock(&c->pipe_mtx);
+-}
+-
+-static void
+-core_unref(struct dxmt_evt_core *c) {
+-  if (atomic_fetch_sub_explicit(&c->refs, 1, memory_order_acq_rel) != 1)
+-    return;
+-  if (c->pipe_r >= 0)
+-    close(c->pipe_r);
+-  if (c->pipe_w >= 0)
+-    close(c->pipe_w);
+-  close(c->kq);
+-  pthread_mutex_destroy(&c->pipe_mtx);
+-  free(c);
+-}
+-
+-void *
+-dxmt_event_create(int manual_reset, int initial_state) {
+-  int kq = kqueue();
+-  if (kq < 0)
+-    return NULL;
+-  int fdflags = fcntl(kq, F_GETFD);
+-  if (fdflags >= 0)
+-    fcntl(kq, F_SETFD, fdflags | FD_CLOEXEC);
+-  if (!event_register(kq, manual_reset)) {
+-    close(kq);
+-    return NULL;
+-  }
+-
+-  struct dxmt_evt_core *c = calloc(1, sizeof(*c));
+-  if (!c) {
+-    close(kq);
+-    return NULL;
+-  }
+-  atomic_store_explicit(&c->refs, 1, memory_order_relaxed);
+-  c->manual_reset = manual_reset != 0;
+-  c->kq = kq;
+-  pthread_mutex_init(&c->pipe_mtx, NULL);
+-  c->pipe_r = -1;
+-  c->pipe_w = -1;
+-  if (initial_state)
+-    event_signal_core(c);
+-
+-  struct dxmt_evt *e = malloc(sizeof(*e));
+-  if (!e) {
+-    core_unref(c);
+-    return NULL;
+-  }
+-  e->magic = EVT_MAGIC;
+-  e->core = c;
+-  return e;
+-}
+-
+-void
+-dxmt_event_signal(void *handle) {
+-  struct dxmt_evt *e = as_event(handle);
+-  if (e)
+-    event_signal_core(e->core);
+-}
+-
+-void
+-dxmt_event_clear(void *handle) {
+-  struct dxmt_evt *e = as_event(handle);
+-  if (e)
+-    event_clear_core(e->core);
+-}
+-
+-void
+-dxmt_event_close(void *handle) {
+-  struct dxmt_evt *e = as_event(handle);
+-  if (!e)
+-    return;
+-  e->magic = 0;
+-  core_unref(e->core);
+-  free(e);
+-}
+-
+-int
+-dxmt_event_dup_fd(void *handle) {
+-  struct dxmt_evt *e = as_event(handle);
+-  if (!e)
+-    return -1;
+-  if (!event_ensure_pipe(e->core))
+-    return -1;
+-  pthread_mutex_lock(&e->core->pipe_mtx);
+-  int fd = e->core->pipe_r >= 0 ? dup(e->core->pipe_r) : -1;
+-  pthread_mutex_unlock(&e->core->pipe_mtx);
+-  return fd;
+-}
+-
+-dxmt_evt_wait_status
+-dxmt_event_wait(void *handle, uint64_t timeout_ns) {
+-  struct dxmt_evt *e = as_event(handle);
+-  if (!e)
+-    return DXMT_EVT_WAIT_FAILED;
+-
+-  uint64_t deadline = 0;
+-  if (timeout_ns != DXMT_EVT_WAIT_INFINITE)
+-    deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + timeout_ns;
+-
+-  for (;;) {
+-    struct timespec ts;
+-    struct timespec *tsp = NULL;
+-    if (timeout_ns != DXMT_EVT_WAIT_INFINITE) {
+-      uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+-      uint64_t left = deadline > now ? deadline - now : 0;
+-      ts.tv_sec = (time_t)(left / 1000000000ull);
+-      ts.tv_nsec = (long)(left % 1000000000ull);
+-      tsp = &ts;
+-    }
+-    struct kevent out;
+-    int n = kevent(e->core->kq, NULL, 0, &out, 1, tsp);
+-    if (n > 0) {
+-      /* Auto-reset: this waiter consumed the single trigger, so the
+-       * pollable pipe must clear too.  Manual-reset stays signaled.
+-       * The drain can also eat the token of a second signal that landed
+-       * after our kevent consumed the trigger; if the event is signaled
+-       * again already, put a token back so the exported fd stays in
+-       * sync with the kqueue state. */
+-      if (!e->core->manual_reset) {
+-        pthread_mutex_lock(&e->core->pipe_mtx);
+-        pipe_drain(e->core->pipe_r);
+-        if (event_peek_signaled(e->core))
+-          pipe_write_token(e->core->pipe_w);
+-        pthread_mutex_unlock(&e->core->pipe_mtx);
+-      }
+-      return DXMT_EVT_WAIT_SIGNALED;
+-    }
+-    if (n == 0)
+-      return DXMT_EVT_WAIT_TIMEOUT;
+-    if (errno != EINTR)
+-      return DXMT_EVT_WAIT_FAILED;
+-  }
+-}
+-
+-struct dxmt_evt_core *
+-dxmt_evt_core_retain(void *handle) {
+-  struct dxmt_evt *e = as_event(handle);
+-  if (!e)
+-    return NULL;
+-  atomic_fetch_add_explicit(&e->core->refs, 1, memory_order_relaxed);
+-  return e->core;
+-}
+-
+-void
+-dxmt_evt_core_signal_release(struct dxmt_evt_core *core) {
+-  if (!core)
+-    return;
+-  event_signal_core(core);
+-  core_unref(core);
+-}
+diff --git a/src/winemetal/unix/dxmt_native_event.h b/src/winemetal/unix/dxmt_native_event.h
+deleted file mode 100644
+index bb6fbce..0000000
+--- a/src/winemetal/unix/dxmt_native_event.h
++++ /dev/null
+@@ -1,54 +0,0 @@
+-/*
+- * Native (non-Wine) Win32-style event objects for DXMT.
+- *
+- * On a native macOS build there is no NT event a HANDLE could name, so the
+- * embedder creates events through dxmt_event_create() and passes the
+- * returned pointer wherever the D3D11 API takes an event HANDLE
+- * (ID3D11Fence::SetEventOnCompletion).
+- *
+- * An event is a tiny tagged box referencing a refcounted core that owns a
+- * kqueue fd (its single EVFILT_USER registration IS the signaled state) and
+- * a lazily-created pipe whose readable state mirrors the trigger — the pipe
+- * is what dxmt_event_dup_fd() hands out, because macOS refuses to pass
+- * kqueue fds across processes (SCM_RIGHTS -> EINVAL).
+- */
+-
+-#ifndef DXMT_NATIVE_EVENT_H
+-#define DXMT_NATIVE_EVENT_H
+-
+-#include <stdint.h>
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+-#define DXMT_EVT_WAIT_INFINITE UINT64_MAX
+-
+-typedef enum dxmt_evt_wait_status {
+-  DXMT_EVT_WAIT_SIGNALED = 0,
+-  DXMT_EVT_WAIT_TIMEOUT = 1,
+-  DXMT_EVT_WAIT_FAILED = -1,
+-} dxmt_evt_wait_status;
+-
+-/* Public embedder API (exported from winemetal.dylib). */
+-void *dxmt_event_create(int manual_reset, int initial_state);
+-void dxmt_event_signal(void *handle);
+-void dxmt_event_clear(void *handle);
+-void dxmt_event_close(void *handle);
+-int dxmt_event_dup_fd(void *handle);
+-dxmt_evt_wait_status dxmt_event_wait(void *handle, uint64_t timeout_ns);
+-
+-/* Internal: for completion callbacks that may outlive the HANDLE.  The
+- * embedder can dxmt_event_close() an event while a Metal notify block
+- * still holds it, so a block must not capture the HANDLE.  Instead it
+- * takes a reference on the shared core up front and signal+releases
+- * through that. */
+-struct dxmt_evt_core;
+-struct dxmt_evt_core *dxmt_evt_core_retain(void *handle);
+-void dxmt_evt_core_signal_release(struct dxmt_evt_core *core);
+-
+-#ifdef __cplusplus
+-}
+-#endif
+-
+-#endif /* DXMT_NATIVE_EVENT_H */
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 1798bbd..66abebc 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -2766,6 +2766,12 @@ _MTLSharedEvent_setWin32EventAtValue(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
++/* The block holds the bare NT handle and pins nothing. */
++static NTSTATUS
++_MTLSharedEvent_cancelWin32Events(void *obj) {
++  return STATUS_SUCCESS;
++}
++
+ static NTSTATUS
+ _SharedEventListener_start(void *obj) {
+   struct unixcall_generic_obj_noret *params = obj;
+@@ -2809,24 +2815,126 @@ _SharedEventListener_destroy(void *obj) {
+ 
+ #else
+ 
+-#include "dxmt_native_event.h"
++#include <directx-native/dxn_event.h>
++#include <pthread.h>
++
++/* Native: the HANDLE is a directx-native event (dxn_event.h) created by the
++ * embedder and handed to ID3D11Fence::SetEventOnCompletion.  The embedder may
++ * close the HANDLE before the GPU reaches the value (its waiter only holds
++ * the exported fd), so the block must not capture the HANDLE — pin the event
++ * with a duplicate now and signal+close through that.
++ *
++ * Metal never retracts a notification, and a pending one retains its
++ * MTLSharedEvent, so a value nothing will reach would keep the pin (and its
++ * fds) for good.  The pin therefore lives in a record the MTLSharedEvent
++ * lists (an associated set) as well as the block: whichever of the block and
++ * MTLSharedEvent_cancelWin32Events takes it first signals and/or closes it. */
++@interface DXMTNativePendingWin32Event : NSObject {
++@public
++  _Atomic(void *) pinned;
++  uint64_t value;
++}
++@end
++
++@implementation DXMTNativePendingWin32Event
++- (void)dealloc {
++  void *pinned_event = atomic_exchange(&pinned, NULL);
++  if (pinned_event)
++    dxn_event_close(pinned_event);
++  [super dealloc];
++}
++@end
++
++static pthread_mutex_t pending_win32_events_lock = PTHREAD_MUTEX_INITIALIZER;
++static char pending_win32_events_key;
+ 
+-/* Native: the HANDLE is a dxmt_native_event (see dxmt_native_event.h) created
+- * by the embedder and handed to ID3D11Fence::SetEventOnCompletion.  The
+- * embedder may close the HANDLE before the GPU reaches the value (its waiter
+- * only holds the exported fd), so the block must not capture the HANDLE —
+- * take a reference on the shared core now and signal+release through it. */
+ static NTSTATUS
+ _MTLSharedEvent_setWin32EventAtValue(void *obj) {
+   struct unixcall_mtlsharedevent_setevent *params = obj;
+-  struct dxmt_evt_core *core = dxmt_evt_core_retain((void *)params->event_handle);
+-  if (!core)
++  id<MTLSharedEvent> shared_event = (id<MTLSharedEvent>)params->shared_event;
++  void *pinned = dxn_event_duplicate((void *)params->event_handle);
++  if (!pinned)
+     return STATUS_SUCCESS;
+-  [(id<MTLSharedEvent>)params->shared_event
+-      notifyListener:(MTLSharedEventListener *)params->shared_event_listener
+-             atValue:params->value
++  DXMTNativePendingWin32Event *pending = [[DXMTNativePendingWin32Event alloc] init];
++  atomic_store(&pending->pinned, pinned);
++  pending->value = params->value;
++
++  pthread_mutex_lock(&pending_win32_events_lock);
++  NSMutableSet *set = objc_getAssociatedObject(shared_event, &pending_win32_events_key);
++  if (!set) {
++    set = [[NSMutableSet alloc] init];
++    objc_setAssociatedObject(shared_event, &pending_win32_events_key, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    [set release];
++  }
++  [set addObject:pending];
++  pthread_mutex_unlock(&pending_win32_events_lock);
++
++  [shared_event notifyListener:(MTLSharedEventListener *)params->shared_event_listener
++                       atValue:params->value
++                         block:^(id<MTLSharedEvent> _e, uint64_t _v) {
++                           void *pinned_event = atomic_exchange(&pending->pinned, NULL);
++                           if (pinned_event) {
++                             dxn_event_signal(pinned_event);
++                             dxn_event_close(pinned_event);
++                           }
++                           pthread_mutex_lock(&pending_win32_events_lock);
++                           [set removeObject:pending];
++                           pthread_mutex_unlock(&pending_win32_events_lock);
++                         }];
++  [pending release];
++  return STATUS_SUCCESS;
++}
++
++static void
++cancel_pending_win32_events(id<MTLSharedEvent> shared_event) {
++  pthread_mutex_lock(&pending_win32_events_lock);
++  NSMutableSet *set = objc_getAssociatedObject(shared_event, &pending_win32_events_key);
++  NSSet *pending = set ? [set copy] : nil;
++  [set removeAllObjects];
++  pthread_mutex_unlock(&pending_win32_events_lock);
++  if (!pending)
++    return;
++  uint64_t reached = shared_event.signaledValue;
++  bool dropped = false;
++  for (DXMTNativePendingWin32Event *record in pending) {
++    void *pinned_event = atomic_exchange(&record->pinned, NULL);
++    if (!pinned_event)
++      continue;
++    if (reached >= record->value)
++      dxn_event_signal(pinned_event);
++    else
++      dropped = true;
++    dxn_event_close(pinned_event);
++  }
++  [pending release];
++  /* Metal lets a pending notification (and the MTLSharedEvent it retains) go
++   * only by running it.  Nothing raises the event once its owner is gone, so
++   * raising it here costs nobody anything and frees both; the blocks find
++   * their pins taken. */
++  if (dropped)
++    shared_event.signaledValue = UINT64_MAX;
++}
++
++static NTSTATUS
++_MTLSharedEvent_cancelWin32Events(void *obj) {
++  struct unixcall_mtlsharedevent_cancelevents *params = obj;
++  id<MTLSharedEvent> shared_event = (id<MTLSharedEvent>)params->shared_event;
++  if (!params->after_event) {
++    cancel_pending_win32_events(shared_event);
++    return STATUS_SUCCESS;
++  }
++  static MTLSharedEventListener *listener;
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    listener = [[MTLSharedEventListener alloc] init];
++  });
++  [shared_event retain];
++  [(id<MTLSharedEvent>)params->after_event
++      notifyListener:listener
++             atValue:params->after_value
+                block:^(id<MTLSharedEvent> _e, uint64_t _v) {
+-                 dxmt_evt_core_signal_release(core);
++                 cancel_pending_win32_events(shared_event);
++                 [shared_event release];
+                }];
+   return STATUS_SUCCESS;
+ }
+@@ -3587,6 +3695,7 @@ const void *__wine_unix_call_funcs[] = {
+     &_MTLDevice_newLibraryWithSource,
+     &_MTLTexture_getBytes,
+     &_MTLDevice_newBufferMapped,
++    &_MTLSharedEvent_cancelWin32Events,
+ };
+ 
+ #ifndef DXMT_NATIVE
+@@ -3738,5 +3847,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
+     &_MTLDevice_newLibraryWithSource,
+     &_MTLTexture_getBytes,
+     &_MTLDevice_newBufferMapped,
++    &_MTLSharedEvent_cancelWin32Events,
+ };
+ #endif
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index 6c6c496..194abe5 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1953,6 +1953,13 @@ WINEMETAL_API void MTLSharedEvent_setWin32EventAtValue(
+     obj_handle_t event, obj_handle_t shared_event_listener, void *nt_event_handle, uint64_t at_value
+ );
+ 
++/* Ends the events MTLSharedEvent_setWin32EventAtValue registered on event and
++ * the GPU has not reached, once after_event reaches after_value (at once when
++ * after_event is NULL): one whose value event has reached by then is set, the
++ * others are dropped unsignalled.  For the owner of event going away. */
++WINEMETAL_API void
++MTLSharedEvent_cancelWin32Events(obj_handle_t event, obj_handle_t after_event, uint64_t after_value);
++
+ WINEMETAL_API obj_handle_t MTLDevice_newFence(obj_handle_t device);
+ 
+ WINEMETAL_API obj_handle_t MTLDevice_newEvent(obj_handle_t device);
+diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
+index 8980985..1e9e370 100644
+--- a/src/winemetal/winemetal_thunks.c
++++ b/src/winemetal/winemetal_thunks.c
+@@ -1341,3 +1341,12 @@ MTLDevice_newBufferMapped(obj_handle_t device, struct WMTBufferInfo *info) {
+   UNIX_CALL(146, &params);
+   return params.ret;
+ }
++
++WINEMETAL_API void
++MTLSharedEvent_cancelWin32Events(obj_handle_t event, obj_handle_t after_event, uint64_t after_value) {
++  struct unixcall_mtlsharedevent_cancelevents params;
++  params.shared_event = event;
++  params.after_event = after_event;
++  params.after_value = after_value;
++  UNIX_CALL(139, &params);
++}
+diff --git a/src/winemetal/winemetal_thunks.h b/src/winemetal/winemetal_thunks.h
+index 37645c9..1413cdc 100644
+--- a/src/winemetal/winemetal_thunks.h
++++ b/src/winemetal/winemetal_thunks.h
+@@ -289,6 +289,12 @@ struct unixcall_mtlsharedevent_setevent {
+   uint64_t value;
+ };
+ 
++struct unixcall_mtlsharedevent_cancelevents {
++  obj_handle_t shared_event;
++  obj_handle_t after_event;
++  uint64_t after_value;
++};
++
+ struct unixcall_mtlsharedevent_createmachport {
+   obj_handle_t event;
+   uint32_t ret_mach_port;
+diff --git a/subprojects/directx-native.wrap b/subprojects/directx-native.wrap
+new file mode 100644
+index 0000000..ab390f6
+--- /dev/null
++++ b/subprojects/directx-native.wrap
+@@ -0,0 +1,7 @@
++[wrap-git]
++url = https://github.com/osy/directx-native.git
++revision = 7258be1c56cdbf1e55c56b1bc4a866169c8ca0da
++depth = 1
++
++[provide]
++dependency_names = directx-native, directx-native-headers
+diff --git a/tests/native/d3d11_test.cpp b/tests/native/d3d11_test.cpp
+index c9f59c1..d78e0ee 100644
+--- a/tests/native/d3d11_test.cpp
++++ b/tests/native/d3d11_test.cpp
+@@ -34,6 +34,7 @@ extern "C" {
+ void *dxmt_event_create(int manual_reset, int initial_state);
+ void dxmt_event_close(void *);
+ int dxmt_event_wait(void *, uint64_t timeout_ns);
++int dxmt_event_dup_fd(void *);
+ int32_t dxmt_d3d11_buffer_bind_external_fd(void *, int fd, uint64_t backing_length, uint32_t cookie);
+ int dxmt_d3d11_buffer_external_cookie(void *, void *mapped_ptr, uint32_t *out_cookie);
+ }
+@@ -1101,6 +1102,65 @@ test_fence_event(Ctx &c) {
+   dxmt_event_close(event);
+ }
+ 
++static int
++count_open_fds() {
++  int n = 0;
++  for (int fd = 0, max = getdtablesize(); fd < max; fd++)
++    if (fcntl(fd, F_GETFD) != -1)
++      n++;
++  return n;
++}
++
++/* An embedder's waits on values a fence never reaches (each event polled
++ * through a dup_fd and closed when the wait is abandoned) hold their events
++ * only while the fence lives: releasing it gives their fds back.  A value the
++ * GPU work queued before the release reaches still sets its event. */
++static void
++test_fence_event_release(Ctx &c) {
++  const char *T = "fence_event_release";
++  Com<ID3D11Device5> dev5;
++  if (FAILED(c.device->QueryInterface(__uuidof(ID3D11Device5), (void **)&dev5))) {
++    emit("[INFO] %s: ID3D11Device5 unsupported, skipping", T);
++    return;
++  }
++  Com<ID3D11DeviceContext4> ctx4;
++  CHECK_HR(T, c.ctx->QueryInterface(__uuidof(ID3D11DeviceContext4), (void **)&ctx4));
++  const int N = 32;
++  const int before = count_open_fds();
++  ID3D11Fence *fence = nullptr;
++  CHECK_HR(T, dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void **)&fence));
++  int registered = 0;
++  for (int i = 0; i < N; i++) {
++    void *event = dxmt_event_create(0, 0);
++    if (!event)
++      break;
++    if (SUCCEEDED(fence->SetEventOnCompletion(1ull << 40, (HANDLE)event)))
++      registered++;
++    int fd = dxmt_event_dup_fd(event);
++    if (fd >= 0)
++      close(fd);
++    dxmt_event_close(event);
++  }
++  CHECK(T, registered == N, emit("[INFO]   registered = %d", registered));
++  void *reached = dxmt_event_create(0, 0);
++  CHECK(T, reached != nullptr, fence->Release(); return);
++  CHECK_HR(T, fence->SetEventOnCompletion(1, (HANDLE)reached));
++  CHECK_HR(T, ctx4->Signal(fence, 1));
++  const int held = count_open_fds();
++  fence->Release();
++  int wait = dxmt_event_wait(reached, 5ull * 1000 * 1000 * 1000);
++  CHECK(T, wait == 0 /* DXN_WAIT_SIGNALED */, emit("[INFO]   wait = %d", wait));
++  dxmt_event_close(reached);
++  int after = count_open_fds();
++  for (int i = 0; i < 2000 && after > before; i++) {
++    usleep(1000);
++    after = count_open_fds();
++  }
++  emit("[INFO] %s: open fds before %d, with %d waits pending %d, after the release %d", T, before, N, held, after);
++  CHECK(T, held - before >= N);
++  CHECK(T, after <= before);
++}
++
+ static void
+ test_srgb(Ctx &c) {
+   const char *T = "srgb_write";
+@@ -1573,6 +1633,7 @@ main(int argc, char **argv) {
+   test_compute(c);
+   test_query_event(c);
+   test_fence_event(c);
++  test_fence_event_release(c);
+   test_srgb(c);
+   test_bc1_texture(c);
+ 

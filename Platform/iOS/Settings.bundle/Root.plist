@@ -267,6 +267,20 @@
 			<key>Type</key>
 			<string>PSToggleSwitchSpecifier</string>
 			<key>Title</key>
+			<string>Tessellation (Experimental, May Crash the iPad)</string>
+			<key>Key</key>
+			<string>DXMTTessellation</string>
+			<key>DefaultValue</key>
+			<false/>
+			<key>ExcludeTargets</key>
+			<array>
+				<string>iOS-Remote</string>
+			</array>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSToggleSwitchSpecifier</string>
+			<key>Title</key>
 			<string>Neptune Rings on Performance Cores (Experimental)</string>
 			<key>Key</key>
 			<string>NPTRingInteractive</string>

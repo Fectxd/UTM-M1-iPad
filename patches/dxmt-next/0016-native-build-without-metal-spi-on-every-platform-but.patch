@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Tue, 1 Sep 2026 23:34:04 -0700
+Subject: [PATCH] native: build without Metal SPI on every platform but macOS
+
+Remove the private API imports _MTLSetShaderCachePath and
+_MTLGetShaderCachePath from dxmt-native.framework on iOS.  That call
+exists for Wine, where every game is the same host process and would
+otherwise share one Metal PSO cache; the iOS sandbox already scopes the
+cache per app, so nothing is lost by dropping it there.
+
+DXMT_NO_PRIVATE_API was written for exactly this but was never defined by
+the build and had rotted: the cache.c fallback defined the thunk under the
+public name, colliding with the winemetal.h prototype, and the blend-state
+branch kept a `continue` from when it lived inside the render-target loop.
+Both fixed, and the define now applies to every Apple subsystem other than
+macOS.  Logic ops go with it, which also removes the private
+setLogicOperation* selectors on MTLRenderPipelineDescriptor.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+(cherry picked from commit 78e1a99564fff481b2b3460fd3b8639000b0316f)
+---
+ meson.build                      | 6 ++++++
+ src/d3d11/d3d11_state_object.cpp | 2 ++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/meson.build b/meson.build
+index dbf7ea1..f2794f8 100644
+--- a/meson.build
++++ b/meson.build
+@@ -231,6 +231,12 @@ else
+   # single image that would be several definitions of one symbol, so the
+   # modules drop theirs and dxmt-native defines the only one.
+   add_project_arguments('-DDXMT_NATIVE=1', language : ['c', 'cpp'])
++  # Only macOS tolerates Metal SPI (the shader-cache path, logic ops).  The
++  # App Store rejects any image importing it, so the other platforms build
++  # without.
++  if apple_subsystem != 'macos'
++    add_project_arguments('-DDXMT_NO_PRIVATE_API=1', language : ['c', 'cpp'])
++  endif
+ endif
+ 
+ native_compiler_arch = cpu_family == 'aarch64' ? 'arm64' : 'x86_64'
+diff --git a/src/d3d11/d3d11_state_object.cpp b/src/d3d11/d3d11_state_object.cpp
+index f0a61f7..c0801b4 100644
+--- a/src/d3d11/d3d11_state_object.cpp
++++ b/src/d3d11/d3d11_state_object.cpp
+@@ -345,6 +345,8 @@ public:
+     */
+     if (!desc_.IndependentBlendEnable && desc_.RenderTarget[0].LogicOpEnable) {
+ #ifdef DXMT_NO_PRIVATE_API
++      // Unreachable in practice: OutputMergerLogicOp is reported unsupported,
++      // so the runtime rejects such blend states before they get here.
+       ERR("OutputMerger LogicOp is not supported");
+ #else
+       info->logic_operation_enabled = true;

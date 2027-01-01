@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Thu, 17 Dec 2026 00:45:08 -0800
+Subject: [PATCH] d3d11: make a buffer view shader-writable only in a format
+ Metal writes
+
+A buffer's views are texture buffers, one per view format, and each was
+made with shader-write usage whenever the buffer is GPU-writable (any
+DEFAULT buffer).  Metal reads BGRA8Unorm as a texture buffer but cannot
+write it as one, and its API validation aborts on such a texture buffer
+made writable ("texture buffer with pixel format (MTLPixelFormatBGRA8Unorm)
+cannot be written to from a shader"), so a B8G8R8A8_UNORM buffer SRV
+aborted the process the first time a shader used it.
+
+A view's writability now follows its format: BufferViewDescriptor says
+whether a shader may write it, and D3D11Buffer sets that where Metal
+writes the format as a texture buffer.  A typed buffer UAV is refused for
+any other format, so a view of one is only ever read, and the views a
+buffer shares by format stay consistent.
+
+The native D3D11 tests read a typed B8G8R8A8_UNORM buffer SRV of a
+DEFAULT SRV|UAV buffer in a compute shader (cs_typed) and check the
+texels arrive in RGBA order; with MTL_DEBUG_LAYER=1 the suite aborted
+there before and passes now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 0df22f61837f39c701f025aac1eb9783ec95a963)
+---
+ src/d3d11/d3d11_buffer.cpp  |  16 ++++++++--
+ src/dxmt/dxmt_buffer.cpp    |   3 +-
+ src/dxmt/dxmt_buffer.hpp    |   4 +++
+ tests/native/cs_typed.cso   | Bin 0 -> 708 bytes
+ tests/native/d3d11_test.cpp |  60 ++++++++++++++++++++++++++++++++++
+ tests/native/shaders.hlsl   |  10 ++++++
+ tests/native/shaders_dxbc.h |  62 ++++++++++++++++++++++++++++++++++++
+ 7 files changed, 152 insertions(+), 3 deletions(-)
+ create mode 100644 tests/native/cs_typed.cso
+
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index 5aec350..39efb1e 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -50,6 +50,18 @@ private:
+   std::mutex external_mutex_;
+   std::unordered_map<void *, uint32_t> external_cookies_;
+ 
++  /* The view of `format` this buffer's views share: writable where Metal
++   * writes the format as a texture buffer.  A UAV is refused for any other
++   * format, so a view of one is only ever read. */
++  BufferViewKey
++  CreateView(WMTPixelFormat format) {
++    const bool shader_write = any_bit_set(
++        m_parent->GetMTLPixelFormatCapability(format) &
++        (FormatCapability::TextureBufferWrite | FormatCapability::TextureBufferReadWrite)
++    );
++    return buffer_->createView({.format = format, .shader_write = shader_write});
++  }
++
+   using SRVBase = TResourceViewBase<tag_shader_resource_view<D3D11Buffer>>;
+ 
+   class TBufferSRV : public SRVBase {
+@@ -238,7 +250,7 @@ public:
+       return S_FALSE;
+     }
+ 
+-    auto viewId = buffer_->createView({.format = view_format});
++    auto viewId = CreateView(view_format);
+ 
+     auto srv = ref(new TBufferSRV(
+         &finalDesc, this, m_parent,
+@@ -327,7 +339,7 @@ public:
+       return S_FALSE;
+     }
+ 
+-    auto viewId = buffer_->createView({.format = view_format});
++    auto viewId = CreateView(view_format);
+ 
+     auto srv = ref(new UAVWithCounter(
+         &finalDesc, this, m_parent,
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 11e3138..205d9be 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -133,6 +133,7 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
+   std::unique_lock<dxmt::mutex> lock(mutex_);
+   for (unsigned version = allocation->version_; version < version_; version++) {
+     auto format = viewDescriptors_[version].format;
++    auto shader_write = viewDescriptors_[version].shader_write;
+     auto texel_size = MTLGetTexelSize(format);
+     assert(texel_size);
+     assert(!(allocation->suballocation_size_ & (texel_size - 1)));
+@@ -148,7 +149,7 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
+     info.pixel_format = format;
+     info.options = allocation->info_.options;
+     auto usage = WMTTextureUsageShaderRead;
+-    if (!allocation->flags().test(BufferAllocationFlag::GpuReadonly) &&
++    if (shader_write && !allocation->flags().test(BufferAllocationFlag::GpuReadonly) &&
+        ( allocation->flags().test(BufferAllocationFlag::GpuManaged) ||  allocation->flags().test(BufferAllocationFlag::GpuPrivate))) {
+       usage |= WMTTextureUsageShaderWrite;
+       if (format == WMTPixelFormatR32Uint || format == WMTPixelFormatR32Sint ||
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index cb6baa2..0d3f127 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -70,6 +70,10 @@ struct BufferViewKey {
+ 
+ struct BufferViewDescriptor {
+   WMTPixelFormat format;
++  /* Whether a shader may write through the view where the buffer is
++   * GPU-writable.  Metal refuses a writable texture buffer of a format it
++   * only reads that way (BGRA8Unorm), so it follows from the format. */
++  bool shader_write = true;
+ };
+ 
+ class Buffer;
+diff --git a/tests/native/cs_typed.cso b/tests/native/cs_typed.cso
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec514eebb8b42026775dd24de7c1a139dda2bf8c
+GIT binary patch
+literal 708
+zcmbu6&q@MO6voeF${-dM2oeQDxUfahfXj$-X4J_3;3&8g(-94I2A!ZFqGd~=7DCW2
+z2;B4lL7N_;W$jw~0`(ndE`hb{;Lq=z@7{YZ_l#ajY0>b*;ALg+W^p;TbatG1mWb$e
+ziYN$80tdzw=z|3Oyl$kE$nm2AfJK{tf~Ll11mty9WiJL4kN|NI0UQ^A&+#4H=L-QD
+z=QGf25c1*mIl#d=Q|*=AbH}Qco1LHBK6Pn09P(M-^901X0P;7$!5-iJ$pu2(Ei`Vl
+zthUv0sot_HZW6r$VA|XK$NvYs{bsdm_w2f>B=W0DHfQD(vr(y8T}89oPP2tX-B?#?
+z*UTKqeh=2eiQ3E>r9S*4Oor!mB9l~-ak=BYq*x@nC)Drr<1Xx$@tg&`r~&17-(h_l
+z$~m)!ai;JIwPKV;{zO99pT6{ZJ`%|zzh4->#D@{-S#Ny{ZOp<>;T9gxk$Z9o^{U^s
+O@P$t97yf^gdwv7H(NE?8
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/native/d3d11_test.cpp b/tests/native/d3d11_test.cpp
+index 751eb7b..f99de12 100644
+--- a/tests/native/d3d11_test.cpp
++++ b/tests/native/d3d11_test.cpp
+@@ -1098,6 +1098,65 @@ test_compute(Ctx &c) {
+   CHECK(T, sum == N * (N - 1) / 2, emit("[INFO]   counter = %u expected %u", sum, N * (N - 1) / 2));
+ }
+ 
++/* A typed buffer SRV of B8G8R8A8_UNORM on a DEFAULT buffer the GPU may
++ * write, read by a compute shader.  Metal reads BGRA8Unorm as a texture
++ * buffer but cannot write it as one, and refuses a texture buffer of it
++ * made with shader-write usage; the view is made read-only.  The shader
++ * reads each texel's channels in RGBA order. */
++static void
++test_typed_buffer_srv_bgra8(Ctx &c) {
++  const char *T = "typed_buffer_srv_bgra8";
++  const UINT N = 64;
++  std::vector<uint32_t> texels(N);
++  for (UINT i = 0; i < N; i++) /* bytes B, G, R, A */
++    texels[i] = i | ((255u - i) << 8) | (0x80u << 16) | (0xffu << 24);
++
++  D3D11_BUFFER_DESC bd = {};
++  bd.ByteWidth = N * 4;
++  bd.Usage = D3D11_USAGE_DEFAULT;
++  bd.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
++  D3D11_SUBRESOURCE_DATA init = {texels.data(), 0, 0};
++  Com<ID3D11Buffer> inbuf;
++  CHECK_HR(T, c.device->CreateBuffer(&bd, &init, &inbuf));
++  D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
++  sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++  sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
++  sd.Buffer.NumElements = N;
++  Com<ID3D11ShaderResourceView> srv;
++  CHECK_HR(T, c.device->CreateShaderResourceView(inbuf, &sd, &srv));
++
++  bd.ByteWidth = N * 16;
++  bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
++  bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
++  bd.StructureByteStride = 16;
++  Com<ID3D11Buffer> outbuf;
++  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &outbuf));
++  Com<ID3D11UnorderedAccessView> uav;
++  CHECK_HR(T, c.device->CreateUnorderedAccessView(outbuf, nullptr, &uav));
++
++  Com<ID3D11ComputeShader> cs;
++  CHECK_HR(T, c.device->CreateComputeShader(dxbc_cs_typed, sizeof(dxbc_cs_typed), nullptr, &cs));
++  c.ctx->CSSetShader(cs, nullptr, 0);
++  c.ctx->CSSetShaderResources(0, 1, &srv);
++  c.ctx->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
++  c.ctx->Dispatch(N / 64, 1, 1);
++  c.ctx->ClearState();
++
++  auto rb = readback_buffer(c, outbuf);
++  CHECK(T, rb.size() == N * 16, return);
++  const float *out = (const float *)rb.data();
++  bool ok = true;
++  for (UINT i = 0; i < N && ok; i++) {
++    const float want[4] = {0x80 / 255.0f, (255u - i) / 255.0f, i / 255.0f, 1.0f};
++    for (unsigned k = 0; k < 4; k++)
++      ok = ok && std::fabs(out[i * 4 + k] - want[k]) < 1e-6f;
++    if (!ok)
++      emit("[INFO]   texel %u = (%f, %f, %f, %f)", i, out[i * 4], out[i * 4 + 1], out[i * 4 + 2],
++           out[i * 4 + 3]);
++  }
++  CHECK(T, ok);
++}
++
+ static void
+ test_query_event(Ctx &c) {
+   const char *T = "query_event";
+@@ -2159,6 +2218,7 @@ main(int argc, char **argv) {
+   test_blend_additive(c);
+   test_msaa_resolve(c);
+   test_compute(c);
++  test_typed_buffer_srv_bgra8(c);
+   test_query_event(c);
+   test_fence_event(c);
+   test_fence_event_release(c);
+diff --git a/tests/native/shaders.hlsl b/tests/native/shaders.hlsl
+index 9707303..a752fd8 100644
+--- a/tests/native/shaders.hlsl
++++ b/tests/native/shaders.hlsl
+@@ -82,3 +82,13 @@ float4 ps_compat(VSOut input) : SV_Target {
+   int mx = i1 > i2 ? i1 : i2;                // ternary max -> llvm.smax
+   return float4(n + 0.5, (rot & 255u) / 255.0, mx / 255.0, 1.0);
+ }
++
++// cs_typed: a typed buffer SRV read in a compute shader, which Metal binds
++// as a texture buffer of the view's format.
++Buffer<float4> cs_typed_in : register(t0);
++RWStructuredBuffer<float4> cs_typed_out : register(u0);
++
++[numthreads(64, 1, 1)]
++void cs_typed(uint3 dtid : SV_DispatchThreadID) {
++  cs_typed_out[dtid.x] = cs_typed_in[dtid.x];
++}
+diff --git a/tests/native/shaders_dxbc.h b/tests/native/shaders_dxbc.h
+index 0cd6ef5..aec5f51 100644
+--- a/tests/native/shaders_dxbc.h
++++ b/tests/native/shaders_dxbc.h
+@@ -544,3 +544,65 @@ unsigned char dxbc_ps_compat[] = {
+   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+ };
+ unsigned int dxbc_ps_compat_len = 944;
++unsigned char dxbc_cs_typed[] = {
++  0x44, 0x58, 0x42, 0x43, 0x15, 0x0a, 0xa5, 0x98, 0xbf, 0x22, 0x4b, 0x93,
++  0x1a, 0x1d, 0x18, 0x1c, 0x78, 0x62, 0x47, 0xbc, 0x01, 0x00, 0x00, 0x00,
++  0xc4, 0x02, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00,
++  0x70, 0x01, 0x00, 0x00, 0x80, 0x01, 0x00, 0x00, 0x90, 0x01, 0x00, 0x00,
++  0x28, 0x02, 0x00, 0x00, 0x52, 0x44, 0x45, 0x46, 0x34, 0x01, 0x00, 0x00,
++  0x01, 0x00, 0x00, 0x00, 0x98, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
++  0x3c, 0x00, 0x00, 0x00, 0x00, 0x05, 0x53, 0x43, 0x00, 0x01, 0x00, 0x00,
++  0x0c, 0x01, 0x00, 0x00, 0x52, 0x44, 0x31, 0x31, 0x3c, 0x00, 0x00, 0x00,
++  0x18, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00,
++  0x24, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x7c, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
++  0x01, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
++  0x01, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x88, 0x00, 0x00, 0x00,
++  0x06, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++  0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++  0x01, 0x00, 0x00, 0x00, 0x63, 0x73, 0x5f, 0x74, 0x79, 0x70, 0x65, 0x64,
++  0x5f, 0x69, 0x6e, 0x00, 0x63, 0x73, 0x5f, 0x74, 0x79, 0x70, 0x65, 0x64,
++  0x5f, 0x6f, 0x75, 0x74, 0x00, 0xab, 0xab, 0xab, 0x88, 0x00, 0x00, 0x00,
++  0x01, 0x00, 0x00, 0x00, 0xb0, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0xd8, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
++  0xe8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
++  0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
++  0x24, 0x45, 0x6c, 0x65, 0x6d, 0x65, 0x6e, 0x74, 0x00, 0x66, 0x6c, 0x6f,
++  0x61, 0x74, 0x34, 0x00, 0x01, 0x00, 0x03, 0x00, 0x01, 0x00, 0x04, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0xe1, 0x00, 0x00, 0x00, 0x4d, 0x69, 0x63, 0x72, 0x6f, 0x73, 0x6f, 0x66,
++  0x74, 0x20, 0x28, 0x52, 0x29, 0x20, 0x48, 0x4c, 0x53, 0x4c, 0x20, 0x53,
++  0x68, 0x61, 0x64, 0x65, 0x72, 0x20, 0x43, 0x6f, 0x6d, 0x70, 0x69, 0x6c,
++  0x65, 0x72, 0x20, 0x31, 0x30, 0x2e, 0x31, 0x00, 0x49, 0x53, 0x47, 0x4e,
++  0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
++  0x4f, 0x53, 0x47, 0x4e, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x08, 0x00, 0x00, 0x00, 0x53, 0x48, 0x45, 0x58, 0x90, 0x00, 0x00, 0x00,
++  0x50, 0x00, 0x05, 0x00, 0x24, 0x00, 0x00, 0x00, 0x6a, 0x08, 0x00, 0x01,
++  0x58, 0x08, 0x00, 0x04, 0x00, 0x70, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x55, 0x55, 0x00, 0x00, 0x9e, 0x00, 0x00, 0x04, 0x00, 0xe0, 0x11, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x5f, 0x00, 0x00, 0x02,
++  0x12, 0x00, 0x02, 0x00, 0x68, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00,
++  0x9b, 0x00, 0x00, 0x04, 0x40, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++  0x01, 0x00, 0x00, 0x00, 0x2d, 0x00, 0x00, 0x88, 0x42, 0x00, 0x00, 0x80,
++  0x43, 0x55, 0x15, 0x00, 0xf2, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x06, 0x00, 0x02, 0x00, 0x46, 0x7e, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0xa8, 0x00, 0x00, 0x08, 0xf2, 0xe0, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x0a, 0x00, 0x02, 0x00, 0x01, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x46, 0x0e, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x00, 0x01,
++  0x53, 0x54, 0x41, 0x54, 0x94, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
++  0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00
++};
++unsigned int dxbc_cs_typed_len = 708;

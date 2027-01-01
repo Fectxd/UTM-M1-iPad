@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Sun, 13 Dec 2026 14:11:55 -0800
+Subject: [PATCH] native: export d3d11_fence_signal
+
+directx-native has an optional d3d11_fence_signal for embedders which
+put GPU work behind a fence of their own: D3D11 has no CPU signal of a
+fence, and a Signal queued on a context comes after a Wait that context
+holds.
+
+An MTLD3D11Fence is an MTLSharedEvent, which the context's Wait and
+Signal encode; dxmt_d3d11_fence_signal sets its value from the CPU when
+that is higher than the event's, so a fence never goes down.  Each
+MTLD3D11Fence has a lock its raises take across the read and the set, as
+directx-native's contract asks of a back end.  The event comes from
+newSharedEvent, which keeps the higher of two sets whichever lands last
+(a set to 10 and then 5 reads 10; an event made with
+newSharedEventWithOptions: and option bit 0, as D3DMetal makes its
+fences', does go down), so a GPU Signal landing between the read and the
+set is kept either way.
+
+Metal ends a command buffer which waits for an event longer than 5 s
+with a GPU timeout error and the work is lost, though the queue goes on;
+an embedder has to raise well within that.
+
+The native D3D11 test fence_cpu_signal holds a clear and copy behind a
+Wait, releases them with the export and reads them back, and checks that
+a raise never lowers the fence, that a raise ahead of the Wait lets it
+through and that NULL is E_INVALIDARG.  Four threads then raise one
+fence with interleaved values: none reads it below its own raise, and it
+ends at the highest.
+
+subprojects/directx-native.wrap pins 5f17578, which carries dc8970f
+"embedder: add an optional d3d11_fence_signal".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b1b945dbcd2d73d5dfd6840be20981c91c47b725)
+---
+ src/d3d11/d3d11_fence.hpp           |   2 +
+ src/dxmt-native/dxmt_native.cpp     |  17 +++++
+ src/dxmt-native/dxmt_native.exports |   1 +
+ src/dxmt-native/dxmt_native.h       |   6 ++
+ subprojects/directx-native.wrap     |   2 +-
+ tests/native/d3d11_test.cpp         | 110 ++++++++++++++++++++++++++++
+ 6 files changed, 137 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d11/d3d11_fence.hpp b/src/d3d11/d3d11_fence.hpp
+index 92c5e0f..10e81eb 100644
+--- a/src/d3d11/d3d11_fence.hpp
++++ b/src/d3d11/d3d11_fence.hpp
+@@ -13,6 +13,8 @@ struct MTLD3D11Fence : public ID3D11Fence {
+    * `event` is queued past it. */
+   WMT::Reference<WMT::SharedEvent> queue_event;
+   std::atomic<uint64_t> queue_value_after_signals = 0;
++  /* Serializes the CPU raises of the event (dxmt_d3d11_fence_signal). */
++  dxmt::mutex signal_mutex;
+ };
+ 
+ HRESULT
+diff --git a/src/dxmt-native/dxmt_native.cpp b/src/dxmt-native/dxmt_native.cpp
+index 6cf5624..2825e48 100644
+--- a/src/dxmt-native/dxmt_native.cpp
++++ b/src/dxmt-native/dxmt_native.cpp
+@@ -14,6 +14,7 @@
+ #include "dxmt_native.h"
+ #include "../d3d11/d3d11_resource.hpp"
+ #include "../d3d11/d3d11_interfaces.hpp"
++#include "../d3d11/d3d11_fence.hpp"
+ 
+ #include <directx-native/dxn_log.h>
+ 
+@@ -111,3 +112,19 @@ dxmt_d3d11_context_blt(
+   ext->Release();
+   return (int32_t)hr;
+ }
++
++extern "C" int32_t
++dxmt_d3d11_fence_signal(void *d3d11_fence, uint64_t value) {
++  if (!d3d11_fence)
++    return (int32_t)E_INVALIDARG;
++  /* Every ID3D11Fence of this library is an MTLD3D11Fence over the
++   * MTLSharedEvent which its Wait and Signal encode; the embedder passes
++   * only fences of this library.  The read and the set are one step for
++   * every other raise of the fence; the event itself (newSharedEvent) never
++   * goes down, so a GPU Signal landing between them is kept. */
++  auto fence = static_cast<dxmt::MTLD3D11Fence *>(static_cast<ID3D11Fence *>(d3d11_fence));
++  std::lock_guard<dxmt::mutex> lock(fence->signal_mutex);
++  if (value > fence->event.signaledValue())
++    fence->event.signalValue(value);
++  return (int32_t)S_OK;
++}
+diff --git a/src/dxmt-native/dxmt_native.exports b/src/dxmt-native/dxmt_native.exports
+index a5996bd..83bba1c 100644
+--- a/src/dxmt-native/dxmt_native.exports
++++ b/src/dxmt-native/dxmt_native.exports
+@@ -31,3 +31,4 @@ _dxmt_native_abi_version
+ _dxmt_d3d11_buffer_bind_external_fd
+ _dxmt_d3d11_buffer_external_cookie
+ _dxmt_d3d11_context_blt
++_dxmt_d3d11_fence_signal
+diff --git a/src/dxmt-native/dxmt_native.h b/src/dxmt-native/dxmt_native.h
+index e2f5c77..7e5b552 100644
+--- a/src/dxmt-native/dxmt_native.h
++++ b/src/dxmt-native/dxmt_native.h
+@@ -65,6 +65,12 @@ int32_t dxmt_d3d11_context_blt(void *d3d11_context, void *dst_resource, uint32_t
+                                const dxn_rect *dst_rect, void *src_resource, uint32_t src_subresource,
+                                const dxn_rect *src_rect, uint32_t filter, uint32_t rotation);
+ 
++/* DXN_SYM_D3D11_FENCE_SIGNAL (directx-native/dxn_embedder.h): raise a D3D11
++ * fence to `value` from the CPU, never lowering it, so that GPU work an
++ * ID3D11DeviceContext4::Wait holds for the value goes on.  Returns an
++ * HRESULT. */
++int32_t dxmt_d3d11_fence_signal(void *d3d11_fence, uint64_t value);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/subprojects/directx-native.wrap b/subprojects/directx-native.wrap
+index 91e2190..9774cbe 100644
+--- a/subprojects/directx-native.wrap
++++ b/subprojects/directx-native.wrap
+@@ -1,6 +1,6 @@
+ [wrap-git]
+ url = https://github.com/osy/directx-native.git
+-revision = 6ba07663d846517c59b14cb6cd3c01dfc7c9868f
++revision = 5f17578dafb97d107abcc81d4e439bcc27d3ae88
+ depth = 1
+ 
+ [provide]
+diff --git a/tests/native/d3d11_test.cpp b/tests/native/d3d11_test.cpp
+index f56a6a0..751eb7b 100644
+--- a/tests/native/d3d11_test.cpp
++++ b/tests/native/d3d11_test.cpp
+@@ -16,6 +16,7 @@
+ #include <windows.h>
+ #include <d3d11_4.h>
+ 
++#include <atomic>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstdarg>
+@@ -25,6 +26,7 @@
+ #include <fcntl.h>
+ #include <sys/file.h>
+ #include <string>
++#include <thread>
+ #include <unistd.h>
+ #include <vector>
+ 
+@@ -44,6 +46,7 @@ int dxmt_event_wait(void *, uint64_t timeout_ns);
+ int dxmt_event_dup_fd(void *);
+ int32_t dxmt_d3d11_buffer_bind_external_fd(void *, int fd, uint64_t backing_length, uint32_t cookie);
+ int dxmt_d3d11_buffer_external_cookie(void *, void *mapped_ptr, uint32_t *out_cookie);
++int32_t dxmt_d3d11_fence_signal(void *d3d11_fence, uint64_t value);
+ }
+ #include <sys/mman.h>
+ 
+@@ -1254,6 +1257,112 @@ test_fence_event_release(Ctx &c) {
+   CHECK(T, after <= before);
+ }
+ 
++/* A context Wait on a fence nothing on the GPU signals holds the work behind
++ * it; dxmt_d3d11_fence_signal raises the fence from the CPU and lets it go,
++ * and never lowers it. */
++static uint32_t
++fence_hold_pixel(Ctx &c, ID3D11Texture2D *staging) {
++  D3D11_MAPPED_SUBRESOURCE m;
++  if (FAILED(c.ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m)))
++    return 0xdeadbeef;
++  const uint32_t px = ((const uint32_t *)m.pData)[0];
++  c.ctx->Unmap(staging, 0);
++  return px;
++}
++
++static bool
++fence_reached(ID3D11Fence *f, uint64_t v, unsigned ms) {
++  for (unsigned i = 0; i < ms; i++) {
++    if (f->GetCompletedValue() >= v)
++      return true;
++    usleep(1000);
++  }
++  return f->GetCompletedValue() >= v;
++}
++
++static void
++test_fence_cpu_signal(Ctx &c) {
++  const char *T = "fence_cpu_signal";
++  Com<ID3D11Device5> dev5;
++  if (FAILED(c.device->QueryInterface(__uuidof(ID3D11Device5), (void **)&dev5))) {
++    emit("[INFO] %s: ID3D11Device5 unsupported, skipping", T);
++    return;
++  }
++  Com<ID3D11DeviceContext4> ctx4;
++  CHECK_HR(T, c.ctx->QueryInterface(__uuidof(ID3D11DeviceContext4), (void **)&ctx4));
++  Com<ID3D11Fence> order, done;
++  CHECK_HR(T, dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void **)&order));
++  CHECK_HR(T, dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void **)&done));
++
++  D3D11_TEXTURE2D_DESC td = {};
++  td.Width = td.Height = 4;
++  td.MipLevels = td.ArraySize = 1;
++  td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++  td.SampleDesc.Count = 1;
++  td.Usage = D3D11_USAGE_DEFAULT;
++  td.BindFlags = D3D11_BIND_RENDER_TARGET;
++  Com<ID3D11Texture2D> rt, staging;
++  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &rt));
++  td.Usage = D3D11_USAGE_STAGING;
++  td.BindFlags = 0;
++  td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
++  CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &staging));
++  Com<ID3D11RenderTargetView> rtv;
++  CHECK_HR(T, c.device->CreateRenderTargetView(rt.p, nullptr, &rtv));
++
++  const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1};
++  c.ctx->ClearRenderTargetView(rtv.p, red);
++  c.ctx->CopyResource(staging.p, rt.p);
++  CHECK(T, fence_hold_pixel(c, staging.p) == 0xff0000ffu);
++
++  /* Held: nothing raises the fence for 300 ms. */
++  CHECK_HR(T, ctx4->Wait(order.p, 1));
++  c.ctx->ClearRenderTargetView(rtv.p, green);
++  c.ctx->CopyResource(staging.p, rt.p);
++  CHECK_HR(T, ctx4->Signal(done.p, 1));
++  c.ctx->Flush();
++  CHECK(T, !fence_reached(done.p, 1, 300));
++  CHECK(T, order->GetCompletedValue() == 0);
++
++  /* Released by the CPU raise, in order. */
++  CHECK(T, dxmt_d3d11_fence_signal(order.p, 1) == S_OK);
++  CHECK(T, fence_reached(done.p, 1, 5000));
++  CHECK(T, order->GetCompletedValue() == 1);
++  CHECK(T, fence_hold_pixel(c, staging.p) == 0xff00ff00u);
++
++  /* Never lowered; a value already reached changes nothing. */
++  CHECK(T, dxmt_d3d11_fence_signal(order.p, 5) == S_OK);
++  CHECK(T, dxmt_d3d11_fence_signal(order.p, 3) == S_OK);
++  CHECK(T, order->GetCompletedValue() == 5);
++
++  /* A raise ahead of the Wait lets it through at once. */
++  CHECK_HR(T, ctx4->Wait(order.p, 5));
++  CHECK_HR(T, ctx4->Signal(done.p, 2));
++  c.ctx->Flush();
++  CHECK(T, fence_reached(done.p, 2, 5000));
++
++  CHECK(T, dxmt_d3d11_fence_signal(nullptr, 1) == E_INVALIDARG);
++
++  /* Raises from several threads at once leave the fence at the highest,
++   * and none sees it below its own right after. */
++  Com<ID3D11Fence> race;
++  CHECK_HR(T, dev5->CreateFence(0, D3D11_FENCE_FLAG_NONE, __uuidof(ID3D11Fence), (void **)&race));
++  std::atomic<bool> below{false};
++  std::vector<std::thread> threads;
++  for (unsigned t = 0; t < 4; t++)
++    threads.emplace_back([&, t] {
++      for (uint64_t i = 1; i <= 20000; i++) {
++        const uint64_t v = i * 4 + (3 - t);
++        if (dxmt_d3d11_fence_signal(race.p, v) != S_OK || race->GetCompletedValue() < v)
++          below = true;
++      }
++    });
++  for (auto &th : threads)
++    th.join();
++  CHECK(T, !below);
++  CHECK(T, race->GetCompletedValue() == 20000 * 4 + 3);
++}
++
+ static void
+ test_srgb(Ctx &c) {
+   const char *T = "srgb_write";
+@@ -2053,6 +2162,7 @@ main(int argc, char **argv) {
+   test_query_event(c);
+   test_fence_event(c);
+   test_fence_event_release(c);
++  test_fence_cpu_signal(c);
+   test_srgb(c);
+   test_context_blt(c);
+   test_bc1_texture(c);

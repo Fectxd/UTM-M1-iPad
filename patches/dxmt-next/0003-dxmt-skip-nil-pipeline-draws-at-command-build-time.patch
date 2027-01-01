@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Fri, 17 Jul 2026 10:16:19 -0700
+Subject: [PATCH] dxmt: skip nil-pipeline draws at command-build time
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A pipeline whose Metal compile failed leaves no PipelineState, and dxmt
+already skips the SetPSO for it — but a draw encoded onto an encoder
+with no pipeline bound segfaults inside the Metal driver.
+
+Track validity where the command stream is built: RenderEncoderData
+carries pipeline_invalid, set when a finalize yields no PipelineState
+and cleared when one binds a valid pipeline; encodeRenderCommand
+diverts draw commands to unlinked scratch storage while it is set.
+Internal SetPSO emissions (e.g. the intrapass tile barrier) must not
+clear it — they bind their own PSO and recover last_pso, which is nil
+or stale exactly while the app pipeline is invalid.
+
+Paths outside the d3d11 command stream get explicit checks: the d3d12
+PreDraw drops draws with no pipeline bound, and the internal
+depth-stencil blit, GS/TS argument-marshal, and presenter draws skip
+when their startup-created PSO is nil.  The winemetal encoder keeps
+only a nil-SetPSO-handle guard.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+(cherry picked from commit c719d4c35aff08e8ea1a7699f259ddf48bee48ef)
+---
+ src/d3d11/d3d11_context_impl.cpp    | 15 ++++++++++---
+ src/d3d12/d3d12_command_list.cpp    |  6 +++++
+ src/dxmt/dxmt_command.cpp           |  4 ++++
+ src/dxmt/dxmt_command.hpp           |  4 ++++
+ src/dxmt/dxmt_context.hpp           | 35 +++++++++++++++++++++++++++++
+ src/dxmt/dxmt_presenter.cpp         | 15 ++++++++-----
+ src/winemetal/unix/winemetal_unix.c |  2 ++
+ 7 files changed, 72 insertions(+), 9 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index d2ef5d4..c731b97 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -4731,11 +4731,14 @@ public:
+       pso->GetPipeline(&GraphicsPipeline); // may block
+       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
+       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
+-      if (!GraphicsPipeline.PipelineState)
++      if (!GraphicsPipeline.PipelineState) {
++        render_encoder->pipeline_invalid = true;
+         return;
++      }
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+       cmd.type = WMTRenderCommandSetPSO;
+       cmd.pso = GraphicsPipeline.PipelineState;
++      render_encoder->pipeline_invalid = false;
+       render_encoder->last_pso = GraphicsPipeline.PipelineState;
+     });
+ 
+@@ -4777,11 +4780,14 @@ public:
+       render_encoder->use_geometry = 1;
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+       pso->GetPipeline(&GraphicsPipeline); // may block
+-      if (!GraphicsPipeline.PipelineState)
++      if (!GraphicsPipeline.PipelineState) {
++        render_encoder->pipeline_invalid = true;
+         return;
++      }
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+       cmd.type = WMTRenderCommandSetPSO;
+       cmd.pso = GraphicsPipeline.PipelineState;
++      render_encoder->pipeline_invalid = false;
+       render_encoder->last_pso = GraphicsPipeline.PipelineState;
+     });
+ 
+@@ -4833,11 +4839,14 @@ public:
+     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
+       pso->GetPipeline(&GraphicsPipeline); // may block
+-      if (!GraphicsPipeline.PipelineState)
++      if (!GraphicsPipeline.PipelineState) {
++        enc.currentRenderEncoder()->pipeline_invalid = true;
+         return;
++      }
+       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+       cmd.type = WMTRenderCommandSetPSO;
+       cmd.pso = GraphicsPipeline.PipelineState;
++      enc.currentRenderEncoder()->pipeline_invalid = false;
+       enc.currentRenderEncoder()->last_pso = GraphicsPipeline.PipelineState;
+     });
+ 
+diff --git a/src/d3d12/d3d12_command_list.cpp b/src/d3d12/d3d12_command_list.cpp
+index 5d32bf5..96a1bbb 100644
+--- a/src/d3d12/d3d12_command_list.cpp
++++ b/src/d3d12/d3d12_command_list.cpp
+@@ -421,6 +421,12 @@ public:
+ 
+   DrawCallStatus
+   PreDraw(bool SkipResourceBinding = false) {
++    /* No pipeline bound (never set, or SetPipelineState(NULL)): D3D12
++     * leaves the draw undefined; drop it rather than encode a draw with
++     * no render pipeline state, which segfaults inside the Metal
++     * driver. */
++    if (!pso_graphics_)
++      return DrawCallStatus::Invalid;
+     if (list_current_encoder_type_ != EncoderType::Render) {
+ 
+       auto render = StartCommandListPass<RenderEncoderData>();
+diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
+index 6498ae1..8307bea 100644
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
+@@ -167,6 +167,10 @@ DepthStencilBlitContext::copyFromBuffer(
+     const Rc<Buffer> &src, uint64_t src_offset, uint64_t src_length, uint32_t bytes_per_row, uint32_t bytes_per_image,
+     const Rc<Texture> &depth_stencil, uint32_t level, uint32_t slice, bool from_d24s8
+ ) {
++  /* PSO creation failed at startup; drop the blit (like the clear
++   * path) instead of encoding a draw with no pipeline state. */
++  if (!(from_d24s8 ? pso_copy_d24s8_ : pso_copy_d32s8_))
++    return;
+ 
+   TextureViewDescriptor view_desc;
+   switch (depth_stencil->textureType()) {
+diff --git a/src/dxmt/dxmt_command.hpp b/src/dxmt/dxmt_command.hpp
+index c9697ae..67d1ff4 100644
+--- a/src/dxmt/dxmt_command.hpp
++++ b/src/dxmt/dxmt_command.hpp
+@@ -156,6 +156,8 @@ public:
+ 
+   void
+   MarshalGSDispatchArguments(WMT::RenderCommandEncoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
++    if (!gs_draw_arguments_marshal)
++      return; /* PSO creation failed at startup; never draw without one */
+     encoder.setRenderPipelineState(gs_draw_arguments_marshal);
+     encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
+     encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
+@@ -164,6 +166,8 @@ public:
+ 
+   void
+   MarshalTSDispatchArguments(WMT::RenderCommandEncoder encoder, WMT::Buffer commands, uint32_t commands_offset) {
++    if (!ts_draw_arguments_marshal)
++      return; /* PSO creation failed at startup; never draw without one */
+     encoder.setRenderPipelineState(ts_draw_arguments_marshal);
+     encoder.setVertexBuffer(commands, commands_offset, kCustomBufferArgumentIndex0);
+     encoder.drawPrimitives(WMTPrimitiveTypePoint, 0, 1);
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index eabe872..2614570 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -210,6 +210,14 @@ struct RenderEncoderData : EncoderData {
+   bool use_emulated_so = 0;
+   TileBarrierPSOKey tile_barrier_pso_key = {};
+   WMT::RenderPipelineState last_pso = {};
++  /* Set when a pipeline finalize yielded no PipelineState (Metal
++   * rejected the PSO); draw commands are diverted to scratch until a
++   * later finalize binds a valid pipeline and clears this.  Internal
++   * SetPSO emissions (e.g. the intrapass tile barrier) must NOT clear
++   * it: they bind their own PSO and recover last_pso, which is nil or
++   * stale while the app pipeline is invalid.  Encoding a draw with no
++   * pipeline bound segfaults inside the Metal driver. */
++  bool pipeline_invalid = 0;
+ };
+ 
+ struct ComputeEncoderData : EncoderData {
+@@ -596,11 +604,38 @@ public:
+     };
+   }
+ 
++  template <typename cmd_struct>
++  static constexpr bool is_render_draw_command =
++      std::disjunction_v<
++          std::is_same<cmd_struct, wmtcmd_render_draw>,
++          std::is_same<cmd_struct, wmtcmd_render_draw_indexed>,
++          std::is_same<cmd_struct, wmtcmd_render_draw_indirect>,
++          std::is_same<cmd_struct, wmtcmd_render_draw_indexed_indirect>,
++          std::is_same<cmd_struct, wmtcmd_render_draw_meshthreadgroups>,
++          std::is_same<cmd_struct, wmtcmd_render_draw_meshthreadgroups_indirect>,
++          std::is_same<cmd_struct, wmtcmd_render_dxmt_geometry_draw>,
++          std::is_same<cmd_struct, wmtcmd_render_dxmt_geometry_draw_indexed>,
++          std::is_same<cmd_struct, wmtcmd_render_dxmt_geometry_draw_indirect>,
++          std::is_same<cmd_struct, wmtcmd_render_dxmt_geometry_draw_indexed_indirect>,
++          std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw>,
++          std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw_indexed>,
++          std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw_indirect>,
++          std::is_same<cmd_struct, wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect>>;
++
+   template <typename cmd_struct>
+   cmd_struct &
+   encodeRenderCommand() {
+     assert(encoder_current->type == EncoderType::Render);
+     auto encoder = static_cast<RenderEncoderData *>(encoder_current);
++    if constexpr (is_render_draw_command<cmd_struct>) {
++      if (encoder->pipeline_invalid) {
++        /* Divert to scratch: allocated but never linked into the
++         * command list, so the caller can fill it in harmlessly. */
++        auto scratch = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
++        scratch->next.set(nullptr);
++        return *scratch;
++      }
++    }
+     auto storage = (cmd_struct *)allocate_cpu_heap(sizeof(cmd_struct), 16);
+     encoder->cmd_tail->next.set(storage);
+     encoder->cmd_tail = (wmtcmd_base *)storage;
+diff --git a/src/dxmt/dxmt_presenter.cpp b/src/dxmt/dxmt_presenter.cpp
+index e5aec04..86c9d72 100644
+--- a/src/dxmt/dxmt_presenter.cpp
++++ b/src/dxmt/dxmt_presenter.cpp
+@@ -172,13 +172,16 @@ Presenter::encodeCommands(
+   double height = layer_props_.drawable_height;
+ 
+   encoder.setFragmentBytes(&metadata, sizeof(metadata), 0);
+-  if (backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height) {
+-    encoder.setRenderPipelineState(present_blit_);
+-  } else {
+-    encoder.setRenderPipelineState(present_scale_);
++  auto &present_pso = backbuffer.width() == (uint64_t)width && backbuffer.height() == (uint64_t)height
++                          ? present_blit_
++                          : present_scale_;
++  /* PSO creation failed at startup; skip the quad (black frame) instead
++   * of encoding a draw with no pipeline state. */
++  if (present_pso != nullptr) {
++    encoder.setRenderPipelineState(present_pso);
++    encoder.setViewport({0, 0, width, height, 0, 1});
++    encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+   }
+-  encoder.setViewport({0, 0, width, height, 0, 1});
+-  encoder.drawPrimitives(WMTPrimitiveTypeTriangle, 0, 3);
+   update_fences(encoder);
+   encoder.endEncoding();
+ 
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index b5c473f..6c7b626 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1001,6 +1001,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
+     }
+     case WMTRenderCommandSetPSO: {
+       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
++      if (!body->pso)
++        break; /* never bind a nil pipeline state */
+       [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+       break;
+     }

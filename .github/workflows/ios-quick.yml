@@ -13,6 +13,10 @@ on:
         description: 'Debug build: also apply patches/debug (diagnostic logs, see patches/debug/README.md)'
         type: boolean
         default: false
+      dxmt_next:
+        description: 'DXMT from 3Shain/dxmt main + UTM iOS port (patches/dxmt-next) instead of utmapp/dxmt + patches/dxmt'
+        type: boolean
+        default: false
 concurrency:
   group: ios-quick-${{ github.ref }}
   cancel-in-progress: true
@@ -28,7 +32,9 @@ jobs:
     env:
       # patches/debug: build_dependencies.sh applies the diagnostics when set
       UTM_DEBUG_PATCHES: ${{ inputs.debug && '1' || '' }}
-      IPA_SUFFIX: ${{ inputs.debug && '-debug' || '' }}
+      # patches/dxmt-next on 3Shain/dxmt (DXMT_NEXT_* in patches/sources)
+      DXMT_NEXT: ${{ inputs.dxmt_next && '1' || '' }}
+      IPA_SUFFIX: ${{ inputs.dxmt_next && '-next' || '' }}${{ inputs.debug && '-debug' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -64,7 +70,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: dxmt-native.framework
-          key: dxmt-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/dxmt-*.patch') }}
+          key: dxmt-ios-arm64${{ inputs.dxmt_next && '-next' || '' }}${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'patches/dxmt-next/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/dxmt-*.patch') }}
       - name: Use cached DXMT
         if: steps.dxmt-cache.outputs.cache-hit == 'true'
         run: |
@@ -92,7 +98,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: dxmt-native.framework
-          key: dxmt-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/dxmt-*.patch') }}
+          key: dxmt-ios-arm64${{ inputs.dxmt_next && '-next' || '' }}${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/dxmt/*.patch', 'patches/dxmt-next/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/dxmt-*.patch') }}
       - name: Upload DXMT build log
         if: always()
         uses: actions/upload-artifact@v4

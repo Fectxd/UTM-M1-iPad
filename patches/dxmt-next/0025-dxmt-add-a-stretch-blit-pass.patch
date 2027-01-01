@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Mon, 30 Nov 2026 17:02:17 -0800
+Subject: [PATCH] dxmt: add a stretch blit pass
+
+A blit encoder copies texels: it does not scale, filter, convert
+between formats or turn the picture.  A presenter needs all four of a
+back buffer on its way to a primary.
+
+StretchBlitContext draws one view onto a rectangle of another in a
+render pass of its own, beside the clear and depth-stencil helpers.
+The destination rectangle is the viewport and the scissor.  The
+fragment shader takes the quad's uv through a 2x2 matrix and an offset
+onto the source rectangle, which carries the scale and the quarter
+turns in one constant, and samples with a point or a linear sampler; a
+variant for a multisampled source averages the samples of the nearest
+texel.  Conversion is the destination view's pixel format.  Pipeline
+states are kept by destination format and by whether the source is
+multisampled.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+(cherry picked from commit b605df06d43b5f3a6e2265b6b4cdf518ffc20315)
+---
+ src/dxmt/dxmt_command.cpp   | 110 ++++++++++++++++++++++++++++++++++++
+ src/dxmt/dxmt_command.hpp   |  26 +++++++++
+ src/dxmt/dxmt_command.metal |  45 +++++++++++++++
+ src/dxmt/dxmt_context.cpp   |   1 +
+ src/dxmt/dxmt_context.hpp   |   1 +
+ 5 files changed, 183 insertions(+)
+
+diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
+index 8307bea..5d84efc 100644
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
+@@ -104,6 +104,116 @@ EmulatedCommandContext::setComputeBytes(const void *buf, uint64_t length, uint8_
+   cmd.index = index;
+ }
+ 
++StretchBlitContext::StretchBlitContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx) :
++    ctx_(ctx),
++    device_(device) {
++  auto library = lib.getLibrary();
++  vs_quad_ = library.newFunction("vs_present_quad");
++  fs_blit_ = library.newFunction("fs_stretch_blit");
++  fs_blit_ms_ = library.newFunction("fs_stretch_blit_ms");
++
++  WMTDepthStencilInfo ds_info;
++  ds_info.front_stencil.enabled = false;
++  ds_info.back_stencil.enabled = false;
++  ds_info.depth_compare_function = WMTCompareFunctionAlways;
++  ds_info.depth_write_enabled = false;
++  depth_readonly_state_ = device.newDepthStencilState(ds_info);
++}
++
++void
++StretchBlitContext::blit(
++    const Rc<Texture> &src, TextureViewKey src_view, const Rc<Texture> &dst, TextureViewKey dst_view, uint32_t dst_x,
++    uint32_t dst_y, uint32_t dst_width, uint32_t dst_height, const std::array<float, 4> &uv_matrix,
++    const std::array<float, 2> &uv_offset, bool linear
++) {
++  WMT::Reference<WMT::Error> err;
++
++  const auto format = dst->pixelFormat(dst_view);
++  const bool src_ms = src->sampleCount() > 1;
++  const uint64_t key = (uint64_t)format << 1 | (src_ms ? 1 : 0);
++
++  if (!pso_cache_.contains(key)) {
++    WMTRenderPipelineInfo pipeline_info;
++    WMT::InitializeRenderPipelineInfo(pipeline_info);
++    pipeline_info.raster_sample_count = 1;
++    pipeline_info.vertex_function = vs_quad_;
++    pipeline_info.fragment_function = src_ms ? fs_blit_ms_ : fs_blit_;
++    pipeline_info.colors[0].pixel_format = format;
++    pipeline_info.rasterization_enabled = true;
++    pipeline_info.input_primitive_topology = WMTPrimitiveTopologyClassTriangle;
++    auto pso = device_.newRenderPipelineState(pipeline_info, err);
++    if (pso == nullptr) {
++      ERR("Failed to create StretchBlit PSO of format ", format, ": ", err.description().getUTF8String());
++    }
++    pso_cache_.emplace(key, std::move(pso));
++  }
++
++  WMT::RenderPipelineState pso = pso_cache_.at(key);
++  if (!pso)
++    return;
++
++  auto &pass_info = *ctx_.startRenderPass(0, 0, 1, 0);
++
++  auto &color = pass_info.colors[0];
++  color.attachment = ctx_.access<PipelineStage::Pixel>(dst, dst_view, ResourceAccess::Write);
++  color.depth_plane = 0;
++  color.load_action = WMTLoadActionLoad;
++  color.store_action = WMTStoreActionStore;
++
++  pass_info.render_target_width = dst->width(dst_view);
++  pass_info.render_target_height = dst->height(dst_view);
++  pass_info.render_target_array_length = 0;
++  pass_info.default_raster_sample_count = 1;
++
++  auto &setpso = ctx_.encodeRenderCommand<wmtcmd_render_setpso>();
++  setpso.type = WMTRenderCommandSetPSO;
++  setpso.pso = pso;
++
++  auto &setvp = ctx_.encodeRenderCommand<wmtcmd_render_setviewport>();
++  setvp.type = WMTRenderCommandSetViewport;
++  setvp.viewport = {(double)dst_x, (double)dst_y, (double)dst_width, (double)dst_height, 0.0, 1.0};
++
++  auto &setscr = ctx_.encodeRenderCommand<wmtcmd_render_setscissorrect>();
++  setscr.type = WMTRenderCommandSetScissorRect;
++  setscr.scissor_rect = {dst_x, dst_y, dst_width, dst_height};
++
++  auto &setdsso = ctx_.encodeRenderCommand<wmtcmd_render_setdsso>();
++  setdsso.type = WMTRenderCommandSetDSSO;
++  setdsso.dsso = depth_readonly_state_.handle;
++  setdsso.stencil_ref = 0;
++
++  auto &settex = ctx_.encodeRenderCommand<wmtcmd_render_settexture>();
++  settex.type = WMTRenderCommandSetFragmentTexture;
++  settex.texture = ctx_.access<PipelineStage::Pixel>(src, src_view, ResourceAccess::Read).texture;
++  settex.index = 0;
++
++  struct {
++    float uv_matrix[4];
++    float uv_offset[2];
++    uint32_t linear;
++    uint32_t reserved;
++  } data = {
++      {uv_matrix[0], uv_matrix[1], uv_matrix[2], uv_matrix[3]}, {uv_offset[0], uv_offset[1]}, linear ? 1u : 0u, 0u
++  };
++  auto &setdata = ctx_.encodeRenderCommand<wmtcmd_render_setbytes>();
++  setdata.type = WMTRenderCommandSetFragmentBytes;
++  void *temp = ctx_.allocate_cpu_heap(sizeof(data), 16);
++  memcpy(temp, &data, sizeof(data));
++  setdata.bytes.set(temp);
++  setdata.length = sizeof(data);
++  setdata.index = kCustomBufferArgumentIndex0;
++
++  auto &draw = ctx_.encodeRenderCommand<wmtcmd_render_draw>();
++  draw.type = WMTRenderCommandDraw;
++  draw.primitive_type = WMTPrimitiveTypeTriangle;
++  draw.vertex_start = 0;
++  draw.vertex_count = 3;
++  draw.base_instance = 0;
++  draw.instance_count = 1;
++
++  ctx_.endPass();
++}
++
+ DepthStencilBlitContext::DepthStencilBlitContext(
+     WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx
+ ) :
+diff --git a/src/dxmt/dxmt_command.hpp b/src/dxmt/dxmt_command.hpp
+index 67d1ff4..e1a524d 100644
+--- a/src/dxmt/dxmt_command.hpp
++++ b/src/dxmt/dxmt_command.hpp
+@@ -204,6 +204,32 @@ private:
+   WMT::Reference<WMT::RenderPipelineState> ts_draw_arguments_marshal;
+ };
+ 
++/* One subresource rectangle drawn onto another with a sampler: what a blit
++ * encoder cannot do (scale, filter, convert, turn).  The pass is its own;
++ * the caller has ended whatever pass was open. */
++class StretchBlitContext {
++public:
++  StretchBlitContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx);
++
++  /* uv_matrix and uv_offset take the destination rectangle's [0,1]^2 onto
++   * the source, in the source's normalized coordinates. */
++  void blit(
++      const Rc<Texture> &src, TextureViewKey src_view, const Rc<Texture> &dst, TextureViewKey dst_view,
++      uint32_t dst_x, uint32_t dst_y, uint32_t dst_width, uint32_t dst_height, const std::array<float, 4> &uv_matrix,
++      const std::array<float, 2> &uv_offset, bool linear
++  );
++
++private:
++  ArgumentEncodingContext &ctx_;
++  WMT::Device device_;
++  WMT::Reference<WMT::Function> vs_quad_;
++  WMT::Reference<WMT::Function> fs_blit_;
++  WMT::Reference<WMT::Function> fs_blit_ms_;
++  WMT::Reference<WMT::DepthStencilState> depth_readonly_state_;
++  /* By the destination's pixel format, and whether the source is multisampled. */
++  std::unordered_map<uint64_t, WMT::Reference<WMT::RenderPipelineState>> pso_cache_;
++};
++
+ class DepthStencilBlitContext {
+ 
+ public:
+diff --git a/src/dxmt/dxmt_command.metal b/src/dxmt/dxmt_command.metal
+index c52a949..85021be 100644
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -251,6 +251,51 @@ struct present_data {
+   return output;
+ }
+ 
++/* A stretch blit: the destination rectangle is the viewport, and the quad's
++ * uv goes through a 2x2 matrix and an offset onto the source rectangle, in
++ * the source's normalized coordinates.  The matrix carries the scale and
++ * the quarter turns. */
++struct DXMTStretchBlitData {
++  float4 uv_matrix; /* u' = dot(uv, xy), v' = dot(uv, zw) */
++  float2 uv_offset;
++  uint linear;
++  uint reserved;
++};
++
++constexpr sampler stretch_blit_point(coord::normalized, filter::nearest, address::clamp_to_edge);
++constexpr sampler stretch_blit_linear(coord::normalized, filter::linear, address::clamp_to_edge);
++
++float2 stretch_blit_uv(float2 uv, constant DXMTStretchBlitData& data) {
++  return float2(uv.x * data.uv_matrix.x + uv.y * data.uv_matrix.y,
++                uv.x * data.uv_matrix.z + uv.y * data.uv_matrix.w) + data.uv_offset;
++}
++
++[[fragment]] float4 fs_stretch_blit(
++    present_data input [[stage_in]],
++    texture2d<float, access::sample> source [[texture(0)]],
++    constant DXMTStretchBlitData& data [[buffer(kCustomBufferArgumentIndex0)]]
++) {
++  float2 uv = stretch_blit_uv(input.uv, data);
++  return data.linear ? source.sample(stretch_blit_linear, uv) : source.sample(stretch_blit_point, uv);
++}
++
++/* A multisampled source is resolved: the samples of the nearest texel are
++ * averaged. */
++[[fragment]] float4 fs_stretch_blit_ms(
++    present_data input [[stage_in]],
++    texture2d_ms<float, access::read> source [[texture(0)]],
++    constant DXMTStretchBlitData& data [[buffer(kCustomBufferArgumentIndex0)]]
++) {
++  float2 size = float2(source.get_width(), source.get_height());
++  float2 at = clamp(stretch_blit_uv(input.uv, data) * size, float2(0), size - float2(1));
++  const uint count = source.get_num_samples();
++  float4 output = float4(0);
++  for (uint i = 0; i < count; i++) {
++    output += source.read(uint2(at), i);
++  }
++  return output / count;
++}
++
+ constant constexpr float PQ_M1 = 0.1593017578125;
+ constant constexpr float PQ_M2 = 78.84375;
+ constant constexpr float PQ_C1 = 0.8359375;
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 0cb604e..e4f5c84 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -35,6 +35,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
+     emulated_cmd(device, lib, *this),
+     clear_rt_cmd(device, *this),
+     blit_depth_stencil_cmd(device, lib, *this),
++    stretch_blit_cmd(device, lib, *this),
+     clear_uav_cmd(device, *this),
+     mv_scale_cmd(device, lib, *this),
+     tile_barrier_cmd(device, lib, *this),
+diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
+index 2614570..135e325 100644
+--- a/src/dxmt/dxmt_context.hpp
++++ b/src/dxmt/dxmt_context.hpp
+@@ -876,6 +876,7 @@ public:
+   EmulatedCommandContext emulated_cmd;
+   ClearRTV<ArgumentEncodingContext> clear_rt_cmd;
+   DepthStencilBlitContext blit_depth_stencil_cmd;
++  StretchBlitContext stretch_blit_cmd;
+   ClearUAV<ArgumentEncodingContext> clear_uav_cmd;
+   MTLFXMVScaleContext mv_scale_cmd;
+   TileBarrierContext tile_barrier_cmd;

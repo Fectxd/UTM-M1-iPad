@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Mon, 19 Oct 2026 19:09:25 -0700
+Subject: [PATCH] native: drop the private symbols on macOS too
+
+Remove the private API imports _MTLSetShaderCachePath,
+_MTLGetShaderCachePath and _bootstrap_register2 from
+dxmt-native.framework on macOS as well.  DXMT_NO_PRIVATE_API cannot
+simply be widened to macOS: it also disables logic ops, while D3D11
+still reports feature level 11_1 on Apple7+, which requires
+OutputMergerLogicOp.  The runtime then rejects the adapter
+(DXGI_ERROR_DRIVER_INTERNAL_ERROR at every feature level).
+
+DXMT_NO_PRIVATE_SYMBOLS, defined for every native build, removes only the
+imports: the Metal shader-cache path is already scoped by the embedder's
+process, and native builds never register bootstrap names (shared
+resources go through directx-native).  Logic ops stay on macOS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b94a87f44ba9c24d405c96c50573744f627b4d1b)
+---
+ meson.build                         | 5 ++---
+ src/winemetal/unix/cache.c          | 2 +-
+ src/winemetal/unix/winemetal_unix.c | 8 +++++---
+ 3 files changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 2dba719..00f4784 100644
+--- a/meson.build
++++ b/meson.build
+@@ -231,9 +231,8 @@ else
+   # single image that would be several definitions of one symbol, so the
+   # modules drop theirs and dxmt-native defines the only one.
+   add_project_arguments('-DDXMT_NATIVE=1', language : ['c', 'cpp'])
+-  # Only macOS tolerates Metal SPI (the shader-cache path, logic ops).  The
+-  # App Store rejects any image importing it, so the other platforms build
+-  # without.
++  # App Store validation rejects any image that imports a private symbol
++  add_project_arguments('-DDXMT_NO_PRIVATE_SYMBOLS=1', language : ['c', 'cpp'])
+   if apple_subsystem != 'macos'
+     add_project_arguments('-DDXMT_NO_PRIVATE_API=1', language : ['c', 'cpp'])
+   endif
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index a26fad4..85aa539 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -228,7 +228,7 @@ _CacheWriter_set(void *obj) {
+   return 0;
+ }
+ 
+-#ifndef DXMT_NO_PRIVATE_API
++#if !defined(DXMT_NO_PRIVATE_API) && !defined(DXMT_NO_PRIVATE_SYMBOLS)
+ 
+ extern void MTLSetShaderCachePath(NSString* path);
+ extern NSString* MTLGetShaderCachePath();
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 66abebc..25df24b 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3089,15 +3089,17 @@ _MTLDevice_newSharedTexture(void *obj) {
+ }
+ 
+ /* The bootstrap server is macOS-only: <bootstrap.h> is in no other SDK, and the
+- * name namespace is unreachable from a sandboxed app anyway. */
+-#if TARGET_OS_OSX
++ * name namespace is unreachable from a sandboxed app anyway.  Registering a
++ * name takes a private symbol, so native builds can only look names up (they
++ * share through directx-native and never register). */
++#if TARGET_OS_OSX && !defined(DXMT_NO_PRIVATE_SYMBOLS)
+ /* Private API to register a mach port with the bootstrap server */
+ extern kern_return_t bootstrap_register2(mach_port_t bp, name_t service_name, mach_port_t sp, int flags);
+ #endif
+ 
+ static NTSTATUS
+ _WMTBootstrapRegister(void *obj) {
+-#if !TARGET_OS_OSX
++#if !TARGET_OS_OSX || defined(DXMT_NO_PRIVATE_SYMBOLS)
+   (void)obj;
+   return STATUS_UNSUCCESSFUL;
+ #else

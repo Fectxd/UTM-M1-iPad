@@ -1,0 +1,855 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Mon, 30 Nov 2026 17:02:17 -0800
+Subject: [PATCH] native: export d3d11_context_blt
+
+directx-native has an optional d3d11_context_blt for embedders which
+present: one subresource rectangle onto another, scaled, converted and
+turned, with none of the context's D3D11 state touched.
+
+IMTLD3D11ContextExt2::Blt is that operation on the immediate context.
+It takes 2D colour textures which are not integer, block compressed or
+depth-stencil, a single-sampled destination and a source which may be
+multisampled, two distinct subresources, and rectangles inside them.
+A TYPELESS texture is viewed as a colour format of its layout
+(R10G10B10A2_TYPELESS as R10G10B10A2_UNORM, R32_TYPELESS as R32_FLOAT
+and so on): DXMT gives such a texture the UINT pixel format of its
+layout, which a sampler cannot filter and a float colour target cannot
+take.  Anything else is E_INVALIDARG, and so are:
+
+- a deferred context, a filter other than point or linear, and a
+  rotation past ROTATE270;
+- a destination without render-target usage or a source without
+  shader-read usage: the destination becomes a colour attachment and
+  the source is sampled, which Metal allows only with that usage, and
+  DXMT gives a texture that usage only for the matching bind flags;
+- a resource of another device: both textures are encoded on this
+  context's queue, whose residency and hazard tracking only own its own
+  device's resources.  The D3D11 runtime would not let such a call
+  through, but an embedder passes pointers it does not vouch for.
+
+Blt ends the current pass, as ResolveSubresource does, and emits the
+stretch blit pass with single-subresource views of the two textures in
+those formats; a multisampled source is bound as a 2DMultisample view
+of its one slice, which is what the shader's texture2d_ms takes even
+when the texture is an array.  DXGI_MODE_ROTATION turns the picture as
+the header says: ROTATE90 a quarter turn counter-clockwise, the
+source's top left corner at the destination's bottom left.
+
+The stretch blit pass now keeps its reads inside the source rectangle:
+its samplers clamp to the texture, not to the rectangle, so a linear
+filter at the rectangle's edge took in texels from outside it.  The uv
+is clamped to the rectangle inset by half a texel.  A multisampled
+source is filtered too: point takes the average of the nearest texel's
+samples, linear weights the averages of the four texels around the
+point as a bilinear filter does, within the rectangle.
+
+dxmt_d3d11_context_blt is the export.  The native D3D11 tests cover
+placement and scale, the three turns, a converted source rectangle, the
+linear filter and its edges, a multisampled source with either filter
+and each slice of a multisampled array, typeless textures, and the
+calls the contract refuses.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+(cherry picked from commit ecbd028ed89d67853910a655d41f899477b7c815)
+---
+ src/d3d11/d3d11_context_impl.cpp    | 179 ++++++++++++++-
+ src/d3d11/d3d11_interfaces.hpp      |  21 ++
+ src/dxmt-native/dxmt_native.cpp     |  27 +++
+ src/dxmt-native/dxmt_native.exports |   1 +
+ src/dxmt-native/dxmt_native.h       |   8 +
+ src/dxmt/dxmt_command.cpp           |   9 +-
+ src/dxmt/dxmt_command.hpp           |   6 +-
+ src/dxmt/dxmt_command.metal         |  43 +++-
+ tests/native/d3d11_test.cpp         | 332 ++++++++++++++++++++++++++++
+ 9 files changed, 608 insertions(+), 18 deletions(-)
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index 8e1e908..0dde018 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -670,7 +670,8 @@ public:
+       return S_OK;
+     }
+ 
+-    if (riid == __uuidof(IMTLD3D11ContextExt) || riid == __uuidof(IMTLD3D11ContextExt1)) {
++    if (riid == __uuidof(IMTLD3D11ContextExt) || riid == __uuidof(IMTLD3D11ContextExt1) ||
++        riid == __uuidof(IMTLD3D11ContextExt2)) {
+       *ppvObject = ref(&ext_);
+       return S_OK;
+     }
+@@ -5566,7 +5567,7 @@ public:
+ };
+ 
+ template <typename ContextInternalState>
+-class MTLD3D11ContextExt : public IMTLD3D11ContextExt1 {
++class MTLD3D11ContextExt : public IMTLD3D11ContextExt2 {
+   class CachedTemporalScaler {
+   public:
+     WMTPixelFormat color_pixel_format;
+@@ -5617,6 +5618,180 @@ public:
+     return WMTPixelFormatInvalid;
+   }
+ 
++  /* The colour format a blit views a TYPELESS texture as.  DXMT gives such a
++   * texture the UINT format of its layout (R10G10B10A2_TYPELESS is
++   * RGB10A2Uint), which a sampler cannot filter and a float colour target
++   * cannot take; the typeless layouts it gives a colour format already are
++   * left as they are. */
++  static DXGI_FORMAT BltColourFormat(DXGI_FORMAT format) {
++    switch (format) {
++    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
++      return DXGI_FORMAT_R32G32B32A32_FLOAT;
++    case DXGI_FORMAT_R32G32B32_TYPELESS:
++      return DXGI_FORMAT_R32G32B32_FLOAT;
++    case DXGI_FORMAT_R32G32_TYPELESS:
++      return DXGI_FORMAT_R32G32_FLOAT;
++    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
++      return DXGI_FORMAT_R10G10B10A2_UNORM;
++    case DXGI_FORMAT_R16G16_TYPELESS:
++      return DXGI_FORMAT_R16G16_FLOAT;
++    case DXGI_FORMAT_R32_TYPELESS:
++      return DXGI_FORMAT_R32_FLOAT;
++    case DXGI_FORMAT_R8G8_TYPELESS:
++      return DXGI_FORMAT_R8G8_UNORM;
++    case DXGI_FORMAT_R16_TYPELESS:
++      return DXGI_FORMAT_R16_FLOAT;
++    case DXGI_FORMAT_R8_TYPELESS:
++      return DXGI_FORMAT_R8_UNORM;
++    default:
++      return format;
++    }
++  }
++
++  HRESULT STDMETHODCALLTYPE Blt(
++      ID3D11Resource *pDstResource, UINT DstSubresource, const RECT *pDstRect, ID3D11Resource *pSrcResource,
++      UINT SrcSubresource, const RECT *pSrcRect, MTL_BLT_FILTER Filter, DXGI_MODE_ROTATION Rotation
++  ) final {
++    if (ctx_->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
++      return E_INVALIDARG;
++    if (!pDstResource || !pSrcResource)
++      return E_INVALIDARG;
++    if (Filter != MTL_BLT_FILTER_POINT && Filter != MTL_BLT_FILTER_LINEAR)
++      return E_INVALIDARG;
++    if (Rotation > DXGI_MODE_ROTATION_ROTATE270)
++      return E_INVALIDARG;
++    if (pDstResource == pSrcResource && DstSubresource == SrcSubresource)
++      return E_INVALIDARG;
++    /* Both textures are encoded on this context's queue, whose residency
++     * and hazard tracking only own this device's resources. */
++    for (auto *resource : {pDstResource, pSrcResource}) {
++      Com<ID3D11Device> device;
++      resource->GetDevice(&device);
++      if (device.ptr() != static_cast<ID3D11Device *>(ctx_->device))
++        return E_INVALIDARG;
++    }
++
++    std::lock_guard<typename ContextInternalState::device_mutex_t> lock(ctx_->mutex);
++
++    BlitObject Dst(ctx_->device, pDstResource);
++    BlitObject Src(ctx_->device, pSrcResource);
++    if (Dst.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || Src.Dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
++      return E_INVALIDARG;
++    if (Dst.Texture2DDesc.SampleDesc.Count != 1)
++      return E_INVALIDARG;
++    if (DstSubresource >= Dst.Texture2DDesc.MipLevels * Dst.Texture2DDesc.ArraySize ||
++        SrcSubresource >= Src.Texture2DDesc.MipLevels * Src.Texture2DDesc.ArraySize)
++      return E_INVALIDARG;
++    /* What a sampler reads as a colour and a colour attachment takes.  A
++     * depth-stencil texture is none: an R32_TYPELESS or R16_TYPELESS one is
++     * a depth format underneath, which no colour view reinterprets. */
++    WMTPixelFormat dst_format = WMTPixelFormatInvalid, src_format = WMTPixelFormatInvalid;
++    for (auto [obj, format] : {std::pair{&Dst, &dst_format}, std::pair{&Src, &src_format}}) {
++      if (obj->Texture2DDesc.BindFlags & D3D11_BIND_DEPTH_STENCIL)
++        return E_INVALIDARG;
++      MTL_DXGI_FORMAT_DESC desc;
++      if (FAILED(MTLQueryDXGIFormat(
++              ctx_->device->GetMTLDevice(), BltColourFormat(obj->Texture2DDesc.Format), desc
++          )))
++        return E_INVALIDARG;
++      *format = desc.PixelFormat;
++      if (*format == WMTPixelFormatInvalid || IsIntegerFormat(*format) || IsBlockCompressionFormat(*format) ||
++          DepthStencilPlanarFlags(*format))
++        return E_INVALIDARG;
++    }
++
++    Rc<Texture> src = static_cast<D3D11ResourceCommon *>(pSrcResource)->texture();
++    Rc<Texture> dst = static_cast<D3D11ResourceCommon *>(pDstResource)->texture();
++    if (!src || !dst)
++      return E_INVALIDARG;
++    /* The destination becomes a colour attachment and the source is sampled;
++     * Metal allows neither without the matching usage, which a texture only
++     * has when it was created with the matching bind flags. */
++    if (!(dst->usage() & WMTTextureUsageRenderTarget) || !(src->usage() & WMTTextureUsageShaderRead))
++      return E_INVALIDARG;
++
++    const UINT dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels;
++    const UINT dst_slice = DstSubresource / Dst.Texture2DDesc.MipLevels;
++    const UINT src_level = SrcSubresource % Src.Texture2DDesc.MipLevels;
++    const UINT src_slice = SrcSubresource / Src.Texture2DDesc.MipLevels;
++    const LONG dst_w = std::max(1u, Dst.Texture2DDesc.Width >> dst_level);
++    const LONG dst_h = std::max(1u, Dst.Texture2DDesc.Height >> dst_level);
++    const LONG src_w = std::max(1u, Src.Texture2DDesc.Width >> src_level);
++    const LONG src_h = std::max(1u, Src.Texture2DDesc.Height >> src_level);
++    const RECT dr = pDstRect ? *pDstRect : RECT{0, 0, dst_w, dst_h};
++    const RECT sr = pSrcRect ? *pSrcRect : RECT{0, 0, src_w, src_h};
++    if (dr.left < 0 || dr.top < 0 || dr.right > dst_w || dr.bottom > dst_h || dr.left >= dr.right ||
++        dr.top >= dr.bottom)
++      return E_INVALIDARG;
++    if (sr.left < 0 || sr.top < 0 || sr.right > src_w || sr.bottom > src_h || sr.left >= sr.right ||
++        sr.top >= sr.bottom)
++      return E_INVALIDARG;
++
++    /* The destination rectangle's (x, y) in [0,1]^2, y down, onto the
++     * source rectangle's normalized (u, v). */
++    const float u0 = (float)sr.left / (float)src_w, du = (float)(sr.right - sr.left) / (float)src_w;
++    const float v0 = (float)sr.top / (float)src_h, dv = (float)(sr.bottom - sr.top) / (float)src_h;
++    const std::array<float, 4> uv_clamp = {
++        ((float)sr.left + 0.5f) / (float)src_w, ((float)sr.top + 0.5f) / (float)src_h,
++        ((float)sr.right - 0.5f) / (float)src_w, ((float)sr.bottom - 0.5f) / (float)src_h
++    };
++    std::array<float, 4> uv_matrix;
++    std::array<float, 2> uv_offset;
++    switch (Rotation) {
++    case DXGI_MODE_ROTATION_ROTATE90:
++      /* u = 1 - y, v = x */
++      uv_matrix = {0.f, -du, dv, 0.f};
++      uv_offset = {u0 + du, v0};
++      break;
++    case DXGI_MODE_ROTATION_ROTATE180:
++      /* u = 1 - x, v = 1 - y */
++      uv_matrix = {-du, 0.f, 0.f, -dv};
++      uv_offset = {u0 + du, v0 + dv};
++      break;
++    case DXGI_MODE_ROTATION_ROTATE270:
++      /* u = y, v = 1 - x */
++      uv_matrix = {0.f, du, -dv, 0.f};
++      uv_offset = {u0, v0 + dv};
++      break;
++    default:
++      uv_matrix = {du, 0.f, 0.f, dv};
++      uv_offset = {u0, v0};
++      break;
++    }
++
++    ctx_->InvalidateCurrentPass();
++    ctx_->EmitOP([src = std::move(src), dst = std::move(dst), src_format, dst_format, src_level, src_slice, dst_level, dst_slice,
++                  src_ms = Src.Texture2DDesc.SampleDesc.Count > 1, dst_x = (uint32_t)dr.left,
++                  dst_y = (uint32_t)dr.top, dst_width = (uint32_t)(dr.right - dr.left),
++                  dst_height = (uint32_t)(dr.bottom - dr.top), uv_matrix, uv_offset, uv_clamp,
++                  linear = Filter == MTL_BLT_FILTER_LINEAR](ArgumentEncodingContext &enc) mutable {
++      TextureViewDescriptor src_desc;
++      src_desc.format = src_format;
++      /* One slice of the source, whatever its array size: the shader
++       * takes a texture2d_ms, which only a 2DMultisample view binds. */
++      src_desc.type = src_ms ? WMTTextureType2DMultisample : WMTTextureType2D;
++      src_desc.arraySize = 1;
++      src_desc.firstArraySlice = src_slice;
++      src_desc.miplevelCount = 1;
++      src_desc.firstMiplevel = src_level;
++
++      TextureViewDescriptor dst_desc;
++      dst_desc.format = dst_format;
++      dst_desc.type = WMTTextureType2D;
++      dst_desc.arraySize = 1;
++      dst_desc.firstArraySlice = dst_slice;
++      dst_desc.miplevelCount = 1;
++      dst_desc.firstMiplevel = dst_level;
++
++      auto src_view = src->createView(src_desc);
++      auto dst_view = dst->createView(dst_desc);
++      enc.stretch_blit_cmd.blit(
++          src, src_view, dst, dst_view, dst_x, dst_y, dst_width, dst_height, uv_matrix, uv_offset, uv_clamp, linear
++      );
++    });
++    return S_OK;
++  }
++
+   void STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) final {
+     std::lock_guard<typename ContextInternalState::device_mutex_t> lock(ctx_->mutex);
+     Rc<Texture> input, output, depth, motion_vector, exposure;
+diff --git a/src/d3d11/d3d11_interfaces.hpp b/src/d3d11/d3d11_interfaces.hpp
+index ff4bb2b..e2a549c 100644
+--- a/src/d3d11/d3d11_interfaces.hpp
++++ b/src/d3d11/d3d11_interfaces.hpp
+@@ -39,6 +39,27 @@ DEFINE_COM_INTERFACE("19a8e35a-38be-418f-94e3-9f7323936870", IMTLD3D11ContextExt
+   ) = 0;
+ };
+ 
++/* Filter of IMTLD3D11ContextExt2::Blt. */
++typedef enum MTL_BLT_FILTER {
++  MTL_BLT_FILTER_POINT = 0,
++  MTL_BLT_FILTER_LINEAR = 1,
++} MTL_BLT_FILTER;
++
++DEFINE_COM_INTERFACE("d3923e86-e07e-4404-aa79-2bff6ea4ca2c", IMTLD3D11ContextExt2) : public IMTLD3D11ContextExt1 {
++  /* One subresource rectangle onto another, scaled, converted and turned,
++   * with none of the context's D3D11 state touched.  The immediate context
++   * only; 2D colour textures which are not integer or block compressed; a
++   * single-sampled destination, a multisampled source is resolved.  A NULL
++   * rectangle is the whole subresource.  Rotation is a DXGI_MODE_ROTATION:
++   * ROTATE90 turns the picture a quarter turn counter-clockwise (the
++   * source's top left corner at the destination's bottom left), ROTATE270
++   * a quarter turn clockwise. */
++  virtual HRESULT STDMETHODCALLTYPE Blt(
++      ID3D11Resource *pDstResource, UINT DstSubresource, const RECT *pDstRect, ID3D11Resource *pSrcResource,
++      UINT SrcSubresource, const RECT *pSrcRect, MTL_BLT_FILTER Filter, DXGI_MODE_ROTATION Rotation
++  ) = 0;
++};
++
+ DEFINE_COM_INTERFACE("efc77ae6-2179-4c0a-b844-7661ca0dcde7", IMTLD3D11DeviceExt)
+     : public IUnknown {
+   virtual void STDMETHODCALLTYPE SetShaderExtensionSlot(UINT Slot) = 0;
+diff --git a/src/dxmt-native/dxmt_native.cpp b/src/dxmt-native/dxmt_native.cpp
+index 7f802ab..6cf5624 100644
+--- a/src/dxmt-native/dxmt_native.cpp
++++ b/src/dxmt-native/dxmt_native.cpp
+@@ -13,6 +13,7 @@
+ #include "log/log.hpp"
+ #include "dxmt_native.h"
+ #include "../d3d11/d3d11_resource.hpp"
++#include "../d3d11/d3d11_interfaces.hpp"
+ 
+ #include <directx-native/dxn_log.h>
+ 
+@@ -84,3 +85,29 @@ dxmt_d3d11_buffer_external_cookie(void *d3d11_buffer, const void *mapped_ptr, ui
+              ? 0
+              : -1;
+ }
++
++extern "C" int32_t
++dxmt_d3d11_context_blt(
++    void *d3d11_context, void *dst_resource, uint32_t dst_subresource, const dxn_rect *dst_rect, void *src_resource,
++    uint32_t src_subresource, const dxn_rect *src_rect, uint32_t filter, uint32_t rotation
++) {
++  if (!d3d11_context || !dst_resource || !src_resource)
++    return (int32_t)E_INVALIDARG;
++  IMTLD3D11ContextExt2 *ext = nullptr;
++  if (FAILED(static_cast<ID3D11DeviceContext *>(d3d11_context)
++                 ->QueryInterface(__uuidof(IMTLD3D11ContextExt2), reinterpret_cast<void **>(&ext))) ||
++      !ext)
++    return (int32_t)E_INVALIDARG; /* not a context of this library: outside the contract */
++  RECT dr, sr;
++  if (dst_rect)
++    dr = RECT{dst_rect->left, dst_rect->top, dst_rect->right, dst_rect->bottom};
++  if (src_rect)
++    sr = RECT{src_rect->left, src_rect->top, src_rect->right, src_rect->bottom};
++  const HRESULT hr = ext->Blt(
++      static_cast<ID3D11Resource *>(dst_resource), dst_subresource, dst_rect ? &dr : nullptr,
++      static_cast<ID3D11Resource *>(src_resource), src_subresource, src_rect ? &sr : nullptr,
++      static_cast<MTL_BLT_FILTER>(filter), static_cast<DXGI_MODE_ROTATION>(rotation)
++  );
++  ext->Release();
++  return (int32_t)hr;
++}
+diff --git a/src/dxmt-native/dxmt_native.exports b/src/dxmt-native/dxmt_native.exports
+index 904cf71..a5996bd 100644
+--- a/src/dxmt-native/dxmt_native.exports
++++ b/src/dxmt-native/dxmt_native.exports
+@@ -30,3 +30,4 @@ _dxmt_event_wait
+ _dxmt_native_abi_version
+ _dxmt_d3d11_buffer_bind_external_fd
+ _dxmt_d3d11_buffer_external_cookie
++_dxmt_d3d11_context_blt
+diff --git a/src/dxmt-native/dxmt_native.h b/src/dxmt-native/dxmt_native.h
+index 4c036a7..e2f5c77 100644
+--- a/src/dxmt-native/dxmt_native.h
++++ b/src/dxmt-native/dxmt_native.h
+@@ -57,6 +57,14 @@ int32_t dxmt_d3d11_buffer_bind_external_fd(void *d3d11_buffer, int fd, uint64_t
+  * allocation of that buffer, -1 if it is ordinary device memory. */
+ int dxmt_d3d11_buffer_external_cookie(void *d3d11_buffer, const void *mapped_ptr, uint32_t *out_cookie);
+ 
++/* DXN_SYM_D3D11_CONTEXT_BLT (directx-native/dxn_embedder.h): one subresource
++ * rectangle of a 2D colour texture onto another, scaled, converted and
++ * turned, on the device's immediate context and with none of its D3D11
++ * state touched.  Returns an HRESULT. */
++int32_t dxmt_d3d11_context_blt(void *d3d11_context, void *dst_resource, uint32_t dst_subresource,
++                               const dxn_rect *dst_rect, void *src_resource, uint32_t src_subresource,
++                               const dxn_rect *src_rect, uint32_t filter, uint32_t rotation);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
+index 5d84efc..1aace63 100644
+--- a/src/dxmt/dxmt_command.cpp
++++ b/src/dxmt/dxmt_command.cpp
+@@ -124,7 +124,7 @@ void
+ StretchBlitContext::blit(
+     const Rc<Texture> &src, TextureViewKey src_view, const Rc<Texture> &dst, TextureViewKey dst_view, uint32_t dst_x,
+     uint32_t dst_y, uint32_t dst_width, uint32_t dst_height, const std::array<float, 4> &uv_matrix,
+-    const std::array<float, 2> &uv_offset, bool linear
++    const std::array<float, 2> &uv_offset, const std::array<float, 4> &uv_clamp, bool linear
+ ) {
+   WMT::Reference<WMT::Error> err;
+ 
+@@ -192,8 +192,13 @@ StretchBlitContext::blit(
+     float uv_offset[2];
+     uint32_t linear;
+     uint32_t reserved;
++    float uv_clamp[4];
+   } data = {
+-      {uv_matrix[0], uv_matrix[1], uv_matrix[2], uv_matrix[3]}, {uv_offset[0], uv_offset[1]}, linear ? 1u : 0u, 0u
++      {uv_matrix[0], uv_matrix[1], uv_matrix[2], uv_matrix[3]},
++      {uv_offset[0], uv_offset[1]},
++      linear ? 1u : 0u,
++      0u,
++      {uv_clamp[0], uv_clamp[1], uv_clamp[2], uv_clamp[3]},
+   };
+   auto &setdata = ctx_.encodeRenderCommand<wmtcmd_render_setbytes>();
+   setdata.type = WMTRenderCommandSetFragmentBytes;
+diff --git a/src/dxmt/dxmt_command.hpp b/src/dxmt/dxmt_command.hpp
+index e1a524d..3e9dcc0 100644
+--- a/src/dxmt/dxmt_command.hpp
++++ b/src/dxmt/dxmt_command.hpp
+@@ -212,11 +212,13 @@ public:
+   StretchBlitContext(WMT::Device device, InternalCommandLibrary &lib, ArgumentEncodingContext &ctx);
+ 
+   /* uv_matrix and uv_offset take the destination rectangle's [0,1]^2 onto
+-   * the source, in the source's normalized coordinates. */
++   * the source, in the source's normalized coordinates; uv_clamp (min u,
++   * min v, max u, max v) bounds what is read there, the source rectangle
++   * inset by half a texel. */
+   void blit(
+       const Rc<Texture> &src, TextureViewKey src_view, const Rc<Texture> &dst, TextureViewKey dst_view,
+       uint32_t dst_x, uint32_t dst_y, uint32_t dst_width, uint32_t dst_height, const std::array<float, 4> &uv_matrix,
+-      const std::array<float, 2> &uv_offset, bool linear
++      const std::array<float, 2> &uv_offset, const std::array<float, 4> &uv_clamp, bool linear
+   );
+ 
+ private:
+diff --git a/src/dxmt/dxmt_command.metal b/src/dxmt/dxmt_command.metal
+index 85021be..55a876c 100644
+--- a/src/dxmt/dxmt_command.metal
++++ b/src/dxmt/dxmt_command.metal
+@@ -254,20 +254,25 @@ struct present_data {
+ /* A stretch blit: the destination rectangle is the viewport, and the quad's
+  * uv goes through a 2x2 matrix and an offset onto the source rectangle, in
+  * the source's normalized coordinates.  The matrix carries the scale and
+- * the quarter turns. */
++ * the quarter turns.  uv_clamp is the source rectangle inset by half a
++ * texel (min uv, max uv): the samplers clamp to the texture, not the
++ * rectangle, so a linear filter at its edge would otherwise take in texels
++ * from outside it. */
+ struct DXMTStretchBlitData {
+   float4 uv_matrix; /* u' = dot(uv, xy), v' = dot(uv, zw) */
+   float2 uv_offset;
+   uint linear;
+   uint reserved;
++  float4 uv_clamp;
+ };
+ 
+ constexpr sampler stretch_blit_point(coord::normalized, filter::nearest, address::clamp_to_edge);
+ constexpr sampler stretch_blit_linear(coord::normalized, filter::linear, address::clamp_to_edge);
+ 
+ float2 stretch_blit_uv(float2 uv, constant DXMTStretchBlitData& data) {
+-  return float2(uv.x * data.uv_matrix.x + uv.y * data.uv_matrix.y,
+-                uv.x * data.uv_matrix.z + uv.y * data.uv_matrix.w) + data.uv_offset;
++  float2 at = float2(uv.x * data.uv_matrix.x + uv.y * data.uv_matrix.y,
++                     uv.x * data.uv_matrix.z + uv.y * data.uv_matrix.w) + data.uv_offset;
++  return clamp(at, data.uv_clamp.xy, data.uv_clamp.zw);
+ }
+ 
+ [[fragment]] float4 fs_stretch_blit(
+@@ -279,21 +284,35 @@ float2 stretch_blit_uv(float2 uv, constant DXMTStretchBlitData& data) {
+   return data.linear ? source.sample(stretch_blit_linear, uv) : source.sample(stretch_blit_point, uv);
+ }
+ 
+-/* A multisampled source is resolved: the samples of the nearest texel are
+- * averaged. */
++float4 stretch_blit_resolve(texture2d_ms<float, access::read> source, uint2 at) {
++  const uint count = source.get_num_samples();
++  float4 output = float4(0);
++  for (uint i = 0; i < count; i++) {
++    output += source.read(at, i);
++  }
++  return output / count;
++}
++
++/* A multisampled source cannot be sampled: each texel it reads is the
++ * average of its samples, the nearest one or, linear, the four around the
++ * point weighted as a bilinear filter weights them, within the rectangle. */
+ [[fragment]] float4 fs_stretch_blit_ms(
+     present_data input [[stage_in]],
+     texture2d_ms<float, access::read> source [[texture(0)]],
+     constant DXMTStretchBlitData& data [[buffer(kCustomBufferArgumentIndex0)]]
+ ) {
+   float2 size = float2(source.get_width(), source.get_height());
+-  float2 at = clamp(stretch_blit_uv(input.uv, data) * size, float2(0), size - float2(1));
+-  const uint count = source.get_num_samples();
+-  float4 output = float4(0);
+-  for (uint i = 0; i < count; i++) {
+-    output += source.read(uint2(at), i);
+-  }
+-  return output / count;
++  float2 at = stretch_blit_uv(input.uv, data) * size;
++  if (!data.linear)
++    return stretch_blit_resolve(source, uint2(at));
++  /* the texels at the rectangle's edges, from the centres uv_clamp holds */
++  float2 lo = round(data.uv_clamp.xy * size - 0.5), hi = round(data.uv_clamp.zw * size - 0.5);
++  float2 p = at - 0.5;
++  float2 p0 = floor(p);
++  float2 f = p - p0;
++  uint2 a = uint2(clamp(p0, lo, hi)), b = uint2(clamp(p0 + 1, lo, hi));
++  return mix(mix(stretch_blit_resolve(source, a), stretch_blit_resolve(source, uint2(b.x, a.y)), f.x),
++             mix(stretch_blit_resolve(source, uint2(a.x, b.y)), stretch_blit_resolve(source, b), f.x), f.y);
+ }
+ 
+ constant constexpr float PQ_M1 = 0.1593017578125;
+diff --git a/tests/native/d3d11_test.cpp b/tests/native/d3d11_test.cpp
+index 95535e8..06e6227 100644
+--- a/tests/native/d3d11_test.cpp
++++ b/tests/native/d3d11_test.cpp
+@@ -31,6 +31,13 @@
+ #include "shaders_dxbc.h"
+ 
+ extern "C" {
++struct blt_rect {
++  int32_t left, top, right, bottom;
++};
++int32_t dxmt_d3d11_context_blt(
++    void *d3d11_context, void *dst_resource, uint32_t dst_subresource, const blt_rect *dst_rect, void *src_resource,
++    uint32_t src_subresource, const blt_rect *src_rect, uint32_t filter, uint32_t rotation
++);
+ void *dxmt_event_create(int manual_reset, int initial_state);
+ void dxmt_event_close(void *);
+ int dxmt_event_wait(void *, uint64_t timeout_ns);
+@@ -1224,6 +1231,330 @@ test_srgb(Ctx &c) {
+   emit("[CRC] %s.rt = 0x%08x", T, crc32_of(img.data(), img.size()));
+ }
+ 
++/* dxmt_d3d11_context_blt: a 4x2 source in which every texel has a colour of
++ * its own, so that a turn the wrong way or a mirrored one shows, onto a
++ * render target twice its size; each quarter turn; a source rectangle; a
++ * conversion to BGRA; a multisampled source and each slice of a multisampled
++ * array; and what the contract refuses. */
++static void
++test_context_blt(Ctx &c) {
++  const char *T = "context_blt";
++  const UINT SW = 4, SH = 2;
++  uint8_t src_px[SW * SH * 4];
++  for (UINT y = 0; y < SH; y++)
++    for (UINT x = 0; x < SW; x++) {
++      uint8_t *p = &src_px[(y * SW + x) * 4];
++      p[0] = (uint8_t)(10 + 60 * x);
++      p[1] = (uint8_t)(20 + 100 * y);
++      p[2] = 200;
++      p[3] = 255;
++    }
++  D3D11_TEXTURE2D_DESC sd = {};
++  sd.Width = SW;
++  sd.Height = SH;
++  sd.MipLevels = 1;
++  sd.ArraySize = 1;
++  sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++  sd.SampleDesc.Count = 1;
++  sd.Usage = D3D11_USAGE_IMMUTABLE;
++  sd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++  D3D11_SUBRESOURCE_DATA init = {src_px, SW * 4, 0};
++  Com<ID3D11Texture2D> src;
++  CHECK_HR(T, c.device->CreateTexture2D(&sd, &init, &src));
++
++  auto make_target = [&](UINT w, UINT h, DXGI_FORMAT format, UINT samples, Com<ID3D11Texture2D> &tex) {
++    D3D11_TEXTURE2D_DESC td = {};
++    td.Width = w;
++    td.Height = h;
++    td.MipLevels = 1;
++    td.ArraySize = 1;
++    td.Format = format;
++    td.SampleDesc.Count = samples;
++    td.Usage = D3D11_USAGE_DEFAULT;
++    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++    if (FAILED(c.device->CreateTexture2D(&td, nullptr, &tex)))
++      return false;
++    Com<ID3D11RenderTargetView> rtv;
++    if (FAILED(c.device->CreateRenderTargetView(tex, nullptr, &rtv)))
++      return false;
++    const float clear[4] = {0, 0, 0, 0};
++    c.ctx->ClearRenderTargetView(rtv, clear);
++    return true;
++  };
++  /* The source texel a destination texel of a w x h picture shows. */
++  auto is_src = [&](const std::vector<uint8_t> &img, UINT w, UINT x, UINT y, UINT sx, UINT sy) {
++    return px_eq(img, w, x, y, (uint8_t)(10 + 60 * sx), (uint8_t)(20 + 100 * sy), 200, 255, 1);
++  };
++
++  /* As it is, twice the size, at (4, 4) of a 16 x 16 target. */
++  {
++    Com<ID3D11Texture2D> dst;
++    CHECK(T, make_target(16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, 1, dst), return);
++    const blt_rect dr = {4, 4, 12, 8};
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, &dr, src.p, 0, nullptr, 0, 1) == 0, return);
++    auto img = readback_tex2d(c, dst, 0, 4);
++    CHECK(T, img.size() == 16 * 16 * 4, return);
++    CHECK(T, is_src(img, 16, 4, 4, 0, 0) && is_src(img, 16, 11, 4, 3, 0), log_px(img, 16, 4, 4, "identity top left"));
++    CHECK(T, is_src(img, 16, 4, 7, 0, 1) && is_src(img, 16, 11, 7, 3, 1), log_px(img, 16, 4, 7, "identity bottom left"));
++    CHECK(T, is_src(img, 16, 7, 5, 1, 0) && is_src(img, 16, 8, 6, 2, 1), log_px(img, 16, 7, 5, "identity inner"));
++    CHECK(T, px_eq(img, 16, 3, 4, 0, 0, 0, 0, 0) && px_eq(img, 16, 12, 7, 0, 0, 0, 0, 0) &&
++                 px_eq(img, 16, 4, 3, 0, 0, 0, 0, 0) && px_eq(img, 16, 4, 8, 0, 0, 0, 0, 0),
++          log_px(img, 16, 3, 4, "outside the rectangle"));
++    emit("[CRC] %s.identity = 0x%08x", T, crc32_of(img.data(), img.size()));
++  }
++  /* The quarter turns.  The 4 x 2 picture turned is 2 x 4; drawn at twice
++   * the size it is 4 x 8.  Each corner of the target shows one corner of
++   * the source. */
++  {
++    static const struct {
++      UINT rotation;
++      const char *name;
++      /* the source texel at the target's top left, top right, bottom left, bottom right */
++      UINT tl[2], tr[2], bl[2], br[2];
++      UINT w, h;
++    } turns[] = {
++        {2, "rotate90", {3, 0}, {3, 1}, {0, 0}, {0, 1}, 4, 8},
++        {3, "rotate180", {3, 1}, {0, 1}, {3, 0}, {0, 0}, 8, 4},
++        {4, "rotate270", {0, 1}, {0, 0}, {3, 1}, {3, 0}, 4, 8},
++    };
++    for (const auto &t : turns) {
++      Com<ID3D11Texture2D> dst;
++      CHECK(T, make_target(t.w, t.h, DXGI_FORMAT_R8G8B8A8_UNORM, 1, dst), return);
++      CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, src.p, 0, nullptr, 0, t.rotation) == 0,
++            return);
++      auto img = readback_tex2d(c, dst, 0, 4);
++      CHECK(T, img.size() == t.w * t.h * 4, return);
++      const bool ok = is_src(img, t.w, 0, 0, t.tl[0], t.tl[1]) && is_src(img, t.w, t.w - 1, 0, t.tr[0], t.tr[1]) &&
++                      is_src(img, t.w, 0, t.h - 1, t.bl[0], t.bl[1]) &&
++                      is_src(img, t.w, t.w - 1, t.h - 1, t.br[0], t.br[1]);
++      if (!ok) {
++        emit("[INFO]   %s", t.name);
++        log_px(img, t.w, 0, 0, "top left");
++        log_px(img, t.w, t.w - 1, 0, "top right");
++        log_px(img, t.w, 0, t.h - 1, "bottom left");
++        log_px(img, t.w, t.w - 1, t.h - 1, "bottom right");
++      }
++      CHECK(T, ok);
++      emit("[CRC] %s.%s = 0x%08x", T, t.name, crc32_of(img.data(), img.size()));
++    }
++  }
++  /* A source rectangle (the right half, 2 x 2) converted to BGRA. */
++  {
++    Com<ID3D11Texture2D> dst;
++    CHECK(T, make_target(4, 4, DXGI_FORMAT_B8G8R8A8_UNORM, 1, dst), return);
++    const blt_rect sr = {2, 0, 4, 2};
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, src.p, 0, &sr, 0, 1) == 0, return);
++    auto img = readback_tex2d(c, dst, 0, 4);
++    CHECK(T, img.size() == 4 * 4 * 4, return);
++    /* bytes are B, G, R, A */
++    CHECK(T, px_eq(img, 4, 0, 0, 200, 20, 10 + 60 * 2, 255, 1) && px_eq(img, 4, 3, 3, 200, 120, 10 + 60 * 3, 255, 1),
++          log_px(img, 4, 0, 0, "bgra top left"));
++  }
++  /* Linear: between two texels the colour is between theirs. */
++  {
++    Com<ID3D11Texture2D> dst;
++    CHECK(T, make_target(16, 2, DXGI_FORMAT_R8G8B8A8_UNORM, 1, dst), return);
++    const blt_rect sr = {0, 0, 2, 1};
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, src.p, 0, &sr, 1, 1) == 0, return);
++    auto img = readback_tex2d(c, dst, 0, 4);
++    CHECK(T, img.size() == 16 * 2 * 4, return);
++    const int mid = img[(0 * 16 + 8) * 4];
++    CHECK(T, mid > 10 + 5 && mid < 70 - 5, log_px(img, 16, 8, 0, "linear middle"));
++    /* ... and none from outside the rectangle: not texel 2 at its right
++     * edge, not the second row below it. */
++    CHECK(T, px_eq(img, 16, 15, 0, 70, 20, 200, 255, 1) && px_eq(img, 16, 15, 1, 70, 20, 200, 255, 1) &&
++                 px_eq(img, 16, 0, 1, 10, 20, 200, 255, 1),
++          log_px(img, 16, 15, 1, "linear rectangle edge"));
++  }
++  /* Linear from a multisampled source: its texels (each the average of its
++   * samples) are filtered, inside the source rectangle only.  The source is
++   * black in its left half and white in its right. */
++  {
++    Com<ID3D11Texture2D> ms, dst;
++    D3D11_TEXTURE2D_DESC md = {};
++    md.Width = 4;
++    md.Height = 2;
++    md.MipLevels = 1;
++    md.ArraySize = 1;
++    md.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    md.SampleDesc.Count = 4;
++    md.Usage = D3D11_USAGE_DEFAULT;
++    md.BindFlags = D3D11_BIND_RENDER_TARGET;
++    CHECK_HR(T, c.device->CreateTexture2D(&md, nullptr, &ms));
++    Com<ID3D11RenderTargetView> rtv;
++    CHECK_HR(T, c.device->CreateRenderTargetView(ms, nullptr, &rtv));
++    Com<ID3D11DeviceContext1> ctx1;
++    CHECK_HR(T, c.ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), (void **)&ctx1));
++    const float black[4] = {0, 0, 0, 1}, white[4] = {1, 1, 1, 1};
++    c.ctx->ClearRenderTargetView(rtv, black);
++    const D3D11_RECT right = {2, 0, 4, 2};
++    ctx1->ClearView(rtv, white, &right, 1);
++    CHECK(T, make_target(16, 2, DXGI_FORMAT_R8G8B8A8_UNORM, 1, dst), return);
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, ms.p, 0, nullptr, 1, 1) == 0, return);
++    auto img = readback_tex2d(c, dst, 0, 4);
++    CHECK(T, img.size() == 16 * 2 * 4, return);
++    /* x = 7: halfway between texels 1 and 2 less an eighth */
++    const int edge = img[(0 * 16 + 7) * 4];
++    CHECK(T, px_eq(img, 16, 0, 0, 0, 0, 0, 255, 1) && px_eq(img, 16, 15, 0, 255, 255, 255, 255, 1) && edge > 64 &&
++                 edge < 128,
++          log_px(img, 16, 7, 0, "linear multisampled"));
++    /* The black half alone: nothing of the white comes in at its edge. */
++    const blt_rect left = {0, 0, 2, 2};
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, ms.p, 0, &left, 1, 1) == 0, return);
++    img = readback_tex2d(c, dst, 0, 4);
++    CHECK(T, img.size() == 16 * 2 * 4, return);
++    CHECK(T, px_eq(img, 16, 15, 0, 0, 0, 0, 255, 1), log_px(img, 16, 15, 0, "linear multisampled edge"));
++  }
++  /* TYPELESS textures blit as their colour formats: an
++   * R32G32B32A32_TYPELESS source as FLOAT onto an R10G10B10A2_TYPELESS
++   * destination as UNORM. */
++  {
++    const float fpx[4] = {0.25f, 0.5f, 0.75f, 1.0f};
++    D3D11_TEXTURE2D_DESC fd = {};
++    fd.Width = 1;
++    fd.Height = 1;
++    fd.MipLevels = 1;
++    fd.ArraySize = 1;
++    fd.Format = DXGI_FORMAT_R32G32B32A32_TYPELESS;
++    fd.SampleDesc.Count = 1;
++    fd.Usage = D3D11_USAGE_IMMUTABLE;
++    fd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++    D3D11_SUBRESOURCE_DATA finit = {fpx, sizeof(fpx), 0};
++    Com<ID3D11Texture2D> fsrc, dst;
++    CHECK_HR(T, c.device->CreateTexture2D(&fd, &finit, &fsrc));
++    D3D11_TEXTURE2D_DESC td = fd;
++    td.Width = 4;
++    td.Height = 4;
++    td.Format = DXGI_FORMAT_R10G10B10A2_TYPELESS;
++    td.Usage = D3D11_USAGE_DEFAULT;
++    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++    CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &dst));
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, fsrc.p, 0, nullptr, 0, 1) == 0, return);
++    auto img = readback_tex2d(c, dst, 0, 4);
++    CHECK(T, img.size() == 4 * 4 * 4, return);
++    uint32_t v;
++    memcpy(&v, &img[(2 * 4 + 2) * 4], 4);
++    const int r = v & 0x3ff, g = (v >> 10) & 0x3ff, b = (v >> 20) & 0x3ff, a = v >> 30;
++    const bool ok = abs(r - 256) <= 1 && abs(g - 512) <= 1 && abs(b - 767) <= 1 && a == 3;
++    if (!ok)
++      emit("[INFO]   typeless: r %d g %d b %d a %d", r, g, b, a);
++    CHECK(T, ok);
++    /* ... but an R32_TYPELESS depth buffer is no colour, either way. */
++    Com<ID3D11Texture2D> depth;
++    td.Format = DXGI_FORMAT_R32_TYPELESS;
++    td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
++    CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &depth));
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, depth.p, 0, nullptr, 0, 1) != 0);
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, depth.p, 0, nullptr, fsrc.p, 0, nullptr, 0, 1) != 0);
++  }
++  /* A multisampled source is resolved. */
++  {
++    Com<ID3D11Texture2D> ms, dst;
++    D3D11_TEXTURE2D_DESC md = {};
++    md.Width = 8;
++    md.Height = 8;
++    md.MipLevels = 1;
++    md.ArraySize = 1;
++    md.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    md.SampleDesc.Count = 4;
++    md.Usage = D3D11_USAGE_DEFAULT;
++    md.BindFlags = D3D11_BIND_RENDER_TARGET;
++    CHECK_HR(T, c.device->CreateTexture2D(&md, nullptr, &ms));
++    Com<ID3D11RenderTargetView> rtv;
++    CHECK_HR(T, c.device->CreateRenderTargetView(ms, nullptr, &rtv));
++    const float colour[4] = {0.25f, 0.5f, 0.75f, 1.0f};
++    c.ctx->ClearRenderTargetView(rtv, colour);
++    CHECK(T, make_target(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, 1, dst), return);
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, ms.p, 0, nullptr, 0, 1) == 0, return);
++    auto img = readback_tex2d(c, dst, 0, 4);
++    CHECK(T, img.size() == 8 * 8 * 4, return);
++    CHECK(T, px_eq(img, 8, 3, 3, 64, 128, 191, 255, 1), log_px(img, 8, 3, 3, "resolved"));
++    /* ... and is not a destination. */
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, ms.p, 0, nullptr, src.p, 0, nullptr, 0, 1) != 0);
++  }
++  /* Refused: a rectangle outside the subresource, an integer format, a
++   * filter and a rotation there is none of. */
++  {
++    Com<ID3D11Texture2D> dst, ui;
++    CHECK(T, make_target(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, 1, dst), return);
++    const blt_rect outside = {0, 0, 9, 8};
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, &outside, src.p, 0, nullptr, 0, 1) != 0);
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, src.p, 0, nullptr, 2, 1) != 0);
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, src.p, 0, nullptr, 0, 5) != 0);
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 1, nullptr, src.p, 0, nullptr, 0, 1) != 0);
++    D3D11_TEXTURE2D_DESC ud = {};
++    ud.Width = 8;
++    ud.Height = 8;
++    ud.MipLevels = 1;
++    ud.ArraySize = 1;
++    ud.Format = DXGI_FORMAT_R8G8B8A8_UINT;
++    ud.SampleDesc.Count = 1;
++    ud.Usage = D3D11_USAGE_DEFAULT;
++    ud.BindFlags = D3D11_BIND_RENDER_TARGET;
++    CHECK_HR(T, c.device->CreateTexture2D(&ud, nullptr, &ui));
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, ui.p, 0, nullptr, src.p, 0, nullptr, 0, 1) != 0);
++  }
++  /* Each slice of a multisampled array source is its own picture. */
++  {
++    Com<ID3D11Texture2D> ms, dst;
++    D3D11_TEXTURE2D_DESC md = {};
++    md.Width = 8;
++    md.Height = 8;
++    md.MipLevels = 1;
++    md.ArraySize = 2;
++    md.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    md.SampleDesc.Count = 4;
++    md.Usage = D3D11_USAGE_DEFAULT;
++    md.BindFlags = D3D11_BIND_RENDER_TARGET;
++    CHECK_HR(T, c.device->CreateTexture2D(&md, nullptr, &ms));
++    const float colours[2][4] = {{0.25f, 0.5f, 0.75f, 1.0f}, {1.0f, 0.0f, 0.5f, 1.0f}};
++    for (UINT slice = 0; slice < 2; slice++) {
++      D3D11_RENDER_TARGET_VIEW_DESC rd = {};
++      rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++      rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY;
++      rd.Texture2DMSArray.FirstArraySlice = slice;
++      rd.Texture2DMSArray.ArraySize = 1;
++      Com<ID3D11RenderTargetView> rtv;
++      CHECK_HR(T, c.device->CreateRenderTargetView(ms, &rd, &rtv));
++      c.ctx->ClearRenderTargetView(rtv, colours[slice]);
++    }
++    CHECK(T, make_target(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, 1, dst), return);
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, ms.p, 1, nullptr, 0, 1) == 0, return);
++    auto img = readback_tex2d(c, dst, 0, 4);
++    CHECK(T, img.size() == 8 * 8 * 4, return);
++    CHECK(T, px_eq(img, 8, 3, 3, 255, 0, 128, 255, 1), log_px(img, 8, 3, 3, "ms array slice 1"));
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, ms.p, 0, nullptr, 0, 1) == 0, return);
++    img = readback_tex2d(c, dst, 0, 4);
++    CHECK(T, img.size() == 8 * 8 * 4, return);
++    CHECK(T, px_eq(img, 8, 3, 3, 64, 128, 191, 255, 1), log_px(img, 8, 3, 3, "ms array slice 0"));
++  }
++  /* Refused: a destination that is not a render target, and a resource of
++   * another device. */
++  {
++    Com<ID3D11Texture2D> sr_only, dst;
++    D3D11_TEXTURE2D_DESC td = {};
++    td.Width = 8;
++    td.Height = 8;
++    td.MipLevels = 1;
++    td.ArraySize = 1;
++    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    td.SampleDesc.Count = 1;
++    td.Usage = D3D11_USAGE_DEFAULT;
++    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++    CHECK_HR(T, c.device->CreateTexture2D(&td, nullptr, &sr_only));
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, sr_only.p, 0, nullptr, src.p, 0, nullptr, 0, 1) != 0);
++
++    Ctx other;
++    CHECK(T, create_device(other), return);
++    Com<ID3D11Texture2D> foreign;
++    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++    CHECK_HR(T, other.device->CreateTexture2D(&td, nullptr, &foreign));
++    CHECK(T, make_target(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, 1, dst), return);
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, dst.p, 0, nullptr, foreign.p, 0, nullptr, 0, 1) != 0);
++    CHECK(T, dxmt_d3d11_context_blt(c.ctx.p, foreign.p, 0, nullptr, src.p, 0, nullptr, 0, 1) != 0);
++  }
++}
++
+ /* BC1 sampling.  8x8 IMMUTABLE BC1 texture = 2x2 blocks, each a solid color;
+  * point-sample it over a fullscreen quad and expect one color per quadrant.
+  *
+@@ -1678,6 +2009,7 @@ main(int argc, char **argv) {
+   test_fence_event(c);
+   test_fence_event_release(c);
+   test_srgb(c);
++  test_context_blt(c);
+   test_bc1_texture(c);
+ 
+   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);

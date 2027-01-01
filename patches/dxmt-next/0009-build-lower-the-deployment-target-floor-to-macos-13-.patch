@@ -1,0 +1,407 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Sun, 26 Jul 2026 00:20:32 -0700
+Subject: [PATCH] build: lower the deployment target floor to macOS 13.0
+
+Three things pinned us above macOS 13.0, and none of them earned it.
+
+std::format was the loudest: libc++ keeps its floating-point path in the
+dylib and only exposes it from macOS 13.3 / iOS 16.3 on, and because
+vformat type-erases, even the integer-only call sites pulled the whole
+long double formatter in.  Everything outside the HUD was concatenating a
+number onto a literal, so to_string covers it.  The HUD does format floats
+and gets a small printf helper; it keeps the compile-time format checking
+std::format gave us, which a bare snprintf at each call site would not.
+Output is byte-identical, including the left-aligned {:<3} and {:4.1f}.
+
+setShouldMaximizeConcurrentCompilation is 13.3, and does not exist on iOS
+at all.  It is a compile-throughput hint, so skipping it below that costs
+nothing.
+
+Residency sets are 15.0 and were unguarded, reachable only from d3d12,
+which is off by default.  A caller below 15 now gets a null set.
+
+Builds clean at 13.0 with no availability warnings left, and the dylib
+stamps minos 13.0.
+
+Note this moves the *build* floor only.  Every shader airconv generates
+still declares Metal 3.1 and the air64-apple-macosx14.0.0 triple, so
+Sonoma remains the runtime requirement -- what this buys is that dxmt no
+longer forces a whole sysroot's deployment target up to 13.3 to compile.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+(cherry picked from commit be80e14c07613cd558036a576b82dc6d78acdfce)
+---
+ src/airconv/dxbc_converter_gs.cpp   | 16 ++++----
+ src/airconv/dxbc_signature.cpp      | 18 ++++-----
+ src/airconv/nt/air_builder.cpp      | 18 ++++-----
+ src/d3d11/d3d11_swapchain.cpp       | 59 +++++++++++++++++------------
+ src/nvapi/nvapi.cpp                 |  4 +-
+ src/winemetal/unix/winemetal_unix.c | 34 ++++++++++++-----
+ 6 files changed, 87 insertions(+), 62 deletions(-)
+
+diff --git a/src/airconv/dxbc_converter_gs.cpp b/src/airconv/dxbc_converter_gs.cpp
+index d97798d..0cfd0b8 100644
+--- a/src/airconv/dxbc_converter_gs.cpp
++++ b/src/airconv/dxbc_converter_gs.cpp
+@@ -9,7 +9,7 @@
+ #include "llvm/Support/Error.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include <cstdint>
+-#include <format>
++#include <string>
+ #include <utility>
+ 
+ namespace dxmt::dxbc {
+@@ -463,9 +463,10 @@ convert_dxbc_geometry_shader(
+       break;
+     }
+     default:
+-      return llvm::make_error<UnsupportedFeature>(std::format(
+-          "unhandled geometry shader input primitive strip: {}", (uint32_t)pShaderInternal->gs_input_primitive
+-      ));
++      return llvm::make_error<UnsupportedFeature>(
++          "unhandled geometry shader input primitive strip: " +
++          std::to_string((uint32_t)pShaderInternal->gs_input_primitive)
++      );
+     }
+   } else {
+     auto leading_vertex_index = builder.CreateMul(builder.getInt32(vertex_per_primitive), primitive_id_in_warp);
+@@ -905,9 +906,10 @@ convert_dxbc_vertex_for_geometry_shader(
+         break;
+       }
+       default:
+-        return llvm::make_error<UnsupportedFeature>(std::format(
+-            "unhandled geometry shader input primitive strip: {}", (uint32_t)pGeometryStage->gs_input_primitive
+-        ));
++        return llvm::make_error<UnsupportedFeature>(
++            "unhandled geometry shader input primitive strip: " +
++            std::to_string((uint32_t)pGeometryStage->gs_input_primitive)
++        );
+       }
+     } else {
+       // primitive is valid if all vertex is valid
+diff --git a/src/airconv/dxbc_signature.cpp b/src/airconv/dxbc_signature.cpp
+index 3bbdc7a..1446edf 100644
+--- a/src/airconv/dxbc_signature.cpp
++++ b/src/airconv/dxbc_signature.cpp
+@@ -17,7 +17,7 @@
+  */
+ 
+ #include "dxbc_converter.hpp"
+-#include <format>
++#include <string>
+ 
+ using namespace microsoft;
+ using namespace dxmt::air;
+@@ -182,7 +182,7 @@ void handle_signature_vs(
+         }
+       }
+       uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
+-        .user = std::format("SV_ClipDistance{}", sig.semanticIndex()),
++        .user = "SV_ClipDistance" + std::to_string(sig.semanticIndex()),
+         .type = msl_float4,
+       });
+       signature_handlers.push_back([=](SignatureContext &ctx) {
+@@ -204,7 +204,7 @@ void handle_signature_vs(
+         }
+       }
+       uint32_t assigned_index = func_signature.DefineOutput(OutputVertex{
+-        .user = std::format("SV_CullDistance{}", sig.semanticIndex()),
++        .user = "SV_CullDistance" + std::to_string(sig.semanticIndex()),
+         .type = msl_float4,
+       });
+       signature_handlers.push_back([=](SignatureContext &ctx) {
+@@ -396,7 +396,7 @@ void handle_signature_ps(
+       break;
+     case D3D10_SB_NAME_CLIP_DISTANCE:
+       assigned_index = func_signature.DefineInput(InputFragmentStageIn{
+-        .user = std::format("SV_ClipDistance{}", sig.semanticIndex()),
++        .user = "SV_ClipDistance" + std::to_string(sig.semanticIndex()),
+         .type = msl_float4,
+         .interpolation = interpolation,
+         .pull_mode = false
+@@ -404,7 +404,7 @@ void handle_signature_ps(
+       break;
+     case D3D10_SB_NAME_CULL_DISTANCE:
+       assigned_index = func_signature.DefineInput(InputFragmentStageIn{
+-        .user = std::format("SV_CullDistance{}", sig.semanticIndex()),
++        .user = "SV_CullDistance" + std::to_string(sig.semanticIndex()),
+         .type = msl_float4,
+         .interpolation = interpolation,
+         .pull_mode = false
+@@ -902,7 +902,7 @@ void handle_signature_ds(
+       }
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+       func_signature.DefineMeshVertexOutput(OutputMeshData{
+-        .user = std::format("SV_ClipDistance{}", sig.semanticIndex()),
++        .user = "SV_ClipDistance" + std::to_string(sig.semanticIndex()),
+         .type = msl_float4,
+         .index = mesh_vertex_data_index
+       });
+@@ -922,7 +922,7 @@ void handle_signature_ds(
+       }
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+       func_signature.DefineMeshVertexOutput(OutputMeshData{
+-        .user = std::format("SV_CullDistance{}", sig.semanticIndex()),
++        .user = "SV_CullDistance" + std::to_string(sig.semanticIndex()),
+         .type = msl_float4,
+         .index = mesh_vertex_data_index
+       });
+@@ -1163,7 +1163,7 @@ handle_signature_gs(
+       }
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+       func_signature.DefineMeshVertexOutput(OutputMeshData{
+-        .user = std::format("SV_ClipDistance{}", sig.semanticIndex()),
++        .user = "SV_ClipDistance" + std::to_string(sig.semanticIndex()),
+         .type = msl_float4,
+         .index = mesh_vertex_data_index
+       });
+@@ -1181,7 +1181,7 @@ handle_signature_gs(
+       }
+       auto const mesh_vertex_data_index = num_mesh_vertex_data++;
+       func_signature.DefineMeshVertexOutput(OutputMeshData{
+-        .user = std::format("SV_CullDistance{}", sig.semanticIndex()),
++        .user = "SV_CullDistance" + std::to_string(sig.semanticIndex()),
+         .type = msl_float4,
+         .index = mesh_vertex_data_index
+       });
+diff --git a/src/airconv/nt/air_builder.cpp b/src/airconv/nt/air_builder.cpp
+index 24c39c0..f968414 100644
+--- a/src/airconv/nt/air_builder.cpp
++++ b/src/airconv/nt/air_builder.cpp
+@@ -6,7 +6,7 @@
+ #include "llvm/IR/Value.h"
+ #include "llvm/Support/ErrorHandling.h"
+ #include "llvm/Support/raw_ostream.h"
+-#include <format>
++#include <string>
+ 
+ namespace llvm::air {
+ 
+@@ -72,17 +72,17 @@ AIRBuilder::getTypeOverloadSuffix(Type *Ty, Signedness Sign) {
+     if (Sign != Signedness::DontCare)
+       Ret += "f.";
+     if (PointerAddrSpace != ~0u)
+-      Ret += std::format("p{}", PointerAddrSpace);
++      Ret += "p" + std::to_string(PointerAddrSpace);
+     if (VectorSize)
+-      Ret += std::format("v{}", VectorSize);
++      Ret += "v" + std::to_string(VectorSize);
+     Ret += "f32";
+   } else if (TyScaler->isHalfTy()) {
+     if (Sign != Signedness::DontCare)
+       Ret += "f.";
+     if (PointerAddrSpace != ~0u)
+-      Ret += std::format("p{}", PointerAddrSpace);
++      Ret += "p" + std::to_string(PointerAddrSpace);
+     if (VectorSize)
+-      Ret += std::format("v{}", VectorSize);
++      Ret += "v" + std::to_string(VectorSize);
+     Ret += "f16";
+   } else if (TyScaler->isIntegerTy()) {
+     if (Sign == Signedness::Signed)
+@@ -90,10 +90,10 @@ AIRBuilder::getTypeOverloadSuffix(Type *Ty, Signedness Sign) {
+     else if (Sign == Signedness::Unsigned)
+       Ret += "u.";
+     if (PointerAddrSpace != ~0u)
+-      Ret += std::format("p{}", PointerAddrSpace);
++      Ret += "p" + std::to_string(PointerAddrSpace);
+     if (VectorSize)
+-      Ret += std::format("v{}", VectorSize);
+-    Ret += std::format("i{}", cast<IntegerType>(TyScaler)->getBitWidth());
++      Ret += "v" + std::to_string(VectorSize);
++    Ret += "i" + std::to_string(cast<IntegerType>(TyScaler)->getBitWidth());
+   } else {
+     Ret += "unknown_type_overload";
+   }
+@@ -278,7 +278,7 @@ AIRBuilder::CreateAtomicCmpXchg(
+ Type *
+ AIRBuilder::getTextureHandleType(Texture::ResourceKind Kind) {
+   assert(Kind <= Texture::last_resource_kind);
+-  return getOrCreateStructType(std::format("struct._{}_t", TextureInfo[Kind].air_symbol_suffix))
++  return getOrCreateStructType(std::string("struct._") + TextureInfo[Kind].air_symbol_suffix + "_t")
+       ->getPointerTo(1);
+ };
+ 
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index edf57f5..b5039e2 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -25,7 +25,8 @@
+ #include "dxmt_presenter.hpp"
+ #include <atomic>
+ #include <cfloat>
+-#include <format>
++#include <cstdarg>
++#include <cstdio>
+ 
+ /**
+ Ref: https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_3/nf-dxgi1_3-idxgiswapchain2-setmaximumframelatency
+@@ -35,6 +36,16 @@ constexpr size_t kSwapchainLatency = 1;
+ 
+ namespace dxmt {
+ 
++static void __attribute__((format(printf, 2, 3)))
++PrintHUDLine(HUDState &hud, const char *format, ...) {
++  char line[64];
++  va_list args;
++  va_start(args, format);
++  vsnprintf(line, sizeof(line), format, args);
++  va_end(args);
++  hud.printLine(line);
++}
++
+ WMTPixelFormat ConvertSwapChainFormat(DXGI_FORMAT format) {
+   switch (format) {
+   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+@@ -864,46 +875,44 @@ public:
+       text[22] = 'S';
+     }
+     hud.printLine(text);
+-    hud.printLine(std::format(
+-        "Commit: {:2} -{:4.1f} -{:4.1f}", std::min(frame.command_buffer_count, 99u),
++    PrintHUDLine(
++        hud, "Commit: %2u -%4.1f -%4.1f", std::min(frame.command_buffer_count, 99u),
+         std::min(average.commit_interval.count() / 1000000.0, 99.9),
+         std::min(statistics.max().commit_interval.count() / 1000000.0, 99.9)
+-    ));
+-    hud.printLine(std::format(
+-        "Sync:   {:2} {:4.1f}  {:2} {:4.1f} {:2}", std::min(frame.sync_count, 99u),
++    );
++    PrintHUDLine(
++        hud, "Sync:   %2u %4.1f  %2u %4.1f %2u", std::min(frame.sync_count, 99u),
+         std::min(average.sync_interval.count() / 1000000.0, 99.9), std::min(statistics.max().event_stall, 99u),
+         std::min(average.present_latency_interval.count() / 1000000.0, 99.9), frame.latency
+-    ));
+-    hud.printLine(std::format(
+-        "Encode: {:4.1f}+{:4.1f}+{:4.1f}={:4.1f}", std::min(average.encode_prepare_interval.count() / 1000000.0, 99.9),
++    );
++    PrintHUDLine(
++        hud, "Encode: %4.1f+%4.1f+%4.1f=%4.1f", std::min(average.encode_prepare_interval.count() / 1000000.0, 99.9),
+         std::min((average.encode_flush_interval - average.drawable_blocking_interval).count() / 1000000.0, 99.9),
+         std::min(average.drawable_blocking_interval.count() / 1000000.0, 99.9),
+         std::min((average.encode_prepare_interval + average.encode_flush_interval).count() / 1000000.0, 99.9)
+-    ));
+-    hud.printLine(std::format(
+-        "Render:{:3}+{:<3} Clear:{:3}+{:<2}", std::min(frame.render_pass_count - frame.render_pass_optimized, 999u),
++    );
++    PrintHUDLine(
++        hud, "Render:%3u+%-3u Clear:%3u+%-2u", std::min(frame.render_pass_count - frame.render_pass_optimized, 999u),
+         std::min(frame.render_pass_optimized, 999u),
+         std::min(frame.clear_pass_count - frame.clear_pass_optimized, 999u), std::min(frame.clear_pass_optimized, 99u)
+-    ));
++    );
+     {
+       /* scaler info */
+       auto &info = frame.last_scaler_info;
+       if (info.type == ScalerType::Temporal) {
+         auto &info = frame.last_scaler_info;
+-        hud.printLine(std::format(
+-            "MetalFX: Temporal {} {}", info.auto_exposure ? "AEXP" : "", info.motion_vector_highres ? "HMV" : ""
+-        ));
+-        hud.printLine(std::format(
+-            "Scale: {:4}x{:4}->{:4}x{:4}", info.input_width, info.input_height, info.output_width, info.output_height
+-        ));
++        PrintHUDLine(
++            hud, "MetalFX: Temporal %s %s", info.auto_exposure ? "AEXP" : "", info.motion_vector_highres ? "HMV" : ""
++        );
++        PrintHUDLine(
++            hud, "Scale: %4ux%4u->%4ux%4u", info.input_width, info.input_height, info.output_width, info.output_height
++        );
+       }
+       if (info.type == ScalerType::Spatial) {
+-        hud.printLine(std::format(
+-            "MetalFX: Spatial"
+-        ));
+-        hud.printLine(std::format(
+-            "Scale: {:4}x{:4}->{:4}x{:4}", info.input_width, info.input_height, info.output_width, info.output_height
+-        ));
++        hud.printLine("MetalFX: Spatial");
++        PrintHUDLine(
++            hud, "Scale: %4ux%4u->%4ux%4u", info.input_width, info.input_height, info.output_width, info.output_height
++        );
+       }
+     }
+     hud.end();
+diff --git a/src/nvapi/nvapi.cpp b/src/nvapi/nvapi.cpp
+index e20b7f6..76cf7f5 100644
+--- a/src/nvapi/nvapi.cpp
++++ b/src/nvapi/nvapi.cpp
+@@ -38,7 +38,7 @@ NvAPI_Unload() {
+ NVAPI_INTERFACE
+ NvAPI_SYS_GetDriverAndBranchVersion(NvU32 *pDriverVersion,
+                                     NvAPI_ShortString szBuildBranchString) {
+-  std::string build_str = std::format("r{}_000", NVAPI_SDK_VERSION);
++  std::string build_str = "r" + std::to_string(NVAPI_SDK_VERSION) + "_000";
+ 
+   if (!pDriverVersion || !szBuildBranchString)
+     return NVAPI_INVALID_ARGUMENT;
+@@ -51,7 +51,7 @@ NvAPI_SYS_GetDriverAndBranchVersion(NvU32 *pDriverVersion,
+ 
+ NVAPI_INTERFACE
+ NvAPI_GetDisplayDriverVersion(NvDisplayHandle hNvDisplay, NV_DISPLAY_DRIVER_VERSION *pVersion) {
+-  std::string build_str = std::format("r{}_000", NVAPI_SDK_VERSION);
++  std::string build_str = "r" + std::to_string(NVAPI_SDK_VERSION) + "_000";
+   std::string adapter_str = "NVIDIA GeForce RTX";
+ 
+   if (!pVersion)
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 6c7b626..1a4ba43 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -1884,7 +1884,11 @@ _MTLCommandEncoder_setLabel(void *args) {
+ static NTSTATUS
+ _MTLDevice_setShouldMaximizeConcurrentCompilation(void *args) {
+   struct unixcall_generic_obj_uint64_noret *params = args;
+-  [(id<MTLDevice>)params->handle setShouldMaximizeConcurrentCompilation:(BOOL)params->arg];
++#if TARGET_OS_OSX
++  if (@available(macOS 13.3, *)) {
++    [(id<MTLDevice>)params->handle setShouldMaximizeConcurrentCompilation:(BOOL)params->arg];
++  }
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -3017,12 +3021,18 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
+ static NTSTATUS
+ _MTLDevice_newResidencySet(void *obj) {
+   struct unixcall_mtldevice_newresidencyset *params = obj;
+-  NSError *err = NULL;
+-  MTLResidencySetDescriptor *descriptor = [[MTLResidencySetDescriptor alloc] init];
+-  descriptor.initialCapacity = params->init_capacity;
+-  params->ret_set = (obj_handle_t)[(id<MTLDevice>)params->device newResidencySetWithDescriptor:descriptor error:&err];
+-  params->ret_error = (obj_handle_t)[err retain];
+-  [descriptor release];
++  params->ret_set = 0;
++  params->ret_error = 0;
++#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
++  if (@available(macOS 15, *)) {
++    NSError *err = NULL;
++    MTLResidencySetDescriptor *descriptor = [[MTLResidencySetDescriptor alloc] init];
++    descriptor.initialCapacity = params->init_capacity;
++    params->ret_set = (obj_handle_t)[(id<MTLDevice>)params->device newResidencySetWithDescriptor:descriptor error:&err];
++    params->ret_error = (obj_handle_t)[err retain]; /* out-errors are autoreleased; the win side owns the handle (WMT::Reference) */
++    [descriptor release];
++  }
++#endif
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -3061,9 +3071,13 @@ _MTLResidencySet_commit(void *obj) {
+ static NTSTATUS
+ _MTLCommandQueue_addResidencySet(void *obj) {
+   struct unixcall_generic_obj_obj_noret *params = obj;
+-  id<MTLCommandQueue> queue = (id<MTLCommandQueue>)params->handle;
+-  id<MTLResidencySet> set = (id<MTLResidencySet>)params->arg;
+-  [queue addResidencySet:set];
++#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
++  if (@available(macOS 15, *)) {
++    id<MTLCommandQueue> queue = (id<MTLCommandQueue>)params->handle;
++    id<MTLResidencySet> set = (id<MTLResidencySet>)params->arg;
++    [queue addResidencySet:set];
++  }
++#endif
+   return STATUS_SUCCESS;
+ }
+ 

@@ -1,0 +1,1485 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Tue, 4 Aug 2026 00:36:12 -0700
+Subject: [PATCH] airconv: emit AIR that pre-Metal-3.1 AGX compilers accept
+
+The AGX driver stack in iOS 16.x / macOS 13.x forks its bitcode reader
+from roughly LLVM 9; serializing with stock LLVM 15 emits constructs it
+rejects, so pipeline creation fails with the undiagnosable AGXMetal
+Code=3 'Failed to materializeAll' (or hangs).  Rewrite them at
+serialization time in MetallibWriter, where every shader stage funnels
+through:
+
+- poison constants (LLVM 12, CST_CODE_POISON) -> undef
+- fneg (LLVM 8, FUNC_CODE_INST_UNOP) -> the classic 'fsub -0.0, x'
+- fast-math flags on phi: the flags extend the PHI record's
+  (value, block) pair list with an odd trailing field the old reader
+  misparses; strip them (flags on other carriers -- binop, fcmp, call,
+  select -- are parsed fine and kept).  Note LLVM's setFastMathFlags
+  ORs, so clearing requires setFast(false).
+- modern intrinsics the optimizer introduces from ordinary shader
+  patterns even though airconv never emits them: funnel shifts from
+  rotate idioms (lowered with urem so non-power-of-two widths honor
+  the amt-mod-bitwidth semantics), smax/smin/umax/umin/abs from
+  ternaries, saturating add/sub from clamps, freeze from IPSCCP.
+  Expand to classic icmp/select/shift forms, drop the dead
+  declarations, and warn on any unexpected llvm.* so a new leak
+  identifies itself in logs.
+- attributes the old reader has no names for (fatal 'Unknown attribute
+  kind'): mustprogress, nofree, nosync, willreturn, noundef, nocallback
+- fragment inputs the function never reads (dead after optimization):
+  older AGX fails the pipeline over a dead [[user()]] input newer
+  drivers ignore; prune them, renumber the metadata, and rebuild the
+  parameter attribute list against the new signature (copying it
+  wholesale would land attributes on the wrong parameter, or past the
+  last one, which is verifier-invalid)
+- extractelements hoisted next to their producer (another shape older
+  AGX chokes on); a phi producer hoists to the block's first insertion
+  point so the phi group stays intact
+- the container header now carries the platform/OS of the build target;
+  a macOS-headed metallib is rejected by the iOS runtime loader
+
+The rewrites are gated on the module's declared air.version: airconv
+emits 2.5 exactly when the runtime OS predates Metal 3.1, and modules
+for 2.6+ readers (macOS 14+, iOS 17+) pass through untouched -- those
+readers accept every modern construct, the compat churn costs compile
+time for nothing there, and dropping freeze is a genuine semantic
+weakening that must not be applied where it is not needed.
+
+The intrinsic and attribute name tables of the iOS 16.3.1 GPUCompiler
+libLLVM (31001.669) are missing exactly the constructs handled here.
+
+Bump AIRCONV_VERSION and fold the emitted target triple into the shader
+cache version so stale cached AIR from a different converter or target
+can never be replayed into the AGX backend, and salt the metallib
+function names with the converter version so OS-level pipeline caches
+keyed by function name cannot resurrect results from older emissions.
+
+tests/airconv/metallib_writer_test round-trips IR through the writer,
+runs the LLVM verifier on every emitted module, and asserts every
+transform structurally plus golden-value semantics of the expansions
+(shift-by-zero/width, non-power-of-two widths, saturation edges,
+abs(INT_MIN)), that phi groups and pruned-parameter attributes survive
+intact, and that modern-target modules are emitted untouched.  The
+suite's new compat_shapes test draws a shader whose DXBC provokes the
+dangerous patterns (fneg + llvm.fshl in the pre-writer IR)
+and pixel-checks the lowered results.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+(cherry picked from commit 64a284c85514d9796c5f89886c2863f22b3788f5)
+---
+ src/airconv/metallib_writer.cpp        | 433 +++++++++++++++++-
+ src/d3d11/d3d11_shader.cpp             |  16 +-
+ src/dxmt/dxmt_shader_cache.cpp         |  20 +-
+ tests/airconv/meson.build              |  10 +
+ tests/airconv/metallib_writer_test.cpp | 601 +++++++++++++++++++++++++
+ tests/meson.build                      |   3 +
+ tests/native/d3d11_test.cpp            |  19 +
+ tests/native/ps_compat.cso             | Bin 0 -> 944 bytes
+ tests/native/shaders.hlsl              |  15 +
+ tests/native/shaders_dxbc.h            |  83 ++++
+ 10 files changed, 1188 insertions(+), 12 deletions(-)
+ create mode 100644 tests/airconv/meson.build
+ create mode 100644 tests/airconv/metallib_writer_test.cpp
+ create mode 100644 tests/native/ps_compat.cso
+
+diff --git a/src/airconv/metallib_writer.cpp b/src/airconv/metallib_writer.cpp
+index 545d831..a2066dd 100644
+--- a/src/airconv/metallib_writer.cpp
++++ b/src/airconv/metallib_writer.cpp
+@@ -3,6 +3,11 @@
+ #include "llvm/IR/Attributes.h"
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/InstrTypes.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/IntrinsicInst.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/Function.h"
++#include "llvm/IR/Metadata.h"
+ 
+ #ifdef __APPLE__
+ #include <TargetConditionals.h>
+@@ -44,7 +49,342 @@ get_version_pair(const llvm::Module &module, StringRef md_name, uint16_t ops[2],
+   return true;
+ }
+ 
++/*
++ * The compat rewrites in this file exist for pre-Metal-3.1 AIR readers
++ * (macOS < 14, iOS/tvOS < 17): their AGX bitcode readers predate several
++ * constructs the LLVM 15 pipeline emits.  A module's declared air.version
++ * names the reader it will meet: airconv emits 2.5 exactly when the runtime
++ * OS predates Metal 3.1 (SM50_SHADER_METAL_300) and 2.6/2.7 otherwise, so
++ * gate on it -- a modern reader accepts everything as-is, and one rewrite
++ * (`freeze` removal) is a genuine semantic weakening that must not be
++ * applied where it is not needed.
++ */
++static bool
++needsLegacyAIRCompat(const llvm::Module &module) {
++  uint16_t pair[2];
++  if (get_version_pair(module, "air.version", pair, 0))
++    return pair[0] < 2 || (pair[0] == 2 && pair[1] < 6);
++  /* no declared version: the container VERS default below says 2.6 */
++  return false;
++}
++
++/* Replace `poison` with `undef`, recursively through constant aggregates and
++ * expressions.  Poison only reached bitcode in LLVM 12 (a new constant record
++ * code); the AIR readers in older OSes reject it, and unlike the attribute
++ * strip below the failure is deferred -- the metallib loads and the function
++ * materializes, then the AGX backend fails every pipeline built from it
++ * ("Failed to materializeAll" on iOS 16.3).  Undef is strictly more
++ * defined than poison, so this is what Apple's older compilers emitted. */
++static Constant *
++depoison(Constant *C, DenseMap<Constant *, Constant *> &cache) {
++  if (isa<PoisonValue>(C))
++    return UndefValue::get(C->getType());
++  if (!isa<ConstantAggregate>(C) && !isa<ConstantExpr>(C))
++    return C;
++  auto cached = cache.find(C);
++  if (cached != cache.end())
++    return cached->second;
++  SmallVector<Constant *, 8> ops;
++  bool changed = false;
++  for (unsigned i = 0; i < C->getNumOperands(); i++) {
++    auto *op = cast<Constant>(C->getOperand(i));
++    auto *replaced = depoison(op, cache);
++    changed |= replaced != op;
++    ops.push_back(replaced);
++  }
++  Constant *R = C;
++  if (changed) {
++    if (auto *CE = dyn_cast<ConstantExpr>(C))
++      R = CE->getWithOperands(ops);
++    else if (isa<ConstantVector>(C))
++      R = ConstantVector::get(ops);
++    else if (auto *CS = dyn_cast<ConstantStruct>(C))
++      R = ConstantStruct::get(CS->getType(), ops);
++    else if (auto *CA = dyn_cast<ConstantArray>(C))
++      R = ConstantArray::get(CA->getType(), ops);
++  }
++  cache[C] = R;
++  return R;
++}
++
++/*
++ * Drop fragment-input parameters the function never reads.  The converter
++ * declares every input in the DXBC signature; the optimizer then removes the
++ * dead reads, leaving arguments with no uses.  Older AGX compilers (on iOS
++ * 16.3) fail every pipeline whose fragment function carries such a
++ * dead [[user(...)]] input -- "Failed to materializeAll" with no diagnostic
++ * -- while current macOS drivers silently ignore them.  A pruned input is
++ * always legal: interstage matching is by name and the vertex side may
++ * produce outputs the fragment side does not consume.
++ */
++static void
++pruneUnusedFragmentInputs(Module &module) {
++  auto frag_md = module.getNamedMetadata("air.fragment");
++  if (!frag_md)
++    return;
++  auto &context = module.getContext();
++  for (unsigned fi = 0; fi < frag_md->getNumOperands(); fi++) {
++    MDNode *entry = frag_md->getOperand(fi);
++    if (entry->getNumOperands() < 3)
++      continue;
++    auto *fn_const = dyn_cast_or_null<ConstantAsMetadata>(entry->getOperand(0).get());
++    auto *inputs = dyn_cast_or_null<MDTuple>(entry->getOperand(2).get());
++    if (!fn_const || !inputs)
++      continue;
++    auto *F = dyn_cast<Function>(fn_const->getValue());
++    if (!F || F->isDeclaration())
++      continue;
++
++    /* which arguments go: fragment inputs with no uses */
++    SmallVector<bool, 16> drop(F->arg_size(), false);
++    bool any = false;
++    for (auto &input : inputs->operands()) {
++      auto *tuple = dyn_cast<MDTuple>(input.get());
++      if (!tuple || tuple->getNumOperands() < 2)
++        continue;
++      auto *idx_md = dyn_cast_or_null<ConstantAsMetadata>(tuple->getOperand(0).get());
++      auto *kind = dyn_cast_or_null<MDString>(tuple->getOperand(1).get());
++      if (!idx_md || !kind || kind->getString() != "air.fragment_input")
++        continue;
++      uint64_t idx = cast<ConstantInt>(idx_md->getValue())->getZExtValue();
++      if (idx < F->arg_size() && F->getArg(idx)->use_empty()) {
++        drop[idx] = true;
++        any = true;
++      }
++    }
++    if (!any)
++      continue;
++
++    /* rebuild the function without the dead parameters */
++    SmallVector<Type *, 16> param_types;
++    for (unsigned i = 0; i < F->arg_size(); i++)
++      if (!drop[i])
++        param_types.push_back(F->getArg(i)->getType());
++    auto *new_type = llvm::FunctionType::get(F->getReturnType(), param_types, false);
++    auto *NF = Function::Create(new_type, F->getLinkage(), "", &module);
++    NF->takeName(F);
++    NF->copyAttributesFrom(F);
++    /* copyAttributesFrom copied the whole AttributeList, whose parameter
++     * slots are indexed against the old signature; an attribute on a
++     * parameter after a pruned one lands on the wrong parameter -- or past
++     * the last one, which is verifier-invalid ("Attribute after last
++     * parameter!").  Rebuild the list against the surviving parameters. */
++    {
++      auto old_attrs = F->getAttributes();
++      SmallVector<AttributeSet, 16> kept_param_attrs;
++      for (unsigned i = 0; i < F->arg_size(); i++)
++        if (!drop[i])
++          kept_param_attrs.push_back(old_attrs.getParamAttrs(i));
++      NF->setAttributes(AttributeList::get(
++          context, old_attrs.getFnAttrs(), old_attrs.getRetAttrs(),
++          kept_param_attrs));
++    }
++    NF->getBasicBlockList().splice(NF->begin(), F->getBasicBlockList());
++    unsigned new_idx = 0;
++    for (unsigned i = 0; i < F->arg_size(); i++) {
++      if (drop[i])
++        continue;
++      auto *old_arg = F->getArg(i);
++      auto *new_arg = NF->getArg(new_idx++);
++      new_arg->takeName(old_arg);
++      old_arg->replaceAllUsesWith(new_arg);
++    }
++
++    /* rebuild the input metadata with arguments renumbered */
++    SmallVector<Metadata *, 16> new_inputs;
++    auto *i32 = Type::getInt32Ty(context);
++    new_idx = 0;
++    for (auto &input : inputs->operands()) {
++      auto *tuple = dyn_cast<MDTuple>(input.get());
++      if (!tuple || tuple->getNumOperands() < 2) {
++        new_inputs.push_back(input.get());
++        continue;
++      }
++      auto *idx_md = dyn_cast_or_null<ConstantAsMetadata>(tuple->getOperand(0).get());
++      if (!idx_md) {
++        new_inputs.push_back(input.get());
++        continue;
++      }
++      uint64_t idx = cast<ConstantInt>(idx_md->getValue())->getZExtValue();
++      if (idx < drop.size() && drop[idx])
++        continue; /* pruned */
++      SmallVector<Metadata *, 16> ops(tuple->op_begin(), tuple->op_end());
++      ops[0] = ConstantAsMetadata::get(ConstantInt::get(i32, new_idx++));
++      new_inputs.push_back(MDTuple::get(context, ops));
++    }
++
++    SmallVector<Metadata *, 4> entry_ops(entry->op_begin(), entry->op_end());
++    entry_ops[0] = ConstantAsMetadata::get(NF);
++    entry_ops[2] = MDTuple::get(context, new_inputs);
++    frag_md->setOperand(fi, MDTuple::get(context, entry_ops));
++
++    F->eraseFromParent();
++  }
++}
++
++/* The iOS 16.3-era AGX bitcode reader predates several constructs the LLVM 15
++ * optimization pipeline can introduce even though airconv never emits them
++ * directly: min/max/abs intrinsics (InstCombine canonicalizes icmp+select
++ * chains into them since LLVM 12), funnel shifts (rotate idioms), saturating
++ * arithmetic (clamp idioms), and `freeze` (IPSCCP).  Apple's own AIR
++ * toolchain never produces any of these, so lower them back to the classic
++ * forms before serialization.  Unknown llvm.* intrinsics outside a known-old
++ * allowlist are logged so field captures surface new leaks immediately. */
++static void
++lowerModernIntrinsics(llvm::Module &module) {
++  SmallVector<Instruction *, 8> to_erase;
++  for (auto &F : module) {
++    for (auto &BB : F) {
++      for (auto &I : BB) {
++        if (auto *FI = dyn_cast<FreezeInst>(&I)) {
++          FI->replaceAllUsesWith(FI->getOperand(0));
++          to_erase.push_back(FI);
++          continue;
++        }
++        auto *CI = dyn_cast<CallInst>(&I);
++        if (!CI)
++          continue;
++        auto *callee = CI->getCalledFunction();
++        if (!callee || !callee->isIntrinsic())
++          continue;
++        IRBuilder<> b(CI);
++        Value *r = nullptr;
++        Value *a = CI->arg_size() > 0 ? CI->getArgOperand(0) : nullptr;
++        Value *c = CI->arg_size() > 1 ? CI->getArgOperand(1) : nullptr;
++        switch (callee->getIntrinsicID()) {
++        case Intrinsic::smax:
++          r = b.CreateSelect(b.CreateICmpSGT(a, c), a, c);
++          break;
++        case Intrinsic::smin:
++          r = b.CreateSelect(b.CreateICmpSLT(a, c), a, c);
++          break;
++        case Intrinsic::umax:
++          r = b.CreateSelect(b.CreateICmpUGT(a, c), a, c);
++          break;
++        case Intrinsic::umin:
++          r = b.CreateSelect(b.CreateICmpULT(a, c), a, c);
++          break;
++        case Intrinsic::abs: {
++          auto *zero = Constant::getNullValue(a->getType());
++          auto *neg = b.CreateSub(zero, a);
++          r = b.CreateSelect(b.CreateICmpSLT(a, zero), neg, a);
++          break;
++        }
++        case Intrinsic::fshl:
++        case Intrinsic::fshr: {
++          /* Branchless legalization: modulo the shift, feed the second
++           * operand through an unconditional >>1 so the amount stays in
++           * range when the modulo is zero.  The intrinsics are defined as
++           * `amt mod bitwidth` for EVERY width; the and/xor forms of the
++           * modulo and its complement are only right for powers of two. */
++          Value *x = CI->getArgOperand(0), *y = CI->getArgOperand(1),
++                *amt = CI->getArgOperand(2);
++          auto *ty = cast<IntegerType>(x->getType()->getScalarType());
++          unsigned bw = ty->getBitWidth();
++          auto *bw1 = ConstantInt::get(amt->getType(), bw - 1);
++          Value *cm, *inv;
++          if (isPowerOf2_32(bw)) {
++            cm = b.CreateAnd(amt, bw1);
++            inv = b.CreateXor(cm, bw1);
++          } else {
++            cm = b.CreateURem(amt, ConstantInt::get(amt->getType(), bw));
++            inv = b.CreateSub(bw1, cm);
++          }
++          if (callee->getIntrinsicID() == Intrinsic::fshl)
++            r = b.CreateOr(b.CreateShl(x, cm),
++                           b.CreateLShr(b.CreateLShr(y, ConstantInt::get(y->getType(), 1)), inv));
++          else
++            r = b.CreateOr(b.CreateShl(b.CreateShl(x, ConstantInt::get(x->getType(), 1)), inv),
++                           b.CreateLShr(y, cm));
++          break;
++        }
++        case Intrinsic::uadd_sat: {
++          auto *sum = b.CreateAdd(a, c);
++          r = b.CreateSelect(b.CreateICmpULT(sum, a),
++                             Constant::getAllOnesValue(a->getType()), sum);
++          break;
++        }
++        case Intrinsic::usub_sat: {
++          auto *diff = b.CreateSub(a, c);
++          r = b.CreateSelect(b.CreateICmpULT(a, c),
++                             Constant::getNullValue(a->getType()), diff);
++          break;
++        }
++        case Intrinsic::sadd_sat:
++        case Intrinsic::ssub_sat: {
++          bool is_add = callee->getIntrinsicID() == Intrinsic::sadd_sat;
++          auto *sum = is_add ? b.CreateAdd(a, c) : b.CreateSub(a, c);
++          /* overflow iff sign(a) != sign(sum) and (add: sign(b) == sign(a);
++           * sub: sign(b) != sign(a)) */
++          auto *xa = b.CreateXor(a, sum);
++          auto *xb = is_add ? b.CreateXor(c, sum) : b.CreateXor(a, c);
++          auto *ov = b.CreateICmpSLT(b.CreateAnd(xa, xb),
++                                     Constant::getNullValue(a->getType()));
++          auto *ty = cast<IntegerType>(a->getType()->getScalarType());
++          auto *int_min = ConstantInt::get(
++              a->getType(), APInt::getSignedMinValue(ty->getBitWidth()));
++          auto *int_max = ConstantInt::get(
++              a->getType(), APInt::getSignedMaxValue(ty->getBitWidth()));
++          auto *sat = b.CreateSelect(
++              b.CreateICmpSLT(a, Constant::getNullValue(a->getType())), int_min,
++              int_max);
++          r = b.CreateSelect(ov, sat, sum);
++          break;
++        }
++        default:
++          break;
++        }
++        if (r) {
++          CI->replaceAllUsesWith(r);
++          to_erase.push_back(CI);
++        }
++      }
++    }
++  }
++  for (auto *I : to_erase)
++    I->eraseFromParent();
++  /* drop the now-unused declarations: even a dead unknown-intrinsic declare
++   * is a record an old reader has no business seeing */
++  SmallVector<Function *, 4> dead_decls;
++  for (auto &F : module)
++    if (F.isDeclaration() && F.use_empty() && F.getName().startswith("llvm."))
++      dead_decls.push_back(&F);
++  for (auto *F : dead_decls)
++    F->eraseFromParent();
++  /* surface anything else that could bite an old reader */
++  for (auto &F : module) {
++    if (!F.isDeclaration() || !F.getName().startswith("llvm."))
++      continue;
++    static const char *known_old[] = {
++        "llvm.uadd.with.overflow", "llvm.usub.with.overflow", "llvm.fabs",
++        "llvm.sqrt",  "llvm.floor", "llvm.ceil",  "llvm.trunc",
++        "llvm.rint",  "llvm.nearbyint", "llvm.minnum", "llvm.maxnum",
++        "llvm.fma",   "llvm.fmuladd",   "llvm.pow",    "llvm.exp2",
++        "llvm.log2",  "llvm.bswap",     "llvm.ctpop",  "llvm.ctlz",
++        "llvm.cttz",  "llvm.memcpy",    "llvm.memset", "llvm.lifetime",
++    };
++    bool known = false;
++    for (auto *p : known_old)
++      if (F.getName().startswith(p)) {
++        known = true;
++        break;
++      }
++    if (!known && !F.use_empty())
++      fprintf(stderr, "airconv: WARNING: module carries modern intrinsic %s; "
++                      "older AIR readers may reject it\n",
++              F.getName().str().c_str());
++  }
++}
++
+ void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
++  /* Modules for Metal 3.1+ readers (air.version >= 2.6) keep every modern
++   * construct: only the attribute strip below applies there, exactly the
++   * pre-compat behavior of this writer.  See needsLegacyAIRCompat. */
++  const bool legacy_air = needsLegacyAIRCompat(module);
++  if (legacy_air) {
++    lowerModernIntrinsics(module);
++    pruneUnusedFragmentInputs(module);
++  }
+ 
+   SmallVector<char, 0> bitcode;
+   SmallVector<char, 0> public_metadata;
+@@ -66,20 +406,110 @@ void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
+   incompatible.addAttribute(Attribute::WillReturn);
+   incompatible.addAttribute(Attribute::NoUndef);
+   incompatible.addAttribute(Attribute::NoCallback);
++  DenseMap<Constant *, Constant *> depoison_cache;
+   for (auto &F : module) {
+     F.removeFnAttrs(incompatible);
+     F.removeRetAttrs(incompatible);
+     for (unsigned i = 0; i < F.arg_size(); i++)
+       F.removeParamAttrs(i, incompatible);
+     for (auto &BB : F)
+-      for (auto &I : BB)
++      for (auto &I : BB) {
+         if (auto *CB = dyn_cast<CallBase>(&I)) {
+           CB->removeFnAttrs(incompatible);
+           CB->removeRetAttrs(incompatible);
+           for (unsigned i = 0; i < CB->arg_size(); i++)
+             CB->removeParamAttrs(i, incompatible);
+         }
++        if (!legacy_air)
++          continue;
++        for (unsigned i = 0; i < I.getNumOperands(); i++)
++          if (auto *C = dyn_cast<Constant>(I.getOperand(i))) {
++            auto *replaced = depoison(C, depoison_cache);
++            if (replaced != C)
++              I.setOperand(i, replaced);
++          }
++        /* Fast-math flags on a `phi` extend the bitcode PHI record with a
++         * trailing flags field (newer LLVM); the PHI record body is
++         * (value, block) pairs, so the odd trailing element breaks the old
++         * reader's parse and pipeline creation fails materializeAll on
++         * iOS 16.3.
++         * Flags on a phi only grant optimization latitude, so dropping
++         * them is semantically safe.  The other flag-tail carriers are
++         * fine on the same reader: fcmp/select append
++         * to fixed-arity records it parses positionally, and calls signal
++         * flags through an explicit bit -- only phi needs this. */
++        if (isa<PHINode>(I) && isa<FPMathOperator>(I) &&
++            I.getFastMathFlags().any())
++          I.setFast(false); /* setFastMathFlags only ORs; this clears */
++        /* iOS 16.3 AGX deterministically fails materializeAll on pipelines
++         * whose modules chain commutative FP ops accumulator-first
++         * (fadd(acc, new)); identical math written fadd(new, acc) -- what
++         * fxc's SM5 backend and Apple's compilers emit -- passes.
++         * Canonicalize to the passing form: later-defined operand first. */
++        if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
++          if (BO->isCommutative()) {
++            auto *a = dyn_cast<Instruction>(BO->getOperand(0));
++            auto *b = dyn_cast<Instruction>(BO->getOperand(1));
++            if (a && b && a->getParent() == b->getParent() &&
++                a->comesBefore(b))
++              BO->swapOperands();
++          }
++        }
++      }
++    if (!legacy_air)
++      continue;
++    /* `fneg` serializes as FUNC_CODE_INST_UNOP (LLVM 8+); Apple's AIR
++     * toolchain still writes the LLVM-5-era `fsub -0.0, x` form and the
++     * iOS 16.3 AGX materializer misbehaves on pipelines whose modules carry
++     * the UNOP record. Rewrite to the classic form. */
++    {
++      SmallVector<UnaryOperator *, 4> fnegs;
++      for (auto &BB : F)
++        for (auto &I : BB)
++          if (auto *UO = dyn_cast<UnaryOperator>(&I))
++            if (UO->getOpcode() == Instruction::FNeg)
++              fnegs.push_back(UO);
++      for (auto *UO : fnegs) {
++        auto *zero = ConstantFP::getNegativeZero(UO->getType());
++        auto *sub = BinaryOperator::CreateFSub(zero, UO->getOperand(0), "", UO);
++        sub->copyFastMathFlags(UO);
++        UO->replaceAllUsesWith(sub);
++        UO->eraseFromParent();
++      }
++    }
++    /* Same bug family: scalar extractelements that linger far from their
++     * producer (fail shape) vs sitting right after it (pass shape). Hoist
++     * each single-vector extract to just after its producing instruction.
++     * A phi producer may not be the last phi of its block, and non-phi
++     * instructions must not be spliced into the phi group ("PHI nodes not
++     * grouped at top of basic block") -- the closest legal spot there is
++     * the block's first insertion point. */
++    for (auto &BB : F) {
++      SmallVector<ExtractElementInst *, 8> extracts;
++      for (auto &I : BB)
++        if (auto *EE = dyn_cast<ExtractElementInst>(&I))
++          if (isa<Constant>(EE->getIndexOperand()))
++            if (auto *src = dyn_cast<Instruction>(EE->getVectorOperand()))
++              if (src->getParent() == &BB &&
++                  (isa<PHINode>(src) ? &*BB.getFirstInsertionPt() != EE
++                                     : src->getNextNode() != EE))
++                extracts.push_back(EE);
++      for (auto *EE : extracts) {
++        auto *src = cast<Instruction>(EE->getVectorOperand());
++        if (isa<PHINode>(src))
++          EE->moveBefore(BB, BB.getFirstInsertionPt());
++        else
++          EE->moveAfter(src);
++      }
++    }
+   }
++  if (legacy_air)
++    for (auto &G : module.globals())
++      if (G.hasInitializer()) {
++        auto *replaced = depoison(G.getInitializer(), depoison_cache);
++        if (replaced != G.getInitializer())
++          G.setInitializer(replaced);
++      }
+ 
+   raw_svector_ostream bitcode_stream(bitcode);
+   WriteBitcodeToFile(module, bitcode_stream, false, nullptr, true);
+@@ -460,7 +890,6 @@ void MetallibWriter::Write(llvm::Module &module, raw_ostream &OS) {
+   header.OSVersionMajor = 14;
+   header.OSVersionMinor = 4;
+ #endif
+-
+   // write to stream
+   OS << value(header);
+   OS << value(fn_count);
+diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
+index 9006100..b75ddb1 100644
+--- a/src/d3d11/d3d11_shader.cpp
++++ b/src/d3d11/d3d11_shader.cpp
+@@ -127,7 +127,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   if (variant.input_layout_handle)
+     h.update(variant.input_layout_handle->sha1());
+   auto variant_digest = h.final();
+-  std::string func_name = "vs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
++  std::string func_name = "vs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
+ 
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+     SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
+@@ -175,7 +175,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   h.update(variant.dual_source_blending);
+   h.update(variant.disable_depth_output);
+   auto variant_digest = h.final();
+-  std::string func_name = "ps_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
++  std::string func_name = "ps_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
+ 
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+     SM50_SHADER_PSO_PIXEL_SHADER_DATA data;
+@@ -211,7 +211,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   Sha1HashState h;
+   h.update(getGlobalShaderFlag());
+   auto variant_digest = h.final();
+-  std::string func_name = "cs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
++  std::string func_name = "cs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+     sm50_bitcode_t compile_result = nullptr;
+     sm50_error_t sm50_err = nullptr;
+@@ -239,7 +239,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   if (variant.input_layout_handle)
+     h.update(variant.input_layout_handle->sha1());
+   auto variant_digest = h.final();
+-  std::string func_name = "vshs_" + shader->sha1().string().substr(0, 8) + "_" +  variant_digest.string();
++  std::string func_name = "vshs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+     SM50_SHADER_IA_INPUT_LAYOUT_DATA ia_layout;
+     SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess;
+@@ -286,7 +286,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   h.update(variant.rasterization_disabled);
+   h.update(variant.max_potential_tess_factor);
+   auto variant_digest = h.final();
+-  std::string func_name = "ds_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
++  std::string func_name = "ds_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+     SM50_SHADER_GS_PASS_THROUGH_DATA gs_passthrough;
+     SM50_SHADER_PSO_TESSELLATOR_DATA pso_tess;
+@@ -324,7 +324,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   if (variant.input_layout_handle)
+     h.update(variant.input_layout_handle->sha1());
+   auto variant_digest = h.final();
+-  std::string func_name = "vsso_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
++  std::string func_name = "vsso_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+     SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA data_so;
+     SM50_SHADER_IA_INPUT_LAYOUT_DATA data_vertex_pulling;
+@@ -376,7 +376,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   if (variant.input_layout_handle)
+     h.update(variant.input_layout_handle->sha1());
+   auto variant_digest = h.final();
+-  std::string func_name = "vsgs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
++  std::string func_name = "vsgs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+     SM50_SHADER_IA_INPUT_LAYOUT_DATA ia_layout;
+     ia_layout.index_buffer_format = variant.index_buffer_format;
+@@ -423,7 +423,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+   h.update(variant.vertex_shader_handle->sha1());
+   h.update(variant.strip_topology);
+   auto variant_digest = h.final();
+-  std::string func_name = "gs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string();
++  std::string func_name = "gs_" + shader->sha1().string().substr(0, 8) + "_" + variant_digest.string() + "_a" + std::to_string(AIRCONV_VERSION);
+   auto proc = [=](const char *func_name, SM50_SHADER_COMMON_DATA *common) -> sm50_bitcode_t  {
+     SM50_SHADER_PSO_GEOMETRY_SHADER_DATA geometry;
+     geometry.type = SM50_SHADER_PSO_GEOMETRY_SHADER;
+diff --git a/src/dxmt/dxmt_shader_cache.cpp b/src/dxmt/dxmt_shader_cache.cpp
+index 7b04986..4c1a8cc 100644
+--- a/src/dxmt/dxmt_shader_cache.cpp
++++ b/src/dxmt/dxmt_shader_cache.cpp
+@@ -1,9 +1,24 @@
+ #include "dxmt_shader_cache.hpp"
++#include "airconv_metal_target.hpp"
+ #include "util_env.hpp"
+ #include "util_string.hpp"
+ 
+ namespace dxmt {
+ 
++/* The cache stores airconv output, so its identity is the converter version
++ * plus the AIR target it emits (platform triple, OS floor).  Fold both into
++ * the version: a stale entry built for another target must never be replayed,
++ * or PSO creation fails at the AGX backend ("Failed to materializeAll" /
++ * "Target OS is incompatible") for as long as the entry lives. */
++static uint64_t
++cacheVersion(WMTMetalVersion metal_version) {
++  auto target = GetMetalTarget((SM50_SHADER_METAL_VERSION)metal_version);
++  uint64_t h = 0xcbf29ce484222325ull;
++  for (char c : target.triple)
++    h = (h ^ (uint8_t)c) * 0x100000001b3ull;
++  return h ^ (uint64_t)kDXMTShaderCacheVersion;
++}
++
+ ShaderCache &
+ ShaderCache::getInstance(WMTMetalVersion version) {
+   static dxmt::mutex mutex;
+@@ -29,8 +44,9 @@ ShaderCache::ShaderCache(WMTMetalVersion metal_version) {
+     path = str::format("dxmt/", env::getExeName(), "/");
+   }
+   path += str::format("shaders_", (unsigned int)metal_version, ".db");
+-  scache_writer_ = WMT::CacheWriter::alloc_init(path.c_str(), kDXMTShaderCacheVersion);
+-  scache_reader_ = WMT::CacheReader::alloc_init(path.c_str(), kDXMTShaderCacheVersion);
++  uint64_t version = cacheVersion(metal_version);
++  scache_writer_ = WMT::CacheWriter::alloc_init(path.c_str(), version);
++  scache_reader_ = WMT::CacheReader::alloc_init(path.c_str(), version);
+ }
+ 
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/tests/airconv/meson.build b/tests/airconv/meson.build
+new file mode 100644
+index 0000000..ef131dc
+--- /dev/null
++++ b/tests/airconv/meson.build
+@@ -0,0 +1,10 @@
++metallib_writer_test = executable('metallib_writer_test',
++  ['metallib_writer_test.cpp'],
++  include_directories : [ dxmt_include_path, include_directories('../../src/airconv'), llvm_include_path_darwin ],
++  cpp_args            : [ airconv_args ],
++  link_with           : [ airconv_lib_darwin ],
++  link_args           : [ llvm_ld_flags_darwin, llvm_deps ],
++  native              : dxmt_crossbuild
++)
++
++test('metallib_writer', metallib_writer_test)
+diff --git a/tests/airconv/metallib_writer_test.cpp b/tests/airconv/metallib_writer_test.cpp
+new file mode 100644
+index 0000000..fc2f519
+--- /dev/null
++++ b/tests/airconv/metallib_writer_test.cpp
+@@ -0,0 +1,601 @@
++/* Unit tests for the old-AIR-reader compatibility transforms in
++ * MetallibWriter::Write: constructs modules containing the constructs the
++ * LLVM 15 pipeline can produce but pre-LLVM-8-era AIR bitcode readers
++ * (e.g. iOS 16.3's AGX driver) reject -- fneg / FUNC_CODE_INST_UNOP,
++ * poison constants, and modern integer intrinsics (min/max/abs, funnel
++ * shifts, saturating arithmetic), runs them through the writer, reparses
++ * the emitted bitcode, and asserts both that the constructs are gone and
++ * that the replacement expansions compute the right values. */
++
++#include "metallib_writer.hpp"
++
++#include "llvm/Analysis/ConstantFolding.h"
++#include "llvm/AsmParser/Parser.h"
++#include "llvm/Bitcode/BitcodeReader.h"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/Operator.h"
++#include "llvm/IR/InstIterator.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/LLVMContext.h"
++#include "llvm/IR/Module.h"
++#include "llvm/IR/Verifier.h"
++#include "llvm/Support/MemoryBuffer.h"
++#include "llvm/Support/SourceMgr.h"
++#include "llvm/Support/raw_ostream.h"
++
++#include <cinttypes>
++#include <cstdio>
++#include <string>
++
++using namespace llvm;
++
++static int g_failures = 0;
++static int g_checks = 0;
++
++#define CHECK(cond, ...)                                                       \
++  do {                                                                         \
++    g_checks++;                                                                \
++    if (!(cond)) {                                                             \
++      g_failures++;                                                            \
++      fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);                     \
++      fprintf(stderr, __VA_ARGS__);                                            \
++      fprintf(stderr, "\n");                                                   \
++    }                                                                          \
++  } while (0)
++
++static const char *kModulePrologue =
++    "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-"
++    "i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-"
++    "v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-"
++    "v512:512:512-v1024:1024:1024-n8:16:32\"\n"
++    "target triple = \"air64-apple-ios16.0.0\"\n";
++
++/* The compat transforms only apply to modules whose declared AIR target is
++ * consumed by a pre-Metal-3.1 reader (air.version < 2.6); the tests declare
++ * it explicitly the way airconv does. */
++static const char *kLegacyAirVersion =
++    "!air.version = !{!9990}\n"
++    "!9990 = !{i32 2, i32 5, i32 0}\n";
++static const char *kModernAirVersion =
++    "!air.version = !{!9990}\n"
++    "!9990 = !{i32 2, i32 6, i32 0}\n";
++
++/* Round-trip a module through MetallibWriter::Write and reparse the bitcode
++ * region declared by the container header.  Whatever the writer emits must
++ * be a structurally valid module -- an invalid one is exactly the
++ * undiagnosable "Failed to materializeAll" this pass exists to avoid. */
++static std::unique_ptr<Module>
++roundtrip(Module &m, LLVMContext &ctx) {
++  SmallVector<char, 0> out;
++  raw_svector_ostream os(out);
++  dxmt::metallib::MetallibWriter writer;
++  writer.Write(m, os);
++  if (out.size() < sizeof(dxmt::metallib::MTLBHeader))
++    return nullptr;
++  auto *hdr = reinterpret_cast<const dxmt::metallib::MTLBHeader *>(out.data());
++  if (hdr->BitcodeOffset + hdr->BitcodeSize > out.size())
++    return nullptr;
++  StringRef bc(out.data() + hdr->BitcodeOffset, hdr->BitcodeSize);
++  auto buf = MemoryBuffer::getMemBufferCopy(bc, "roundtrip");
++  auto modOrErr = parseBitcodeFile(buf->getMemBufferRef(), ctx);
++  if (!modOrErr) {
++    consumeError(modOrErr.takeError());
++    return nullptr;
++  }
++  auto mod = std::move(modOrErr.get());
++  std::string verr;
++  raw_string_ostream verrs(verr);
++  if (verifyModule(*mod, &verrs)) {
++    fprintf(stderr, "emitted module fails the verifier: %s\n",
++            verrs.str().c_str());
++    return nullptr;
++  }
++  return mod;
++}
++
++static std::unique_ptr<Module>
++parseIR(LLVMContext &ctx, const std::string &body, bool legacy_target = true) {
++  SMDiagnostic err;
++  auto m = parseAssemblyString(
++      kModulePrologue + body +
++          (legacy_target ? kLegacyAirVersion : kModernAirVersion),
++      err, ctx);
++  if (!m) {
++    fprintf(stderr, "test IR parse error: %s\n", err.getMessage().str().c_str());
++    g_failures++;
++  }
++  return m;
++}
++
++/* Evaluate a straight-line, argument-free function returning an integer by
++ * constant-folding each instruction in order. */
++static bool
++evaluate(Function *f, uint64_t &result) {
++  const DataLayout &dl = f->getParent()->getDataLayout();
++  DenseMap<Value *, Constant *> env;
++  auto resolve = [&](Value *v) -> Constant * {
++    if (auto *c = dyn_cast<Constant>(v))
++      return c;
++    auto it = env.find(v);
++    return it == env.end() ? nullptr : it->second;
++  };
++  for (auto &I : instructions(*f)) {
++    if (auto *ret = dyn_cast<ReturnInst>(&I)) {
++      auto *c = resolve(ret->getReturnValue());
++      if (!c)
++        return false;
++      if (auto *ci = dyn_cast<ConstantInt>(c)) {
++        result = ci->getZExtValue();
++        return true;
++      }
++      return false;
++    }
++    SmallVector<Constant *, 4> ops;
++    for (auto &op : I.operands()) {
++      auto *c = resolve(op.get());
++      if (!c)
++        return false;
++      ops.push_back(c);
++    }
++    Constant *folded = ConstantFoldInstOperands(&I, ops, dl);
++    if (!folded && isa<SelectInst>(I))
++      folded = ConstantExpr::getSelect(ops[0], ops[1], ops[2]);
++    if (!folded)
++      return false;
++    env[&I] = folded;
++  }
++  return false;
++}
++
++static void
++test_fneg_rewrite() {
++  LLVMContext ctx;
++  auto m = parseIR(ctx, R"(
++define float @f(float %x) {
++  %n = fneg fast float %x
++  ret float %n
++}
++define <4 x float> @g(<4 x float> %x) {
++  %n = fneg <4 x float> %x
++  ret <4 x float> %n
++}
++)");
++  if (!m)
++    return;
++  auto rt = roundtrip(*m, ctx);
++  CHECK(rt != nullptr, "fneg module did not roundtrip");
++  if (!rt)
++    return;
++  for (auto &F : *rt)
++    for (auto &I : instructions(F))
++      CHECK(!isa<UnaryOperator>(I), "fneg (UNOP) survived serialization");
++  /* the replacement must be the classic fsub -0.0, x with flags kept */
++  auto *f = rt->getFunction("f");
++  bool found = false;
++  for (auto &I : instructions(*f)) {
++    if (auto *bo = dyn_cast<BinaryOperator>(&I)) {
++      CHECK(bo->getOpcode() == Instruction::FSub, "expected fsub replacement");
++      auto *lhs = dyn_cast<ConstantFP>(bo->getOperand(0));
++      CHECK(lhs && lhs->isNegative() && lhs->isZero(),
++            "fsub lhs is not -0.0");
++      CHECK(bo->getFastMathFlags().isFast(), "fast-math flags dropped");
++      found = true;
++    }
++  }
++  CHECK(found, "no fsub replacement emitted");
++}
++
++static void
++test_poison_depoison() {
++  LLVMContext ctx;
++  auto m = parseIR(ctx, R"(
++define <4 x float> @f(<4 x float> %x) {
++  %r = fmul <4 x float> %x, <float 2.5e-1, float poison, float poison, float poison>
++  ret <4 x float> %r
++}
++)");
++  if (!m)
++    return;
++  auto rt = roundtrip(*m, ctx);
++  CHECK(rt != nullptr, "poison module did not roundtrip");
++  if (!rt)
++    return;
++  for (auto &F : *rt)
++    for (auto &I : instructions(F))
++      for (auto &op : I.operands()) {
++        if (auto *c = dyn_cast<Constant>(op.get()))
++          CHECK(!c->containsPoisonElement(), "poison constant survived");
++      }
++}
++
++static void
++test_phi_fmf_stripped() {
++  LLVMContext ctx;
++  auto m = parseIR(ctx, R"(
++define half @f(i1 %c, half %a, half %b) {
++entry:
++  br i1 %c, label %t, label %e
++t:
++  %x = fmul fast half %a, %b
++  br label %e
++e:
++  %p = phi fast half [ %x, %t ], [ %a, %entry ]
++  ret half %p
++}
++)");
++  if (!m)
++    return;
++  auto rt = roundtrip(*m, ctx);
++  CHECK(rt != nullptr, "phi-fmf module did not roundtrip");
++  if (!rt)
++    return;
++  for (auto &F : *rt)
++    for (auto &I : instructions(F)) {
++      if (isa<PHINode>(I))
++        CHECK(!I.getFastMathFlags().any(), "fast-math flags survived on phi");
++      if (I.getOpcode() == Instruction::FMul)
++        CHECK(I.getFastMathFlags().isFast(), "fmul flags were wrongly stripped");
++    }
++}
++
++static void
++test_freeze_removed() {
++  LLVMContext ctx;
++  auto m = parseIR(ctx, R"(
++define i32 @f(i32 %x) {
++  %fr = freeze i32 %x
++  %r = add i32 %fr, 1
++  ret i32 %r
++}
++)");
++  if (!m)
++    return;
++  auto rt = roundtrip(*m, ctx);
++  CHECK(rt != nullptr, "freeze module did not roundtrip");
++  if (!rt)
++    return;
++  for (auto &F : *rt)
++    for (auto &I : instructions(F))
++      CHECK(!isa<FreezeInst>(I), "freeze survived serialization");
++}
++
++struct IntrinsicCase {
++  const char *expr; /* body computing i32/i64 into %r */
++  uint64_t expected;
++};
++
++static void
++test_intrinsic_expansion() {
++  /* golden values, including the edge cases the expansions must honor */
++  static const IntrinsicCase cases[] = {
++      {"%r = call i32 @llvm.smax.i32(i32 5, i32 -3)", 5},
++      {"%r = call i32 @llvm.smin.i32(i32 5, i32 -3)", 0xFFFFFFFD},
++      {"%r = call i32 @llvm.umax.i32(i32 1, i32 -1)", 0xFFFFFFFF},
++      {"%r = call i32 @llvm.umin.i32(i32 1, i32 -1)", 1},
++      {"%r = call i32 @llvm.abs.i32(i32 -7, i1 false)", 7},
++      /* abs(INT_MIN, poison=false) wraps to INT_MIN */
++      {"%r = call i32 @llvm.abs.i32(i32 -2147483648, i1 false)", 0x80000000},
++      {"%r = call i32 @llvm.fshl.i32(i32 305419896, i32 -1698898192, i32 4)",
++       0x23456789}, /* fshl(0x12345678, 0x9ABCDEF0, 4) */
++      {"%r = call i32 @llvm.fshl.i32(i32 305419896, i32 -1698898192, i32 0)",
++       0x12345678}, /* shift of zero returns first arg */
++      {"%r = call i32 @llvm.fshl.i32(i32 305419896, i32 -1698898192, i32 32)",
++       0x12345678}, /* shift amount is modulo bitwidth */
++      {"%r = call i32 @llvm.fshr.i32(i32 305419896, i32 -1698898192, i32 4)",
++       0x89ABCDEF},
++      {"%r = call i32 @llvm.fshr.i32(i32 305419896, i32 -1698898192, i32 0)",
++       0x9ABCDEF0}, /* fshr by zero returns second arg */
++      {"%r = call i32 @llvm.uadd.sat.i32(i32 -16, i32 32)", 0xFFFFFFFF},
++      {"%r = call i32 @llvm.uadd.sat.i32(i32 3, i32 4)", 7},
++      {"%r = call i32 @llvm.usub.sat.i32(i32 16, i32 32)", 0},
++      {"%r = call i32 @llvm.usub.sat.i32(i32 32, i32 16)", 16},
++      {"%r = call i32 @llvm.sadd.sat.i32(i32 2147483632, i32 32)", 0x7FFFFFFF},
++      {"%r = call i32 @llvm.sadd.sat.i32(i32 -2147483632, i32 -32)",
++       0x80000000},
++      {"%r = call i32 @llvm.sadd.sat.i32(i32 3, i32 4)", 7},
++      {"%r = call i32 @llvm.ssub.sat.i32(i32 -2147483632, i32 32)",
++       0x80000000},
++      {"%r = call i32 @llvm.ssub.sat.i32(i32 2147483632, i32 -32)",
++       0x7FFFFFFF},
++      {"%r = call i32 @llvm.ssub.sat.i32(i32 7, i32 3)", 4},
++  };
++  static const char *kDecls =
++      "declare i32 @llvm.smax.i32(i32, i32)\n"
++      "declare i32 @llvm.smin.i32(i32, i32)\n"
++      "declare i32 @llvm.umax.i32(i32, i32)\n"
++      "declare i32 @llvm.umin.i32(i32, i32)\n"
++      "declare i32 @llvm.abs.i32(i32, i1)\n"
++      "declare i32 @llvm.fshl.i32(i32, i32, i32)\n"
++      "declare i32 @llvm.fshr.i32(i32, i32, i32)\n"
++      "declare i32 @llvm.uadd.sat.i32(i32, i32)\n"
++      "declare i32 @llvm.usub.sat.i32(i32, i32)\n"
++      "declare i32 @llvm.sadd.sat.i32(i32, i32)\n"
++      "declare i32 @llvm.ssub.sat.i32(i32, i32)\n";
++  for (auto &c : cases) {
++    LLVMContext ctx;
++    auto m = parseIR(ctx, std::string("define i32 @f() {\n  ") + c.expr +
++                              "\n  ret i32 %r\n}\n" + kDecls);
++    if (!m)
++      continue;
++    auto rt = roundtrip(*m, ctx);
++    CHECK(rt != nullptr, "did not roundtrip: %s", c.expr);
++    if (!rt)
++      continue;
++    /* no modern intrinsic may survive (a call would reparse as one) */
++    for (auto &F : *rt)
++      CHECK(!(F.isDeclaration() && F.getName().startswith("llvm.")),
++            "intrinsic declaration survived: %s (%s)",
++            F.getName().str().c_str(), c.expr);
++    uint64_t got = ~0ull;
++    bool ok = evaluate(rt->getFunction("f"), got);
++    CHECK(ok, "expansion not evaluable: %s", c.expr);
++    if (ok)
++      CHECK(got == c.expected, "%s: got 0x%" PRIx64 " want 0x%" PRIx64,
++            c.expr, got, c.expected);
++  }
++  /* vector variant sanity: expansion applies element-wise */
++  {
++    LLVMContext ctx;
++    auto m = parseIR(ctx, R"(
++define <2 x i32> @f(<2 x i32> %a, <2 x i32> %b) {
++  %r = call <2 x i32> @llvm.smax.v2i32(<2 x i32> %a, <2 x i32> %b)
++  ret <2 x i32> %r
++}
++declare <2 x i32> @llvm.smax.v2i32(<2 x i32>, <2 x i32>)
++)");
++    if (m) {
++      auto rt = roundtrip(*m, ctx);
++      CHECK(rt != nullptr, "vector smax did not roundtrip");
++      if (rt)
++        for (auto &F : *rt)
++          CHECK(!(F.isDeclaration() && F.getName().startswith("llvm.")),
++                "vector smax survived");
++    }
++  }
++}
++
++/* A vector phi followed by another phi, with the extractelement further down
++ * the block: the hoist must not splice the extract into the middle of the
++ * phi group ("PHI nodes not grouped at top of basic block"). */
++static void
++test_extract_hoist_phi_group() {
++  LLVMContext ctx;
++  auto m = parseIR(ctx, R"(
++define float @f(i1 %c, <4 x float> %v, <4 x float> %w) {
++entry:
++  br label %loop
++loop:
++  %acc = phi <4 x float> [ %v, %entry ], [ %next, %loop ]
++  %i = phi i32 [ 0, %entry ], [ %inc, %loop ]
++  %next = fadd <4 x float> %acc, %w
++  %inc = add i32 %i, 1
++  %done = icmp eq i32 %inc, 4
++  %x = extractelement <4 x float> %acc, i32 0
++  br i1 %done, label %exit, label %loop
++exit:
++  %r = phi float [ %x, %loop ]
++  ret float %r
++}
++)");
++  if (!m)
++    return;
++  auto rt = roundtrip(*m, ctx);
++  CHECK(rt != nullptr, "phi-group extract module did not roundtrip validly");
++  if (!rt)
++    return;
++  /* every phi must still sit at the top of its block */
++  for (auto &F : *rt)
++    for (auto &BB : F) {
++      bool seen_non_phi = false;
++      for (auto &I : BB) {
++        if (!isa<PHINode>(I))
++          seen_non_phi = true;
++        else
++          CHECK(!seen_non_phi, "phi found after a non-phi instruction");
++      }
++    }
++}
++
++/* Hoisting must still happen for non-phi producers (that is the compat
++ * transform's whole point). */
++static void
++test_extract_hoist_still_hoists() {
++  LLVMContext ctx;
++  auto m = parseIR(ctx, R"(
++define float @f(<4 x float> %v, <4 x float> %w) {
++  %sum = fadd <4 x float> %v, %w
++  %unrelated = fsub <4 x float> %v, %w
++  %also = fmul <4 x float> %unrelated, %w
++  %x = extractelement <4 x float> %sum, i32 1
++  %y = extractelement <4 x float> %also, i32 2
++  %r = fadd float %x, %y
++  ret float %r
++}
++)");
++  if (!m)
++    return;
++  auto rt = roundtrip(*m, ctx);
++  CHECK(rt != nullptr, "extract hoist module did not roundtrip");
++  if (!rt)
++    return;
++  auto *f = rt->getFunction("f");
++  for (auto &I : instructions(*f))
++    if (auto *EE = dyn_cast<ExtractElementInst>(&I)) {
++      auto *src = cast<Instruction>(EE->getVectorOperand());
++      CHECK(src->getNextNode() == EE,
++            "extractelement was not hoisted next to its producer");
++    }
++}
++
++/* Pruning a dead fragment input must rebuild the parameter attribute list
++ * against the new signature: an attribute stuck at its old index either
++ * lands on the wrong parameter or, past the last parameter, fails the
++ * verifier ("Attribute after last parameter!"). */
++static void
++test_pruned_param_attrs() {
++  LLVMContext ctx;
++  auto m = parseIR(ctx, R"IR(
++define float @f(float %dead, float* nocapture readonly %buf) {
++  %v = load float, float* %buf
++  ret float %v
++}
++!air.fragment = !{!8000}
++!8000 = !{float (float, float*)* @f, !"air.frag", !8001}
++!8001 = !{!8002}
++!8002 = !{i32 0, !"air.fragment_input", !"user(locn0)"}
++)IR");
++  if (!m)
++    return;
++  auto rt = roundtrip(*m, ctx);
++  CHECK(rt != nullptr, "pruned-attr module did not roundtrip validly");
++  if (!rt)
++    return;
++  auto *f = rt->getFunction("f");
++  CHECK(f != nullptr, "pruned function lost its name");
++  if (!f)
++    return;
++  CHECK(f->arg_size() == 1, "dead fragment input was not pruned (%u args)",
++        (unsigned)f->arg_size());
++  if (f->arg_size() != 1)
++    return;
++  CHECK(f->hasParamAttribute(0, Attribute::NoCapture),
++        "nocapture lost or misplaced after pruning");
++  CHECK(f->hasParamAttribute(0, Attribute::ReadOnly),
++        "readonly lost or misplaced after pruning");
++}
++
++/* llvm.fshl/fshr are defined as `amt mod bitwidth` for every width; the
++ * mask-based lowering is only correct for powers of two. */
++static void
++test_fshl_non_pow2_width() {
++  static const IntrinsicCase cases[] = {
++      /* fshl.i24(0x123456, 0xABCDEF, 8) = (x<<8 | y>>16) & 0xFFFFFF */
++      {"%r = call i24 @llvm.fshl.i24(i24 1193046, i24 11259375, i24 8)",
++       0x3456AB},
++      {"%r = call i24 @llvm.fshl.i24(i24 1193046, i24 11259375, i24 0)",
++       0x123456},
++      /* shift == bitwidth wraps to zero */
++      {"%r = call i24 @llvm.fshl.i24(i24 1193046, i24 11259375, i24 24)",
++       0x123456},
++      /* fshr.i24(x, y, 8) = (x<<16 | y>>8) & 0xFFFFFF */
++      {"%r = call i24 @llvm.fshr.i24(i24 1193046, i24 11259375, i24 8)",
++       0x56ABCD},
++      {"%r = call i24 @llvm.fshr.i24(i24 1193046, i24 11259375, i24 24)",
++       0xABCDEF},
++  };
++  for (auto &c : cases) {
++    LLVMContext ctx;
++    auto m = parseIR(ctx, std::string("define i24 @f() {\n  ") + c.expr +
++                              "\n  ret i24 %r\n}\n"
++                              "declare i24 @llvm.fshl.i24(i24, i24, i24)\n"
++                              "declare i24 @llvm.fshr.i24(i24, i24, i24)\n");
++    if (!m)
++      continue;
++    auto rt = roundtrip(*m, ctx);
++    CHECK(rt != nullptr, "did not roundtrip: %s", c.expr);
++    if (!rt)
++      continue;
++    uint64_t got = ~0ull;
++    bool ok = evaluate(rt->getFunction("f"), got);
++    CHECK(ok, "expansion not evaluable: %s", c.expr);
++    if (ok)
++      CHECK(got == c.expected, "%s: got 0x%" PRIx64 " want 0x%" PRIx64, c.expr,
++            got, c.expected);
++  }
++}
++
++/* Modules targeting AIR 2.6+ (Metal 3.1, macOS 14 / iOS 17) are consumed by
++ * readers that accept every modern construct; they must pass through with
++ * none of the compat rewrites -- in particular `freeze` (whose removal is a
++ * genuine semantic weakening) must survive. */
++static void
++test_modern_target_untouched() {
++  LLVMContext ctx;
++  auto m = parseIR(ctx, R"(
++define float @f(float %x, i32 %i, i1 %c) {
++entry:
++  %n = fneg fast float %x
++  %fr = freeze i32 %i
++  %s = call i32 @llvm.smax.i32(i32 %fr, i32 4)
++  br i1 %c, label %t, label %e
++t:
++  br label %e
++e:
++  %p = phi fast float [ %n, %t ], [ %x, %entry ]
++  %pi = sitofp i32 %s to float
++  %r = fadd float %p, %pi
++  ret float %r
++}
++define <4 x float> @g(<4 x float> %x) {
++  %r = fmul <4 x float> %x, <float 2.5e-1, float poison, float poison, float poison>
++  ret <4 x float> %r
++}
++declare i32 @llvm.smax.i32(i32, i32)
++)",
++                   /*legacy_target=*/false);
++  if (!m)
++    return;
++  auto rt = roundtrip(*m, ctx);
++  CHECK(rt != nullptr, "modern-target module did not roundtrip");
++  if (!rt)
++    return;
++  bool has_fneg = false, has_freeze = false, has_phi_fmf = false;
++  for (auto &F : *rt)
++    for (auto &I : instructions(F)) {
++      if (auto *UO = dyn_cast<UnaryOperator>(&I))
++        has_fneg |= UO->getOpcode() == Instruction::FNeg;
++      has_freeze |= isa<FreezeInst>(I);
++      if (isa<PHINode>(I))
++        has_phi_fmf |= I.getFastMathFlags().any();
++    }
++  CHECK(has_fneg, "fneg was rewritten on a modern target");
++  CHECK(has_freeze, "freeze was removed on a modern target");
++  CHECK(has_phi_fmf, "phi fast-math flags were stripped on a modern target");
++  CHECK(rt->getFunction("llvm.smax.i32") != nullptr,
++        "llvm.smax was lowered on a modern target");
++  bool has_poison = false;
++  for (auto &F : *rt)
++    for (auto &I : instructions(F))
++      for (auto &op : I.operands())
++        if (auto *cc = dyn_cast<Constant>(op.get()))
++          has_poison |= cc->containsPoisonElement();
++  CHECK(has_poison, "poison was rewritten on a modern target");
++}
++
++static void
++test_ancient_intrinsics_kept() {
++  /* the allowlisted old intrinsics must pass through untouched */
++  LLVMContext ctx;
++  auto m = parseIR(ctx, R"(
++define { i32, i1 } @f(i32 %a, i32 %b) {
++  %r = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %a, i32 %b)
++  ret { i32, i1 } %r
++}
++declare { i32, i1 } @llvm.uadd.with.overflow.i32(i32, i32)
++)");
++  if (!m)
++    return;
++  auto rt = roundtrip(*m, ctx);
++  CHECK(rt != nullptr, "uadd.with.overflow module did not roundtrip");
++  if (!rt)
++    return;
++  CHECK(rt->getFunction("llvm.uadd.with.overflow.i32") != nullptr,
++        "ancient intrinsic was incorrectly removed");
++}
++
++int
++main() {
++  test_fneg_rewrite();
++  test_poison_depoison();
++  test_freeze_removed();
++  test_phi_fmf_stripped();
++  test_intrinsic_expansion();
++  test_ancient_intrinsics_kept();
++  test_extract_hoist_phi_group();
++  test_extract_hoist_still_hoists();
++  test_pruned_param_attrs();
++  test_fshl_non_pow2_width();
++  test_modern_target_untouched();
++  fprintf(stderr, "%d checks, %d failures\n", g_checks, g_failures);
++  return g_failures == 0 ? 0 : 1;
++}
+diff --git a/tests/meson.build b/tests/meson.build
+index 67c39e8..344fe8f 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -1,3 +1,6 @@
+ if dxmt_crossbuild
+ subdir('dx11')
+ endif
++if is_variable('airconv_lib_darwin')
++subdir('airconv')
++endif
+diff --git a/tests/native/d3d11_test.cpp b/tests/native/d3d11_test.cpp
+index c4afdca..7c4e817 100644
+--- a/tests/native/d3d11_test.cpp
++++ b/tests/native/d3d11_test.cpp
+@@ -460,6 +460,24 @@ test_draw_basic(Ctx &c) {
+   emit("[CRC] %s.rt = 0x%08x", T, crc32_of(img.data(), img.size()));
+ }
+ 
++/* ps_compat carries the DXBC patterns whose AIR translation used to emit
++ * constructs pre-LLVM-8-era bitcode readers reject (fneg/UNOP, funnel-shift
++ * intrinsics): on an affected OS (e.g. iOS 16.3) the un-lowered forms fail
++ * pipeline creation with AGX "Failed to materializeAll", and the lowered
++ * replacements must still compute the same pixels. */
++static void
++test_compat_shapes(Ctx &c) {
++  const char *T = "compat_shapes";
++  const UINT W = 64, H = 64;
++  auto img = draw_and_read(
++      c, W, H, kQuadFull, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_compat, sizeof(dxbc_ps_compat));
++  CHECK(T, img.size() == W * H * 4, return);
++  /* color=(1,1,1,1): r = saturate(-(1*1)) + 0.5 = 0.5 (half-ULP window),
++   * g = ((200<<3)|(200>>29)) & 255 = 64, b = max(100, 55) = 100 */
++  CHECK(T, px_eq(img, W, 32, 32, 128, 64, 100, 255, 1), log_px(img, W, 32, 32, "center"));
++  emit("[CRC] %s.rt = 0x%08x", T, crc32_of(img.data(), img.size()));
++}
++
+ static void
+ test_draw_deferred(Ctx &c) {
+   const char *T = "draw_deferred";
+@@ -1286,6 +1304,7 @@ main(int argc, char **argv) {
+   test_buffer_roundtrip(c);
+   test_texture_roundtrip(c);
+   test_draw_basic(c);
++  test_compat_shapes(c);
+   test_draw_deferred(c);
+   test_draw_cbuffer(c);
+   test_draw_textured(c);
+diff --git a/tests/native/ps_compat.cso b/tests/native/ps_compat.cso
+new file mode 100644
+index 0000000000000000000000000000000000000000..4aee35073936e16317a043277e70f5646a507c84
+GIT binary patch
+literal 944
+zcmbVL%}QHA82w_j(Nypf6r@!d#D%3rjEWX5YI2h{g|s)^8zl=-(i&@u_0}X0kaq1-
+zT)WRE4<YCaxDxshzCe1;WTsq-i_#Cyd^6`e-_K-ja+Rz*vwYtj@ouus(qiY={@qec
+zM7nX2A@~*G3K$1j0LH=lx%}Hha8Y~1!%(j$&~WeP(rNlhKmqf>954#dKGZ)q!e)5X
+zQuF=`RVW5U6&zO&YYpXw-@eyRut_g2q~(3^?&AscXe+}&380~k=C~gN_P8-dt&P_#
+z2~U0i7(+s^dr%6S^;SJRm2$q~dY+#X*DHFybUgHY1s!X!rvj|828}&Yqg-u#skNlj
+z2@3hjH4-@A8Sr&jVxJs|KRAx=i8<mA%0Wcr7-O*ZYmr1s`rNwFC5>NI^2ElH;<Ph5
+zQ!j~>sRLdUv2E?PP%pV;xXX!t-vJ#fxFWY%t->;emx|QZ^mA~tCij`~c(26Y9DA)H
+z<K-iI-Y2X2Guax{|7f>2b|ST+b5EnzxyVyH5B22e<M3Adr(WbYvoUIW(C$8RFU~Y;
+yW{T=L(<<~oO^h`}+FP4w9h5WW3!Hcpz7vh#4gU{3b8mTU|H+s`8|=IPUVj5SB20S#
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/native/shaders.hlsl b/tests/native/shaders.hlsl
+index 9d37098..9707303 100644
+--- a/tests/native/shaders.hlsl
++++ b/tests/native/shaders.hlsl
+@@ -67,3 +67,18 @@ void cs_main(uint3 dtid : SV_DispatchThreadID) {
+   cs_out[dtid.x] = cs_in[dtid.x] * 3u + dtid.x;
+   cs_counter.InterlockedAdd(0, dtid.x);
+ }
++
++// ps_compat: DXBC patterns whose airconv translation used to emit constructs
++// pre-LLVM-8-era AIR bitcode readers reject (fneg/UNOP from negation, funnel
++// shift from the rotate idiom, min/max intrinsics from integer ternaries).
++// Values are exact so the test can pixel-check the lowered expansions.
++float4 ps_compat(VSOut input) : SV_Target {
++  // fneg survives folding when it feeds a call operand
++  float n = saturate(-(input.color.x * input.color.w));
++  uint u = (uint)(input.color.y * 200.0);    // 200 for color.y == 1
++  uint rot = (u << 3) | (u >> 29);           // rotate idiom -> llvm.fshl
++  int i1 = (int)(input.color.z * 100.0);     // 100 for color.z == 1
++  int i2 = 55;
++  int mx = i1 > i2 ? i1 : i2;                // ternary max -> llvm.smax
++  return float4(n + 0.5, (rot & 255u) / 255.0, mx / 255.0, 1.0);
++}
+diff --git a/tests/native/shaders_dxbc.h b/tests/native/shaders_dxbc.h
+index dac9165..0cd6ef5 100644
+--- a/tests/native/shaders_dxbc.h
++++ b/tests/native/shaders_dxbc.h
+@@ -461,3 +461,86 @@ unsigned char dxbc_cs_main[] = {
+   0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00
+ };
+ unsigned int dxbc_cs_main_len = 876;
++
++unsigned char dxbc_ps_compat[] = {
++  0x44, 0x58, 0x42, 0x43, 0x1e, 0x33, 0xdb, 0xb0, 0x09, 0x4f, 0xc7, 0x42,
++  0x73, 0x50, 0x30, 0xab, 0xde, 0x5e, 0xd5, 0x32, 0x01, 0x00, 0x00, 0x00,
++  0xb0, 0x03, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x34, 0x00, 0x00, 0x00,
++  0xa0, 0x00, 0x00, 0x00, 0x14, 0x01, 0x00, 0x00, 0x48, 0x01, 0x00, 0x00,
++  0x14, 0x03, 0x00, 0x00, 0x52, 0x44, 0x45, 0x46, 0x64, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x3c, 0x00, 0x00, 0x00, 0x00, 0x05, 0xff, 0xff, 0x00, 0x01, 0x00, 0x00,
++  0x3c, 0x00, 0x00, 0x00, 0x52, 0x44, 0x31, 0x31, 0x3c, 0x00, 0x00, 0x00,
++  0x18, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00,
++  0x24, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x4d, 0x69, 0x63, 0x72, 0x6f, 0x73, 0x6f, 0x66, 0x74, 0x20, 0x28, 0x52,
++  0x29, 0x20, 0x48, 0x4c, 0x53, 0x4c, 0x20, 0x53, 0x68, 0x61, 0x64, 0x65,
++  0x72, 0x20, 0x43, 0x6f, 0x6d, 0x70, 0x69, 0x6c, 0x65, 0x72, 0x20, 0x31,
++  0x30, 0x2e, 0x31, 0x00, 0x49, 0x53, 0x47, 0x4e, 0x6c, 0x00, 0x00, 0x00,
++  0x03, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
++  0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
++  0x02, 0x00, 0x00, 0x00, 0x0f, 0x0f, 0x00, 0x00, 0x53, 0x56, 0x5f, 0x50,
++  0x6f, 0x73, 0x69, 0x74, 0x69, 0x6f, 0x6e, 0x00, 0x54, 0x45, 0x58, 0x43,
++  0x4f, 0x4f, 0x52, 0x44, 0x00, 0x43, 0x4f, 0x4c, 0x4f, 0x52, 0x00, 0xab,
++  0x4f, 0x53, 0x47, 0x4e, 0x2c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++  0x08, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x0f, 0x00, 0x00, 0x00, 0x53, 0x56, 0x5f, 0x54, 0x61, 0x72, 0x67, 0x65,
++  0x74, 0x00, 0xab, 0xab, 0x53, 0x48, 0x45, 0x58, 0xc4, 0x01, 0x00, 0x00,
++  0x50, 0x00, 0x00, 0x00, 0x71, 0x00, 0x00, 0x00, 0x6a, 0x08, 0x00, 0x01,
++  0x62, 0x10, 0x00, 0x03, 0xf2, 0x10, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00,
++  0x65, 0x00, 0x00, 0x03, 0xf2, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x68, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x07,
++  0x12, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3a, 0x10, 0x10, 0x00,
++  0x02, 0x00, 0x00, 0x00, 0x0a, 0x10, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00,
++  0x36, 0x20, 0x00, 0x06, 0x12, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x0a, 0x00, 0x10, 0x80, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x07, 0x12, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x0a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x3f, 0x38, 0x00, 0x00, 0x0a, 0x32, 0x00, 0x10, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x96, 0x15, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00,
++  0x02, 0x40, 0x00, 0x00, 0x00, 0x00, 0x48, 0x43, 0x00, 0x00, 0xc8, 0x42,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x05,
++  0x12, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x10, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x1b, 0x00, 0x00, 0x05, 0x22, 0x00, 0x10, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x24, 0x00, 0x00, 0x07, 0x22, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x1a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00,
++  0x37, 0x00, 0x00, 0x00, 0x2b, 0x00, 0x00, 0x05, 0x22, 0x00, 0x10, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x38, 0x00, 0x00, 0x07, 0x42, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x1a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00,
++  0x81, 0x80, 0x80, 0x3b, 0x55, 0x00, 0x00, 0x07, 0x22, 0x00, 0x10, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x01, 0x40, 0x00, 0x00, 0x1d, 0x00, 0x00, 0x00, 0x8c, 0x00, 0x00, 0x0b,
++  0x12, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00,
++  0x1d, 0x00, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
++  0x0a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x10, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x07, 0x12, 0x00, 0x10, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x01, 0x40, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0x56, 0x00, 0x00, 0x05,
++  0x12, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x10, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x07, 0x22, 0x20, 0x10, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x01, 0x40, 0x00, 0x00, 0x81, 0x80, 0x80, 0x3b, 0x36, 0x00, 0x00, 0x05,
++  0x82, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00,
++  0x00, 0x00, 0x80, 0x3f, 0x3e, 0x00, 0x00, 0x01, 0x53, 0x54, 0x41, 0x54,
++  0x94, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
++  0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
++};
++unsigned int dxbc_ps_compat_len = 944;

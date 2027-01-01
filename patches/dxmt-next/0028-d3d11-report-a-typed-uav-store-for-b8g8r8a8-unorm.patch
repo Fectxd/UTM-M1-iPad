@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Thu, 3 Dec 2026 06:01:29 -0800
+Subject: [PATCH] d3d11: report a typed UAV store for B8G8R8A8_UNORM
+
+FORMAT_SUPPORT2_UAV_TYPED_STORE was reported only when Metal can write
+the format as a texture buffer.  D3D11 has the one bit for textures and
+buffers alike, and Metal writes BGRA8Unorm as a texture but only reads
+it as a texture buffer, so B8G8R8A8_UNORM had no typed store and the
+runtime refused an SRV|RTV|UAV texture of it, which an application's
+renderer making one at startup cannot do without.
+
+B8G8R8A8_UNORM now reports the typed store when its pixel format is
+shader-writable.  Its X8 and sRGB variants, which share the pixel format
+but allow no typed UAV in D3D11, do not.
+
+The bit now also lets an application ask for a typed buffer UAV of
+B8G8R8A8_UNORM, which would be a BGRA8Unorm texture buffer the shader
+writes; Metal's API validation refuses one ("texture buffer with pixel
+format (MTLPixelFormatBGRA8Unorm) cannot be written to from a shader").
+CreateUnorderedAccessView now refuses, with E_INVALIDARG, a typed buffer
+UAV of any format Metal cannot write as a texture buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit ab0f39d2d378c7d58ba28f15c1cd5d69e5e4dfd1)
+---
+ src/d3d11/d3d11_buffer.cpp  | 11 +++++++++++
+ src/d3d11/d3d11_device.cpp  | 10 ++++++++++
+ tests/native/d3d11_test.cpp | 39 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 60 insertions(+)
+
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index 8ed8a4e..5aec350 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -304,6 +304,17 @@ public:
+         ERR("D3D11Buffer::CreateUnorderedAccessView: not an ordinary or packed format: ", finalDesc.Format);
+         return E_FAIL;
+       }
++      /* A typed buffer UAV is a texture buffer the shader writes, and Metal
++       * cannot write some formats it writes as a texture that way
++       * (BGRA8Unorm): FORMAT_SUPPORT2_UAV_TYPED_STORE has one bit for both. */
++      if (!any_bit_set(
++              m_parent->GetMTLPixelFormatCapability(format.PixelFormat) &
++              (FormatCapability::TextureBufferWrite | FormatCapability::TextureBufferReadWrite)
++          )) {
++        ERR("D3D11Buffer::CreateUnorderedAccessView: Metal cannot write format ", finalDesc.Format,
++            " as a texture buffer");
++        return E_INVALIDARG;
++      }
+ 
+       view_format = format.PixelFormat;
+       offset = finalDesc.Buffer.FirstElement * format.BytesPerTexel;
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index cb786bc..075ddc7 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -653,6 +653,16 @@ public:
+         info->OutFormatSupport2 |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+       }
+ 
++      /* One bit for textures and buffers alike.  BGRA8Unorm is writable as
++       * a texture but only readable as a texture buffer, and D3D11 allows a
++       * typed UAV of B8G8R8A8_UNORM (not of its X8 or sRGB variants, which
++       * share the pixel format): without the bit the runtime refuses an
++       * SRV|RTV|UAV texture of it, a common one. */
++      if (info->InFormat == DXGI_FORMAT_B8G8R8A8_UNORM &&
++          any_bit_set(Capability & FormatCapability::Write)) {
++        info->OutFormatSupport2 |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE;
++      }
++
+       if (any_bit_set(Capability & FormatCapability::TextureBufferReadWrite)) {
+         info->OutFormatSupport2 |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD |
+                                    D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+diff --git a/tests/native/d3d11_test.cpp b/tests/native/d3d11_test.cpp
+index 06e6227..7b17d14 100644
+--- a/tests/native/d3d11_test.cpp
++++ b/tests/native/d3d11_test.cpp
+@@ -276,6 +276,44 @@ test_format_support(Ctx &c) {
+   }
+ }
+ 
++/* A typed UAV of B8G8R8A8_UNORM is written as a texture, so the format
++ * has UAV_TYPED_STORE (one bit for textures and buffers alike); its X8
++ * and sRGB variants allow none.  Metal's texture buffers only read BGRA8,
++ * so a typed buffer UAV of it is refused, where one of R8G8B8A8_UNORM is
++ * made. */
++static void
++test_format_support2(Ctx &c) {
++  const char *T = "format_support2";
++  D3D11_FEATURE_DATA_FORMAT_SUPPORT2 a = {DXGI_FORMAT_B8G8R8A8_UNORM, 0};
++  D3D11_FEATURE_DATA_FORMAT_SUPPORT2 x = {DXGI_FORMAT_B8G8R8X8_UNORM, 0};
++  D3D11_FEATURE_DATA_FORMAT_SUPPORT2 s = {DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, 0};
++  CHECK_HR(T, c.device->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &a, sizeof(a)));
++  CHECK_HR(T, c.device->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &x, sizeof(x)));
++  CHECK_HR(T, c.device->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &s, sizeof(s)));
++  emit("[INFO] format_support2 bgra8=0x%08x bgrx8=0x%08x bgra8_srgb=0x%08x", a.OutFormatSupport2,
++       x.OutFormatSupport2, s.OutFormatSupport2);
++  CHECK(T, (a.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0);
++  CHECK(T, (x.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0);
++  CHECK(T, (s.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0);
++
++  D3D11_BUFFER_DESC bd = {};
++  bd.ByteWidth = 256;
++  bd.Usage = D3D11_USAGE_DEFAULT;
++  bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
++  Com<ID3D11Buffer> buf;
++  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &buf));
++  D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
++  ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
++  ud.Buffer.NumElements = 64;
++  ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++  Com<ID3D11UnorderedAccessView> rgba;
++  CHECK_HR(T, c.device->CreateUnorderedAccessView(buf, &ud, &rgba));
++  ud.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++  Com<ID3D11UnorderedAccessView> bgra;
++  HRESULT hr = c.device->CreateUnorderedAccessView(buf, &ud, &bgra);
++  CHECK(T, hr == E_INVALIDARG && !bgra.p, emit("[INFO] bgra8 buffer uav: hr=0x%08x", (unsigned)hr));
++}
++
+ static void
+ test_buffer_roundtrip(Ctx &c) {
+   const char *T = "buffer_roundtrip";
+@@ -1990,6 +2028,7 @@ main(int argc, char **argv) {
+ 
+   test_device_info(c);
+   test_format_support(c);
++  test_format_support2(c);
+   test_buffer_roundtrip(c);
+   test_dynamic_external(c);
+   test_texture_roundtrip(c);

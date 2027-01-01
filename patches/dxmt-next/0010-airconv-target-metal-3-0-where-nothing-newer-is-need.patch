@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Sun, 26 Jul 2026 00:41:43 -0700
+Subject: [PATCH] airconv: target Metal 3.0 where nothing newer is needed
+
+Every shader we ship or generate declared a Metal version well above what
+it uses, which put the runtime floor at macOS 15 -- three releases past
+what the code actually needs.
+
+dxmt_command.metal was the worst of it: it passed no target at all, so it
+silently tracked whatever the installed Metal toolchain defaults to, and
+that is now AIR 2.7 / macOS 15.  Nobody chose that, and it would have kept
+drifting upward with Xcode.  The three airconv helper shaders were pinned
+at Metal 3.1 by hand.  All four compile unchanged at Metal 3.0, and the
+command library comes out with the same 36 entry points.
+
+For generated shaders the only feature above 3.0 is device-coherent
+memory, which is Metal 3.2 and already gated behind SupportsMemoryCoherency().
+Between that and 3.0 there was nothing, yet 3.1 was the floor and the enum
+had no way to ask for less.  Add SM50_SHADER_METAL_300 and pick by OS
+version alongside the existing 3.2 check.
+
+setup_metal_version now derives the AIR version, the MSL version, the
+triple and the SDK version from one switch.  They have to agree, and they
+did not: Metal 3.1 modules were claiming SDK 15.0 against a macOS 14
+triple.  Note the SDK version goes through setModuleFlag, not
+setSDKVersion -- the latter appends a second module flag, so the baseline
+initializeModule() writes would keep winning the lookup.
+
+Also fix the non-Apple-GPU path, which assigned Metal 3.1 where it meant
+to cap at it, and would have raised a macOS 13 device.
+
+airconv gains --metal-version; it hardcoded 3.2, which left the new mode
+with no way to be exercised from the tool.
+
+Verified by converting captured DXBC at each version: metadata agrees
+across all four fields, and every resulting metallib loads and
+instantiates its functions.
+
+Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>
+(cherry picked from commit 8a2d534a690899c666b99281befeb86bf676766c)
+---
+ dxmt.conf                       |  3 ++-
+ src/airconv/airconv_cli.cpp     | 12 ++++++++-
+ src/airconv/airconv_context.cpp |  6 +++--
+ src/airconv/airconv_public.h    |  1 +
+ src/airconv/dxbc_converter.cpp  | 43 ++++++++++++++++++++-------------
+ src/airconv/meson.build         |  2 +-
+ src/dxmt/dxmt_device.cpp        |  9 +++++--
+ src/dxmt/meson.build            |  7 +++++-
+ src/winemetal/winemetal.h       |  1 +
+ 9 files changed, 59 insertions(+), 25 deletions(-)
+
+diff --git a/dxmt.conf b/dxmt.conf
+index f283aa4..4ef8057 100644
+--- a/dxmt.conf
++++ b/dxmt.conf
+@@ -59,12 +59,13 @@
+ # d3d11.ignoreMapFlagNoWait = False
+ 
+ # Set Metal version of converted shaders
++# - 300 : Metal 3.0, supported by macOS 13 Ventura and above
+ # - 310 : Metal 3.1, supported by macOS 14 Sonoma and above
+ # - 320 : Metal 3.2, supported by macOS 15 Sequoia and above
+ # If not specified or specified version is not supported, then use the latest
+ # version supported by current system.
+ #
+-# Supported values: 310, 320
++# Supported values: 300, 310, 320
+ 
+ # dxmt.shaderMetalVersion = 310
+ 
+diff --git a/src/airconv/airconv_cli.cpp b/src/airconv/airconv_cli.cpp
+index e9e6573..8580874 100644
+--- a/src/airconv/airconv_cli.cpp
++++ b/src/airconv/airconv_cli.cpp
+@@ -56,6 +56,16 @@ static cl::opt<bool> DisassembleDXBC(
+   "disas-dxbc", cl::init(false), cl::desc("Disassemble dxbc shader")
+ );
+ 
++static cl::opt<SM50_SHADER_METAL_VERSION> MetalVersion(
++  "metal-version", cl::init(SM50_SHADER_METAL_320),
++  cl::desc("Metal version to target"),
++  cl::values(
++    clEnumValN(SM50_SHADER_METAL_300, "3.0", "Metal 3.0"),
++    clEnumValN(SM50_SHADER_METAL_310, "3.1", "Metal 3.1"),
++    clEnumValN(SM50_SHADER_METAL_320, "3.2", "Metal 3.2")
++  )
++);
++
+ static cl::opt<bool>
+   OptLevelO0("O0", cl::desc("Optimization level 0. Similar to clang -O0. "));
+ 
+@@ -216,7 +226,7 @@ int main(int argc, char **argv) {
+   }
+ 
+   SM50_SHADER_COMMON_DATA data;
+-  data.metal_version = SM50_SHADER_METAL_320;
++  data.metal_version = MetalVersion;
+   data.flags = {};
+   data.next = 0;
+   data.type = SM50_SHADER_COMMON;
+diff --git a/src/airconv/airconv_context.cpp b/src/airconv/airconv_context.cpp
+index ffa2596..3b0047d 100644
+--- a/src/airconv/airconv_context.cpp
++++ b/src/airconv/airconv_context.cpp
+@@ -39,14 +39,16 @@ namespace dxmt {
+ 
+ void initializeModule(llvm::Module &M) {
+   M.setSourceFileName("airconv_generated.metal");
+-  M.setTargetTriple("air64-apple-macosx14.0.0");
++  // Baseline; setup_metal_version() raises this along with the AIR version once
++  // the caller's Metal version is known.
++  M.setTargetTriple("air64-apple-macosx13.0.0");
+   M.setDataLayout(
+     "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:"
+     "64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-"
+     "v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:"
+     "16:32"
+   );
+-  M.setSDKVersion(VersionTuple(15, 0));
++  M.setSDKVersion(VersionTuple(13, 0));
+   M.addModuleFlag(Module::ModFlagBehavior::Error, "wchar_size", 4);
+   M.addModuleFlag(Module::ModFlagBehavior::Max, "frame-pointer", 2);
+   M.addModuleFlag(Module::ModFlagBehavior::Max, "air.max_device_buffers", 31);
+diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
+index f9a0414..d82a404 100644
+--- a/src/airconv/airconv_public.h
++++ b/src/airconv/airconv_public.h
+@@ -235,6 +235,7 @@ struct SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT_DATA {
+ };
+ 
+ enum SM50_SHADER_METAL_VERSION {
++  SM50_SHADER_METAL_300 = 300,
+   SM50_SHADER_METAL_310 = 310,
+   SM50_SHADER_METAL_320 = 320,
+   SM50_SHADER_METAL_MAX = 0xffffffff,
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+index 3724c91..1cff44c 100644
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -12,6 +12,7 @@
+ #include "llvm/IR/Module.h"
+ #include "llvm/IR/Value.h"
+ #include "llvm/Support/Error.h"
++#include "llvm/Support/VersionTuple.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include <bit>
+ #include <memory>
+@@ -204,27 +205,35 @@ void setup_metal_version(llvm::Module &module, SM50_SHADER_METAL_VERSION metal_v
+ 
+   auto airVersion = module.getOrInsertNamedMetadata("air.version");
+   auto airLangVersion = module.getOrInsertNamedMetadata("air.language_version");
++
++  // AIR version, MSL version and the deployment target in the triple all move
++  // together; a module claiming one and carrying another is rejected.
++  uint32_t air_minor, msl_minor, macos_major;
+   switch (metal_version) {
+-  case SM50_SHADER_METAL_320: {
+-    airVersion->addOperand(
+-        MDTuple::get(context, {createUnsignedInteger(2), createUnsignedInteger(7), createUnsignedInteger(0)})
+-    );
+-    airLangVersion->addOperand(MDTuple::get(
+-        context, {createString("Metal"), createUnsignedInteger(3), createUnsignedInteger(2), createUnsignedInteger(0)}
+-    ));
+-    module.setTargetTriple("air64-apple-macosx15.0.0");
++  case SM50_SHADER_METAL_320:
++    air_minor = 7, msl_minor = 2, macos_major = 15;
+     break;
+-  }
+-  default: {
+-    airVersion->addOperand(
+-        MDTuple::get(context, {createUnsignedInteger(2), createUnsignedInteger(6), createUnsignedInteger(0)})
+-    );
+-    airLangVersion->addOperand(MDTuple::get(
+-        context, {createString("Metal"), createUnsignedInteger(3), createUnsignedInteger(1), createUnsignedInteger(0)}
+-    ));
++  case SM50_SHADER_METAL_310:
++    air_minor = 6, msl_minor = 1, macos_major = 14;
++    break;
++  default:
++    air_minor = 5, msl_minor = 0, macos_major = 13;
+     break;
+   }
+-  }
++
++  airVersion->addOperand(
++      MDTuple::get(context, {createUnsignedInteger(2), createUnsignedInteger(air_minor), createUnsignedInteger(0)})
++  );
++  airLangVersion->addOperand(MDTuple::get(
++      context, {createString("Metal"), createUnsignedInteger(3), createUnsignedInteger(msl_minor), createUnsignedInteger(0)}
++  ));
++  module.setTargetTriple("air64-apple-macosx" + std::to_string(macos_major) + ".0.0");
++  // Not setSDKVersion(): that appends a second module flag and the baseline one
++  // initializeModule() wrote would keep winning the lookup.
++  module.setModuleFlag(
++      Module::ModFlagBehavior::Warning, "SDK Version",
++      ConstantAsMetadata::get(ConstantDataArray::get(context, ArrayRef<uint32_t>{macos_major, 0u}))
++  );
+ }
+ 
+ RegisterComponentType
+diff --git a/src/airconv/meson.build b/src/airconv/meson.build
+index 6133d85..19cdbe6 100644
+--- a/src/airconv/meson.build
++++ b/src/airconv/meson.build
+@@ -75,7 +75,7 @@ airconv_shaders = [
+ 
+ airconv_shaders_ir = metalir_generator.process(
+   airconv_shaders,
+-  extra_args: ['-std=metal3.1', '--target=air64-apple-macos14.0'],
++  extra_args: ['-std=metal3.0', '--target=air64-apple-macos13.0'],
+ )
+ airconv_shaders_header = hexdump_generator.process(airconv_shaders_ir)
+ 
+diff --git a/src/dxmt/dxmt_device.cpp b/src/dxmt/dxmt_device.cpp
+index 5b92bc4..65e47a3 100644
+--- a/src/dxmt/dxmt_device.cpp
++++ b/src/dxmt/dxmt_device.cpp
+@@ -28,6 +28,7 @@ public:
+     uint64_t macos_major_version = 0, macos_minor_version = 0;
+     int version_conf = Config::getInstance().getOption<int>("dxmt.shaderMetalVersion", 0);
+     switch (version_conf) {
++    case WMTMetal300:
+     case WMTMetal310:
+     case WMTMetal320:
+       metal_version_ = (WMTMetalVersion)version_conf;
+@@ -39,12 +40,16 @@ public:
+     WMTGetOSVersion(&macos_major_version, &macos_minor_version, nullptr);
+     if (macos_major_version >= 15) {
+       metal_version_ = std::min(WMTMetal320, metal_version_);
+-    } else {
++    } else if (macos_major_version >= 14) {
+       metal_version_ = std::min(WMTMetal310, metal_version_);
++    } else {
++      metal_version_ = std::min(WMTMetal300, metal_version_);
+     }
+     if (!device_.supportsFamily(WMTGPUFamilyApple7)) {
+       WARN("Experimental non-Apple GPU support");
+-      metal_version_ = WMTMetal310; // Metal 3.2 features we need are basically not available
++      // Metal 3.2 features we need are basically not available. A cap, not a
++      // floor -- an older OS has already selected something lower.
++      metal_version_ = std::min(WMTMetal310, metal_version_);
+       max_object_threadgroups_ = 1024;
+       // macOS 26 bug: setShouldMaximizeConcurrentCompilation crashes on AMDGPU
+       if (!(macos_major_version >= 16 && macos_major_version <= 26 && macos_minor_version < 2))
+diff --git a/src/dxmt/meson.build b/src/dxmt/meson.build
+index 9d5bfe2..b719220 100644
+--- a/src/dxmt/meson.build
++++ b/src/dxmt/meson.build
+@@ -29,7 +29,12 @@ dxmt_shaders = [
+   'dxmt_command.metal'
+ ]
+ 
+-dxmt_shaders_ir = metalir_generator.process(dxmt_shaders)
++# Without an explicit target this tracks whatever the installed Metal toolchain
++# defaults to, which is far newer than anything these shaders use.
++dxmt_shaders_ir = metalir_generator.process(
++  dxmt_shaders,
++  extra_args: ['-std=metal3.0', '--target=air64-apple-macos13.0'],
++)
+ 
+ dxmt_shaders_lib = metallib_generator.process(dxmt_shaders_ir)
+ 
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index c1d7751..6c6c496 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -1980,6 +1980,7 @@ WINEMETAL_API void SharedEventListener_destroy(obj_handle_t shared_event_listene
+ WINEMETAL_API void WMTGetOSVersion(uint64_t *major, uint64_t *minor, uint64_t *patch);
+ 
+ enum WMTMetalVersion : uint32_t {
++  WMTMetal300 = 300,
+   WMTMetal310 = 310,
+   WMTMetal320 = 320,
+   WMTMetalVersionMax = WMTMetal320,

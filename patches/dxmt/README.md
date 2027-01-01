@@ -27,8 +27,7 @@ debug-counter removal (a stray `if` in `~DeviceTexture` and a blank line).
 ## 3Shain/dxmt upstream
 
 utmapp/dxmt is based on 3Shain `73d42c5`; 3Shain main is 347 commits
-further (2026-12), mostly D3D12/DXIL and correctness fixes.  A trial merge
-conflicts in 16 files (airconv, dxmt_context, winemetal thunks).  Worth
-taking first, as borrowed patches: the tessellation fixes in airconv (quad
-domain workload count, mesh workgroup count, packed payload) -- relevant
-to the M1 mesh-pipeline guard (0108).
+further (2026-12), mostly D3D12/DXIL and correctness fixes, including the
+mesh-pipeline tessellation fixes relevant to 0108.  `../dxmt-next` carries
+UTM's iOS port plus this series on 3Shain main, behind `dxmt_next: true`
+(see its README); once it has been tested it can replace this series.

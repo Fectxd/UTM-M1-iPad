@@ -1,0 +1,573 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Thu, 8 Oct 2026 18:55:14 -0700
+Subject: [PATCH] native: let an embedder's shared memory back DYNAMIC buffer
+ renames
+
+An embedder that forwards a guest's D3D11 to this library serves a
+guest Map from its own shared memory and copies it into the buffer at
+Unmap.  D3D11 never says which bytes a WRITE_NO_OVERWRITE Map wrote, so
+that copy is the whole buffer, and an app that appends small chunks to a
+large ring buffer pays it on every append.
+
+dxmt_d3d11_buffer_bind_external_fd wraps the embedder's shared memory fd
+as a no-copy buffer allocation tagged with a cookie and queues it for
+the buffer's next WRITE_DISCARD rename; dxmt_d3d11_buffer_external_cookie
+tells the embedder which allocation a Map returned, so it can hand its
+guest the shared memory it already maps instead of copying.  Once a
+buffer has such allocations, renames stop reusing its device-memory ones,
+so they keep landing on shared memory; a Map that finds none free still
+succeeds on new device memory, with no cookie.
+
+d3d11_test dynamic_external covers the contract (rename order, GPU reads
+of embedder-side writes, NO_OVERWRITE, the no-cookie fallback, the
+dropped device memory, rejected backings).
+
+Based on varmint patches/dxmt/0002 by David Grinberg
+<green.grinya@gmail.com>.
+
+No exception crosses dxmt_d3d11_buffer_bind_external_fd, whose caller
+is C.  dynamic_external also binds an object shorter than the length it
+names, which is refused.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b75ff41d658fc466f7d897e3420c751b23660d79)
+---
+ src/d3d11/d3d11_buffer.cpp          |  35 ++++++++
+ src/d3d11/d3d11_resource.hpp        |   9 +++
+ src/dxmt-native/dxmt_native.cpp     |  25 ++++++
+ src/dxmt-native/dxmt_native.exports |   2 +
+ src/dxmt-native/dxmt_native.h       |  17 ++++
+ src/dxmt/dxmt_buffer.cpp            |  66 +++++++++++++++
+ src/dxmt/dxmt_buffer.hpp            |  29 +++++++
+ src/dxmt/dxmt_dynamic.cpp           |  17 +++-
+ src/dxmt/dxmt_dynamic.hpp           |  11 +++
+ tests/native/d3d11_test.cpp         | 121 ++++++++++++++++++++++++++++
+ 10 files changed, 331 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
+index c354db3..8ed8a4e 100644
+--- a/src/d3d11/d3d11_buffer.cpp
++++ b/src/d3d11/d3d11_buffer.cpp
+@@ -23,6 +23,9 @@
+ #include "dxmt_format.hpp"
+ #include "d3d11_resource.hpp"
+ 
++#include <mutex>
++#include <unordered_map>
++
+ namespace dxmt {
+ 
+ struct BufferViewInfo {
+@@ -42,6 +45,10 @@ private:
+   bool allow_raw_view;
+ 
+   Rc<DynamicBuffer> dynamic_;
++  /* Mapped pointer -> cookie of each external allocation; an allocation
++   * lives as long as the buffer, so entries are never removed. */
++  std::mutex external_mutex_;
++  std::unordered_map<void *, uint32_t> external_cookies_;
+ 
+   using SRVBase = TResourceViewBase<tag_shader_resource_view<D3D11Buffer>>;
+ 
+@@ -137,6 +144,34 @@ public:
+     *pBindFlags = desc.BindFlags;
+     return dynamic_;
+   }
++
++  HRESULT
++  bindDynamicBufferExternalFd(int fd, uint64_t backing_length, uint32_t cookie) override {
++    if (!dynamic_.ptr())
++      return E_NOTIMPL;
++    if (fd < 0 || backing_length < desc.ByteWidth || cookie == BufferAllocation::kNoExternalCookie)
++      return E_INVALIDARG;
++    auto allocation = buffer_->allocateExternal(fd, backing_length, dynamic_->allocationFlags(), cookie);
++    if (!allocation.ptr())
++      return E_OUTOFMEMORY;
++    void *mapped = allocation->mappedMemory(0);
++    dynamic_->addExternal(std::move(allocation));
++    std::lock_guard<std::mutex> lock(external_mutex_);
++    external_cookies_[mapped] = cookie;
++    return S_OK;
++  }
++
++  bool
++  dynamicBufferExternalCookie(void *mapped_ptr, uint32_t *out_cookie) override {
++    if (!mapped_ptr || !out_cookie)
++      return false;
++    std::lock_guard<std::mutex> lock(external_mutex_);
++    auto it = external_cookies_.find(mapped_ptr);
++    if (it == external_cookies_.end())
++      return false;
++    *out_cookie = it->second;
++    return true;
++  }
+   Rc<DynamicLinearTexture>
+   dynamicLinearTexture(UINT *, UINT *) final {
+     return {};
+diff --git a/src/d3d11/d3d11_resource.hpp b/src/d3d11/d3d11_resource.hpp
+index 2a86ff5..93a8868 100644
+--- a/src/d3d11/d3d11_resource.hpp
++++ b/src/d3d11/d3d11_resource.hpp
+@@ -134,6 +134,15 @@ struct D3D11ResourceCommon : ID3D11Resource {
+ 
+   virtual Rc<StagingResource> staging(UINT Subresource) = 0;
+   virtual Rc<DynamicBuffer> dynamicBuffer(UINT *pBufferLength, UINT *pBindFlags) = 0;
++  /* Embedder-shared backing for a DYNAMIC buffer (dxmt_native.h). */
++  virtual HRESULT
++  bindDynamicBufferExternalFd(int fd, uint64_t backing_length, uint32_t cookie) {
++    return E_NOTIMPL;
++  }
++  virtual bool
++  dynamicBufferExternalCookie(void *mapped_ptr, uint32_t *out_cookie) {
++    return false;
++  }
+   virtual Rc<DynamicLinearTexture> dynamicLinearTexture(UINT *pBytesPerRow, UINT *pBytesPerImage) = 0;
+   virtual Rc<DynamicBuffer> dynamicTexture(UINT Subresource, UINT *pBytesPerRow, UINT *pBytesPerImage) = 0;
+ 
+diff --git a/src/dxmt-native/dxmt_native.cpp b/src/dxmt-native/dxmt_native.cpp
+index 1db9591..84f51db 100644
+--- a/src/dxmt-native/dxmt_native.cpp
++++ b/src/dxmt-native/dxmt_native.cpp
+@@ -11,9 +11,34 @@
+  */
+ 
+ #include "log/log.hpp"
++#include "dxmt_native.h"
++#include "../d3d11/d3d11_resource.hpp"
+ 
+ namespace dxmt {
+ 
+ Logger Logger::s_instance("dxmt.log");
+ 
+ } // namespace dxmt
++
++extern "C" int32_t
++dxmt_d3d11_buffer_bind_external_fd(void *d3d11_buffer, int fd, uint64_t backing_length, uint32_t cookie) {
++  if (!d3d11_buffer)
++    return (int32_t)E_INVALIDARG;
++  /* No exception may reach the caller, which is C. */
++  try {
++    return (int32_t)dxmt::GetResourceCommon(static_cast<ID3D11Resource *>(d3d11_buffer))
++        ->bindDynamicBufferExternalFd(fd, backing_length, cookie);
++  } catch (...) {
++    return (int32_t)E_OUTOFMEMORY;
++  }
++}
++
++extern "C" int
++dxmt_d3d11_buffer_external_cookie(void *d3d11_buffer, void *mapped_ptr, uint32_t *out_cookie) {
++  if (!d3d11_buffer)
++    return -1;
++  return dxmt::GetResourceCommon(static_cast<ID3D11Resource *>(d3d11_buffer))
++                 ->dynamicBufferExternalCookie(mapped_ptr, out_cookie)
++             ? 0
++             : -1;
++}
+diff --git a/src/dxmt-native/dxmt_native.exports b/src/dxmt-native/dxmt_native.exports
+index 9ec353e..6b69f42 100644
+--- a/src/dxmt-native/dxmt_native.exports
++++ b/src/dxmt-native/dxmt_native.exports
+@@ -29,3 +29,5 @@ _dxmt_event_clear
+ _dxmt_event_close
+ _dxmt_event_dup_fd
+ _dxmt_event_wait
++_dxmt_d3d11_buffer_bind_external_fd
++_dxmt_d3d11_buffer_external_cookie
+diff --git a/src/dxmt-native/dxmt_native.h b/src/dxmt-native/dxmt_native.h
+index be58bae..0395643 100644
+--- a/src/dxmt-native/dxmt_native.h
++++ b/src/dxmt-native/dxmt_native.h
+@@ -40,6 +40,23 @@ void  dxmt_event_close(void* handle);
+ int   dxmt_event_dup_fd(void* handle);
+ dxmt_wait_status dxmt_event_wait(void* handle, uint64_t timeout_ns);
+ 
++/* == Embedder-shared DYNAMIC buffer storage ================================ */
++
++/* Make the embedder's shared memory fd (its guest's mapping) the storage of
++ * one rename allocation of a DYNAMIC ID3D11Buffer, so a guest Map writes
++ * the bytes the GPU reads with no host copy.  backing_length must cover the
++ * buffer and be page aligned.  The fd is dup'ed; the caller keeps its own.
++ * The allocation is tagged with cookie, which the embedder's Map path reads
++ * back through dxmt_d3d11_buffer_external_cookie, and queues for a later
++ * Map(WRITE_DISCARD) rename.  Once a buffer has one, renames stop reusing
++ * its ordinary device-memory allocations; a Map that finds no shared
++ * allocation free still succeeds on new device memory, with no cookie. */
++int32_t dxmt_d3d11_buffer_bind_external_fd(void *d3d11_buffer, int fd, uint64_t backing_length,
++                                           uint32_t cookie);
++/* 0 and the cookie if mapped_ptr (from ID3D11DeviceContext::Map) is a shared
++ * allocation of that buffer, -1 if it is ordinary device memory. */
++int dxmt_d3d11_buffer_external_cookie(void *d3d11_buffer, void *mapped_ptr, uint32_t *out_cookie);
++
+ /* == Cross-process shared textures ========================================= */
+ 
+ #define DXMT_SHARED_TEXTURE_MAGIC 0x58544D44u /* 'DMTX' */
+diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
+index 9a4139d..11e3138 100644
+--- a/src/dxmt/dxmt_buffer.cpp
++++ b/src/dxmt/dxmt_buffer.cpp
+@@ -24,11 +24,24 @@
+ #include "wsi_platform.hpp"
+ #include <cassert>
+ #include <mutex>
++#ifdef __APPLE__
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
+ 
+ namespace dxmt {
+ 
+ std::atomic_uint64_t global_buffer_seq = {0};
+ 
++ExternalBufferBacking::~ExternalBufferBacking() {
++#ifdef __APPLE__
++  if (mapping && mapping != MAP_FAILED)
++    munmap(mapping, length);
++  if (fd >= 0)
++    close(fd);
++#endif
++}
++
+ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
+     info_(info),
+     flags_(flags) {
+@@ -207,6 +220,59 @@ Buffer::allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t hea
+   return new BufferAllocation(device_, info, flags, heap, heap_offset);
+ };
+ 
++Rc<BufferAllocation>
++Buffer::allocateExternal(int fd, uint64_t backing_length, Flags<BufferAllocationFlag> flags, uint32_t cookie) {
++#ifndef __APPLE__
++  (void)fd;
++  (void)backing_length;
++  (void)flags;
++  (void)cookie;
++  return {};
++#else
++  const uint64_t page = (uint64_t)getpagesize();
++  if (fd < 0 || backing_length < length_ || (backing_length & (page - 1)) ||
++      flags.test(BufferAllocationFlag::CpuInvisible))
++    return {};
++
++  int owned_fd = dup(fd);
++  if (owned_fd < 0)
++    return {};
++  void *mapping = mmap(nullptr, backing_length, PROT_READ | PROT_WRITE, MAP_SHARED, owned_fd, 0);
++  if (mapping == MAP_FAILED) {
++    close(owned_fd);
++    return {};
++  }
++
++  WMTResourceOptions options = WMTResourceHazardTrackingModeUntracked;
++  if (flags.test(BufferAllocationFlag::CpuWriteCombined))
++    options |= WMTResourceOptionCPUCacheModeWriteCombined;
++  if (flags.test(BufferAllocationFlag::GpuManaged))
++    options |= WMTResourceStorageModeManaged;
++
++  WMTBufferInfo info;
++  info.memory.set(mapping);
++  info.length = backing_length;
++  info.options = options;
++
++  /* The constructor would replace the shared mapping (CpuPlaced) or shrink
++   * the allocation to one page (SuballocateFromOnePage). */
++  flags.clr(BufferAllocationFlag::CpuPlaced, BufferAllocationFlag::SuballocateFromOnePage);
++  Rc<BufferAllocation> allocation = new BufferAllocation(device_, info, flags);
++  if (allocation->buffer().handle == NULL_OBJECT_HANDLE) {
++    munmap(mapping, backing_length);
++    close(owned_fd);
++    return {};
++  }
++  allocation->external_backing_ = std::make_unique<ExternalBufferBacking>(owned_fd, mapping, backing_length);
++  allocation->external_cookie_ = cookie;
++  /* One logical buffer per shared allocation: no page suballocation. */
++  allocation->suballocation_size_ = length_;
++  allocation->suballocation_count_ = 1;
++  allocation->fenceTrackers.resize(1);
++  return allocation;
++#endif
++}
++
+ Rc<BufferAllocation>
+ Buffer::rename(Rc<BufferAllocation> &&newAllocation) {
+   Rc<BufferAllocation> old = std::move(current_);
+diff --git a/src/dxmt/dxmt_buffer.hpp b/src/dxmt/dxmt_buffer.hpp
+index 057e767..cb6baa2 100644
+--- a/src/dxmt/dxmt_buffer.hpp
++++ b/src/dxmt/dxmt_buffer.hpp
+@@ -26,6 +26,7 @@
+ #include "thread.hpp"
+ #include "util_flags.hpp"
+ #include "util_svector.hpp"
++#include <memory>
+ 
+ namespace dxmt {
+ 
+@@ -73,6 +74,18 @@ struct BufferViewDescriptor {
+ 
+ class Buffer;
+ 
++/* Guest-shared backing of an external BufferAllocation: a dup of the
++ * embedder's fd and this process's mapping of it.  Released after the
++ * MTLBuffer over it, so the pages outlive every GPU reference. */
++struct ExternalBufferBacking {
++  int fd = -1;
++  void *mapping = nullptr;
++  uint64_t length = 0;
++
++  ExternalBufferBacking(int fd, void *mapping, uint64_t length) : fd(fd), mapping(mapping), length(length) {}
++  ~ExternalBufferBacking();
++};
++
+ struct BufferView {
+   WMT::Reference<WMT::Texture> texture;
+   uint64_t gpu_resource_id;
+@@ -134,6 +147,13 @@ public:
+     return current_suballocation_;
+   }
+ 
++  /* Embedder cookie of an external allocation; kNoExternalCookie otherwise. */
++  static constexpr uint32_t kNoExternalCookie = ~0u;
++  uint32_t
++  externalCookie() const noexcept {
++    return external_cookie_;
++  }
++
+   void
+   updateContents(uint64_t offset, const void *data, uint64_t length, uint32_t suballocation = 0) noexcept {
+     if (likely(mappedMemory_ != nullptr && !flags_.test(BufferAllocationFlag::GpuManaged))) {
+@@ -157,6 +177,9 @@ private:
+   BufferAllocation(const BufferAllocation &) = delete;
+   BufferAllocation(BufferAllocation &&) = delete;
+ 
++  /* Before obj_: destroyed after it, so the mapping outlives the MTLBuffer. */
++  std::unique_ptr<ExternalBufferBacking> external_backing_;
++  uint32_t external_cookie_ = kNoExternalCookie;
+   WMT::Reference<WMT::Buffer> obj_;
+   WMTBufferInfo info_;
+   uint32_t version_ = 0;
+@@ -186,6 +209,12 @@ public:
+   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags);
+   Rc<BufferAllocation> allocate(Flags<BufferAllocationFlag> flags, WMT::Heap heap, uint64_t heap_offset);
+ 
++  /* An allocation whose storage is the embedder's shared memory fd (mapped
++   * here, wrapped as a no-copy MTLBuffer) instead of fresh device memory.
++   * backing_length must cover the buffer and be page aligned.  Empty on
++   * failure, and for CpuInvisible flags, which have no CPU storage to share. */
++  Rc<BufferAllocation> allocateExternal(int fd, uint64_t backing_length, Flags<BufferAllocationFlag> flags, uint32_t cookie);
++
+   Rc<BufferAllocation> rename(Rc<BufferAllocation> &&newAllocation);
+ 
+   Buffer(uint64_t length, WMT::Device device) : length_(length), device_(device) {}
+diff --git a/src/dxmt/dxmt_dynamic.cpp b/src/dxmt/dxmt_dynamic.cpp
+index ce7941e..9739a93 100644
+--- a/src/dxmt/dxmt_dynamic.cpp
++++ b/src/dxmt/dxmt_dynamic.cpp
+@@ -30,15 +30,30 @@ DynamicBuffer::allocate(uint64_t coherent_seq_id) {
+     if (entry.will_free_at > coherent_seq_id) {
+       break;
+     }
+-    ret = std::move(entry.allocation);
+     fifo.pop();
++    if (external_mode_ && entry.allocation->externalCookie() == BufferAllocation::kNoExternalCookie)
++      continue;
++    ret = std::move(entry.allocation);
+     break;
+   }
++  if (!ret.ptr() && !fresh_external_.empty()) {
++    ret = std::move(fresh_external_.front());
++    fresh_external_.pop();
++  }
+   if (!ret.ptr())
+     ret = buffer->allocate(flags_);
+   return ret;
+ }
+ 
++void
++DynamicBuffer::addExternal(Rc<BufferAllocation> &&allocation) {
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  if (allocation.ptr()) {
++    fresh_external_.push(std::move(allocation));
++    external_mode_ = true;
++  }
++}
++
+ void
+ DynamicBuffer::updateImmediateName(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation, uint32_t suballocation, bool owned_by_command_list) {
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+diff --git a/src/dxmt/dxmt_dynamic.hpp b/src/dxmt/dxmt_dynamic.hpp
+index 9ee3b1d..4bac3a5 100644
+--- a/src/dxmt/dxmt_dynamic.hpp
++++ b/src/dxmt/dxmt_dynamic.hpp
+@@ -11,6 +11,15 @@ public:
+   void decRef();
+ 
+   Rc<BufferAllocation> allocate(uint64_t coherent_seq_id);
++  /* Queue an external allocation for allocate() to hand out before it
++   * would create a new internal one.  From then on, internal allocations
++   * that come back free are dropped instead of reused, so renames keep
++   * landing on external ones. */
++  void addExternal(Rc<BufferAllocation> &&allocation);
++  Flags<BufferAllocationFlag>
++  allocationFlags() const {
++    return flags_;
++  }
+   void updateImmediateName(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation, uint32_t suballocation, bool owned_by_command_list);
+   void recycle(uint64_t current_seq_id, Rc<BufferAllocation> &&allocation);
+   uint32_t nextSuballocation();
+@@ -46,6 +55,8 @@ private:
+   Flags<BufferAllocationFlag> flags_;
+   std::atomic<uint32_t> refcount_ = {0u};
+   std::queue<QueueEntry> fifo;
++  std::queue<Rc<BufferAllocation>> fresh_external_;
++  bool external_mode_ = false;
+   dxmt::mutex mutex_;
+   Rc<BufferAllocation> name_;
+   uint32_t name_suballocation_ = 0;
+diff --git a/tests/native/d3d11_test.cpp b/tests/native/d3d11_test.cpp
+index 7c4e817..adf256b 100644
+--- a/tests/native/d3d11_test.cpp
++++ b/tests/native/d3d11_test.cpp
+@@ -34,7 +34,10 @@ extern "C" {
+ void *dxmt_event_create(int manual_reset, int initial_state);
+ void dxmt_event_close(void *);
+ int dxmt_event_wait(void *, uint64_t timeout_ns);
++int32_t dxmt_d3d11_buffer_bind_external_fd(void *, int fd, uint64_t backing_length, uint32_t cookie);
++int dxmt_d3d11_buffer_external_cookie(void *, void *mapped_ptr, uint32_t *out_cookie);
+ }
++#include <sys/mman.h>
+ 
+ static FILE *g_out = nullptr;
+ static int g_fails = 0;
+@@ -1261,6 +1264,123 @@ test_bc1_texture(Ctx &c) {
+ }
+ 
+ 
++/* Embedder-shared DYNAMIC buffer storage (dxmt_d3d11_buffer_bind_external_fd):
++ * Map(WRITE_DISCARD) renames onto the shared allocations, the GPU reads what
++ * was written through the embedder's own mapping, NO_OVERWRITE stays on the
++ * current allocation, a DISCARD with no shared allocation free still succeeds
++ * on device memory (no cookie), and that device memory is not reused once the
++ * buffer has shared allocations. */
++static void
++test_dynamic_external(Ctx &c) {
++  const char *T = "dynamic_external";
++  const UINT N = 1u << 20;
++  auto make_shm = [&](void **mapping) -> int {
++    char name[64];
++    snprintf(name, sizeof(name), "/dxmt-test-%d-%x", getpid(), (unsigned)arc4random());
++    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
++    if (fd < 0)
++      return -1;
++    shm_unlink(name);
++    if (ftruncate(fd, N) != 0) {
++      close(fd);
++      return -1;
++    }
++    *mapping = mmap(nullptr, N, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (*mapping == MAP_FAILED) {
++      close(fd);
++      return -1;
++    }
++    return fd;
++  };
++  std::vector<uint8_t> pattern(N), pattern2(N);
++  for (UINT i = 0; i < N; i++) {
++    pattern[i] = (uint8_t)(i * 2654435761u >> 13);
++    pattern2[i] = (uint8_t)(i * 40503u >> 7);
++  }
++
++  D3D11_BUFFER_DESC bd = {};
++  bd.ByteWidth = N;
++  bd.Usage = D3D11_USAGE_DYNAMIC;
++  bd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++  bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++  Com<ID3D11Buffer> dbuf;
++  CHECK_HR(T, c.device->CreateBuffer(&bd, nullptr, &dbuf));
++
++  void *shm0 = nullptr, *shm1 = nullptr;
++  int fd0 = make_shm(&shm0), fd1 = make_shm(&shm1);
++  CHECK(T, fd0 >= 0 && fd1 >= 0);
++  if (fd0 < 0 || fd1 < 0)
++    return;
++
++  auto map = [&](D3D11_MAP type, D3D11_MAPPED_SUBRESOURCE &m) -> uint32_t {
++    uint32_t cookie = ~0u;
++    if (FAILED(c.ctx->Map(dbuf, 0, type, 0, &m)))
++      return 0xbad;
++    if (dxmt_d3d11_buffer_external_cookie(dbuf, m.pData, &cookie) != 0)
++      cookie = ~0u;
++    return cookie;
++  };
++  D3D11_MAPPED_SUBRESOURCE m = {};
++
++  /* Before any bind the buffer renames onto device memory. */
++  CHECK(T, map(D3D11_MAP_WRITE_DISCARD, m) == ~0u);
++  memcpy(m.pData, pattern.data(), N);
++  c.ctx->Unmap(dbuf, 0);
++
++  /* An object smaller than the length named is refused, not mapped past
++   * its end. */
++  CHECK(T, FAILED((HRESULT)dxmt_d3d11_buffer_bind_external_fd(dbuf, fd0, N + (uint64_t)getpagesize(), 5)));
++  CHECK_HR(T, (HRESULT)dxmt_d3d11_buffer_bind_external_fd(dbuf, fd0, N, 7));
++  CHECK_HR(T, (HRESULT)dxmt_d3d11_buffer_bind_external_fd(dbuf, fd1, N, 9));
++  auto rb = readback_buffer(c, dbuf);
++  CHECK(T, rb == pattern);
++
++  /* The next rename takes the first queued shared allocation; the GPU reads
++   * what the Map wrote, which is the embedder's mapping. */
++  CHECK(T, map(D3D11_MAP_WRITE_DISCARD, m) == 7);
++  memcpy(m.pData, pattern2.data(), N);
++  c.ctx->Unmap(dbuf, 0);
++  CHECK(T, memcmp(shm0, pattern2.data(), N) == 0);
++  rb = readback_buffer(c, dbuf);
++  CHECK(T, rb == pattern2);
++
++  /* NO_OVERWRITE stays on it; a write through the embedder's mapping alone
++   * reaches the GPU. */
++  CHECK(T, map(D3D11_MAP_WRITE_NO_OVERWRITE, m) == 7);
++  c.ctx->Unmap(dbuf, 0);
++  memcpy(shm0, pattern.data(), N / 2);
++  rb = readback_buffer(c, dbuf);
++  CHECK(T, memcmp(rb.data(), pattern.data(), N / 2) == 0 && memcmp(rb.data() + N / 2, pattern2.data() + N / 2, N / 2) == 0);
++
++  /* Every command buffer has completed: the free device-memory allocation
++   * is dropped rather than reused, so the rename takes the other shared one. */
++  CHECK(T, map(D3D11_MAP_WRITE_DISCARD, m) == 9);
++  c.ctx->Unmap(dbuf, 0);
++
++  /* Nothing completed since: no shared allocation is free, and the Map
++   * still succeeds on device memory, which carries no cookie. */
++  CHECK(T, map(D3D11_MAP_WRITE_DISCARD, m) == ~0u);
++  memcpy(m.pData, pattern.data(), N);
++  c.ctx->Unmap(dbuf, 0);
++  rb = readback_buffer(c, dbuf);
++  CHECK(T, rb == pattern);
++
++  /* Both shared allocations are free again and come back in rename order. */
++  CHECK(T, map(D3D11_MAP_WRITE_DISCARD, m) == 7);
++  c.ctx->Unmap(dbuf, 0);
++  CHECK(T, map(D3D11_MAP_WRITE_DISCARD, m) == 9);
++  c.ctx->Unmap(dbuf, 0);
++
++  /* Rejections: a backing too small for the buffer, and an unaligned one. */
++  CHECK(T, dxmt_d3d11_buffer_bind_external_fd(dbuf, fd0, N / 2, 11) != 0);
++  CHECK(T, dxmt_d3d11_buffer_bind_external_fd(dbuf, fd0, N - 1, 11) != 0);
++
++  munmap(shm0, N);
++  munmap(shm1, N);
++  close(fd0);
++  close(fd1);
++}
++
+ int
+ main(int argc, char **argv) {
+   g_out = stdout;
+@@ -1302,6 +1422,7 @@ main(int argc, char **argv) {
+   test_device_info(c);
+   test_format_support(c);
+   test_buffer_roundtrip(c);
++  test_dynamic_external(c);
+   test_texture_roundtrip(c);
+   test_draw_basic(c);
+   test_compat_shapes(c);

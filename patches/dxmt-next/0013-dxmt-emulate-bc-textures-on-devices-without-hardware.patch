@@ -1,0 +1,3032 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Tue, 4 Aug 2026 00:35:37 -0700
+Subject: [PATCH] dxmt: emulate BC textures on devices without hardware support
+
+BC1-7 are mandatory at FL10_0+ but Apple GPUs only expose them from
+iOS 16.4; rejecting the formats kills the guest context outright.  Map
+BC formats to uncompressed stand-ins (BC1/2/3/7 -> RGBA8[_sRGB], BC4 ->
+R8, BC5 -> RG8, BC6H -> RGBA16F) and decompress on the CPU at upload
+time using the vendored public-domain bcdec, covering every path block
+data can enter a texture: initial data (including dynamic textures,
+whose creation uploads through replaceRegion), UpdateSubresource,
+dynamic map/unmap on both the immediate and deferred contexts (the
+deferred Unmap reads the allocation its own Map handed out, not the
+immediate name), staging->default copies, and the uint<->BC
+reinterpreting copies engines use to stream compressed blocks through
+an uncompressed alias.
+
+Copies sourced from a staging resource decompress at encode time, not
+record time: a deferred context's list must sample the staging contents
+as of ExecuteCommandList, and encode replay resolves the allocation
+current at that point of the stream on both context kinds.  Staging
+sources on the dynamic ring are write-combined, so the compressed bytes
+are pulled into cacheable memory with one streaming copy before bcdec's
+small scattered reads; decompression itself runs outside the resource
+initializer's mutex (it is the expensive part and needs nothing of the
+initializer), decodes interior blocks straight into the destination at
+pitch, and clamps every source read to the application-provided pitch
+(games do pass a SysMemPitch smaller than a tight block row).
+
+While completing the copy matrix, the previously unimplemented
+hardware-BC paths of the same shapes are filled in too: staging<->
+staging BC copies (in block space), BC-staging -> uint texture,
+uint texture -> BC staging, BC texture -> uint staging, and
+uint-staging -> BC texture.
+
+Emulated formats report sample-only capabilities through both
+CheckFormatSupport and FORMAT_SUPPORT2 (the stand-in's typed-UAV
+capabilities must not leak), the still-impossible directions -- those
+needing raw blocks from a decompressed stand-in texture, i.e. BC
+readback and reinterpret copies with a non-staging BC source -- fail
+loudly instead of corrupting memory, and the BC support query is cached
+per device (it sits on the per-BlitObject format lookup path).
+DXMT_FORCE_BC_EMULATION=1 forces the path on hardware with native BC
+for testing.
+
+The bc1 suite tests cover every upload path above plus the
+FORMAT_SUPPORT2 mask.
+
+A copy between a block-compressed and a uint format is dropped when
+what it writes does not fit the destination at its origin -- the
+blocks as uint texels, or the texels as 4x4 blocks -- as a copy
+between formats of one kind is; the reinterpret paths would otherwise
+write past a staging texture's rows.
+
+tests/dx11 links the Windows d3d11 library, so it is built only in a
+cross build: a native build with -Denable_tests=true otherwise stops at
+configure ("library 'd3d11' not found").
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+(cherry picked from commit 6b28417bed034ae4eabcfd92625fa6874d0cc834)
+---
+ src/d3d11/d3d11_context_def.cpp        |   22 +-
+ src/d3d11/d3d11_context_imm.cpp        |   13 +-
+ src/d3d11/d3d11_context_impl.cpp       |  348 +++++-
+ src/d3d11/d3d11_device.cpp             |   19 +
+ src/d3d11/d3d11_texture.cpp            |   63 +-
+ src/d3d11/d3d11_texture_device.cpp     |    2 +-
+ src/dxmt/dxmt_bc_emulation.cpp         |  131 +++
+ src/dxmt/dxmt_bc_emulation.hpp         |   43 +
+ src/dxmt/dxmt_format.cpp               |   76 ++
+ src/dxmt/dxmt_format.hpp               |    5 +
+ src/dxmt/dxmt_resource_initializer.cpp |   62 +-
+ src/dxmt/dxmt_resource_initializer.hpp |   10 +-
+ src/dxmt/meson.build                   |    1 +
+ src/util/bcdec/bcdec.h                 | 1489 ++++++++++++++++++++++++
+ tests/meson.build                      |    4 +-
+ tests/native/README.md                 |    9 +-
+ tests/native/d3d11_test.cpp            |  281 +++++
+ 17 files changed, 2555 insertions(+), 23 deletions(-)
+ create mode 100644 src/dxmt/dxmt_bc_emulation.cpp
+ create mode 100644 src/dxmt/dxmt_bc_emulation.hpp
+ create mode 100644 src/util/bcdec/bcdec.h
+
+diff --git a/src/d3d11/d3d11_context_def.cpp b/src/d3d11/d3d11_context_def.cpp
+index a49dd16..5043375 100644
+--- a/src/d3d11/d3d11_context_def.cpp
++++ b/src/d3d11/d3d11_context_def.cpp
+@@ -279,8 +279,26 @@ public:
+       return;
+     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
+       BlitObject texture(device, pResource);
+-      UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
+-                    dynamic->buffer, row_pitch, depth_pitch);
++      if (texture.FormatDescription.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++        /* The ring buffer holds BC blocks; the pSrcData path decompresses at
++         * record time (the GPU-visible copy of a dynamic name is not CPU
++         * readable at encode time).  On a deferred context the app wrote
++         * into the allocation the deferred Map handed out -- tracked in
++         * current_dynamic_buffer_allocations -- NOT into the immediate
++         * name, which belongs to whatever the immediate context did last. */
++        auto it = ctx_state.current_dynamic_buffer_allocations.find(dynamic.ptr());
++        if (it == ctx_state.current_dynamic_buffer_allocations.end()) {
++          ERR("DeferredContext: Unmap of a dynamic texture without a prior Map in this command list");
++          return;
++        }
++        UpdateTexture(
++            TextureUpdateCommand(texture, Subresource, nullptr),
++            it->second.allocation->mappedMemory(it->second.suballocation), row_pitch, depth_pitch, 0,
++            true /* the dynamic ring is write-combined */
++        );
++      } else
++        UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
++                      dynamic->buffer, row_pitch, depth_pitch);
+     }
+   }
+ 
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index 90e0703..9e37c6b 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -313,8 +313,17 @@ public:
+     };
+     if (auto dynamic = GetDynamicTexture(pResource, Subresource, &row_pitch, &depth_pitch)) {
+       BlitObject texture(device, pResource);
+-      UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
+-                    dynamic->buffer, row_pitch, depth_pitch);
++      if (texture.FormatDescription.Flag & MTL_DXGI_FORMAT_EMULATED_BC)
++        /* the ring buffer holds BC blocks; the pSrcData path decompresses at
++         * record time (the GPU-visible copy of a dynamic name is not CPU
++         * readable at encode time) */
++        UpdateTexture(
++            TextureUpdateCommand(texture, Subresource, nullptr), dynamic->immediateMappedMemory(), row_pitch,
++            depth_pitch, 0, true /* the dynamic ring is write-combined */
++        );
++      else
++        UpdateTexture(TextureUpdateCommand(texture, Subresource, nullptr),
++                      dynamic->buffer, row_pitch, depth_pitch);
+     }
+   }
+ 
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+index c731b97..456a0ce 100644
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -31,6 +31,7 @@
+ #include "d3d11_device.hpp"
+ #include "d3d11_pipeline.hpp"
+ #include "d3d11_query.hpp"
++#include "dxmt_bc_emulation.hpp"
+ #include "dxmt_buffer.hpp"
+ #include "dxmt_context.hpp"
+ #include "dxmt_format.hpp"
+@@ -41,9 +42,17 @@
+ #include "util_flags.hpp"
+ #include "util_math.hpp"
+ #include "util_win32_compat.h"
++#include <cstring>
++#include <memory>
++#include <vector>
+ 
+ namespace dxmt {
+ 
++/* A draw about to execute has no pipeline (its Metal compile failed): the
++ * geometry silently does not render, which reads as invisible objects or
++ * black UI in the field -- make that state visible in the log without
++ * spamming once per draw. */
++
+ template<typename Object> Rc<Object> forward_rc(Rc<Object>& obj);
+ 
+ inline bool
+@@ -473,6 +482,22 @@ public:
+         return;
+       if ((DstZ + SrcBox.back - SrcBox.front) > Dst.Depth)
+         return;
++    } else if (SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
++      // Blocks land as uint texels, one per block: discard if they overflow
++      if (DstX + (align(SrcBox.right - SrcBox.left, 4u) >> 2) > Dst.Width)
++        return;
++      if (DstY + (align(SrcBox.bottom - SrcBox.top, 4u) >> 2) > Dst.Height)
++        return;
++      if ((DstZ + SrcBox.back - SrcBox.front) > Dst.Depth)
++        return;
++    } else {
++      // uint texels land as blocks of 4x4 texels: discard if they overflow
++      if (DstX + (SrcBox.right - SrcBox.left) * 4 > align(Dst.Width, 4u))
++        return;
++      if (DstY + (SrcBox.bottom - SrcBox.top) * 4 > align(Dst.Height, 4u))
++        return;
++      if ((DstZ + SrcBox.back - SrcBox.front) > Dst.Depth)
++        return;
+     }
+ 
+     DstOrigin = {DstX, DstY, DstZ};
+@@ -3906,6 +3931,11 @@ public:
+     if (cmd.Invalid)
+       return;
+     if ((cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) != (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_BC)) {
++      /* Reinterpreting copies between BC blocks and same-footprint uint
++       * texels rely on the raw block bytes.  Under BC emulation those exist
++       * only on the staging side (staging keeps the D3D block layout); the
++       * helpers below handle each combination and reject the ones whose
++       * blocks live in a decompressed stand-in texture. */
+       if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
+         return CopyTextureFromCompressed(std::move(cmd));
+       } else {
+@@ -3915,6 +3945,60 @@ public:
+     return CopyTextureBitcast(std::move(cmd));
+   }
+ 
++  /*
++   * Decompress BC blocks held in a CPU-visible staging resource into (a
++   * region of) the uncompressed stand-in texture of an emulated-BC resource.
++   * `block_x`/`block_y` locate the first block in the staging layout,
++   * `block_bytes` is the byte size of one block there (the staging format's
++   * BytesPerTexel), and `size` is the destination region in texels.
++   *
++   * The read of the staging memory and the upload-buffer fill happen at
++   * ENCODE time, not record time: a deferred context's list must sample the
++   * staging contents as of ExecuteCommandList (the app may fill the staging
++   * resource on the immediate context after recording the copy), and encode
++   * replay resolves the buffer to the allocation current at this point of
++   * the command stream on both context kinds.
++   */
++  void
++  EmitDecompressedUpload(
++      Rc<StagingResource> &&staging_src, Rc<Texture> &&dst, TextureCopyCommand &&cmd, WMTPixelFormat bc_format,
++      uint32_t block_x, uint32_t block_y, uint32_t block_bytes, WMTSize size
++  ) {
++    SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
++    UseCopySource(staging_src);
++    EmitOP([staging = std::move(staging_src), dst_ = std::move(dst), cmd = std::move(cmd), bc_format, block_x,
++            block_y, block_bytes, size](ArgumentEncodingContext &enc) {
++      uint32_t texel_size = BCEmulatedTexelSize(bc_format);
++      uint32_t bytes_per_row = size.width * texel_size;
++      uint32_t bytes_per_image = bytes_per_row * size.height;
++      auto [src, src_sub_offset] = enc.access(staging->buffer(), 0, staging->length, ResourceAccess::Read);
++      auto [upload, upload_offset] = enc.queue().AllocateStagingBuffer((uint64_t)bytes_per_image * size.depth, 16);
++      const uint8_t *src_cpu = reinterpret_cast<const uint8_t *>(src->mappedMemory(0)) + src_sub_offset;
++      auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image]);
++      for (uint32_t z = 0; z < size.depth; z++) {
++        const uint8_t *slice = src_cpu + (cmd.SrcOrigin.z + z) * staging->bytesPerImage +
++                               block_y * staging->bytesPerRow + block_x * block_bytes;
++        DecompressBC(
++            bc_format, slice, staging->bytesPerRow, staging->bytesPerRow - block_x * (size_t)block_bytes,
++            scratch.get(), bytes_per_row, size.width, size.height
++        );
++        upload.updateContents(upload_offset + z * (uint64_t)bytes_per_image, scratch.get(), bytes_per_image);
++      }
++      auto dst_tex = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
++      auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
++      cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
++      cmd_cptex.src = upload;
++      cmd_cptex.src_offset = upload_offset;
++      cmd_cptex.bytes_per_row = bytes_per_row;
++      cmd_cptex.bytes_per_image = bytes_per_image;
++      cmd_cptex.size = size;
++      cmd_cptex.dst = dst_tex;
++      cmd_cptex.slice = cmd.Dst.ArraySlice;
++      cmd_cptex.level = cmd.Dst.MipLevel;
++      cmd_cptex.origin = cmd.DstOrigin;
++    });
++  }
++
+   void
+   CopyTextureBitcast(TextureCopyCommand &&cmd) {
+     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
+@@ -3927,7 +4011,28 @@ public:
+           auto [src, src_sub_offset] = enc.access(src_->buffer(), 0, src_->length, ResourceAccess::Read);
+           auto [dst, dst_sub_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
+           if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
+-            ERR("copy between staging BC texture");
++            /* both sides hold the D3D block layout (also under emulation);
++             * copy rows of blocks */
++            uint32_t src_block_x = cmd.SrcOrigin.x >> 2, src_block_y = cmd.SrcOrigin.y >> 2;
++            uint32_t dst_block_x = cmd.DstOrigin.x >> 2, dst_block_y = cmd.DstOrigin.y >> 2;
++            uint32_t block_w = (cmd.SrcSize.width + 3) >> 2, block_h = (cmd.SrcSize.height + 3) >> 2;
++            for (unsigned offset_z = 0; offset_z < cmd.SrcSize.depth; offset_z++) {
++              for (unsigned block_row = 0; block_row < block_h; block_row++) {
++                auto src_offset = (cmd.SrcOrigin.z + offset_z) * src_->bytesPerImage +
++                                  (src_block_y + block_row) * src_->bytesPerRow +
++                                  src_block_x * cmd.SrcFormat.BytesPerTexel;
++                auto dst_offset = (cmd.DstOrigin.z + offset_z) * dst_->bytesPerImage +
++                                  (dst_block_y + block_row) * dst_->bytesPerRow +
++                                  dst_block_x * cmd.DstFormat.BytesPerTexel;
++                auto &cmdcp = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_buffer>();
++                cmdcp.type = WMTBlitCommandCopyFromBufferToBuffer;
++                cmdcp.copy_length = block_w * cmd.DstFormat.BytesPerTexel;
++                cmdcp.src = src->buffer();
++                cmdcp.src_offset = src_sub_offset + src_offset;
++                cmdcp.dst = dst->buffer();
++                cmdcp.dst_offset = dst_sub_offset + dst_offset;
++              }
++            }
+             return;
+           }
+           for (unsigned offset_z = 0; offset_z < cmd.SrcSize.depth; offset_z++) {
+@@ -3963,6 +4068,13 @@ public:
+           promote_flush = true;
+           return;
+         }
++        if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++          /* would need re-compression: the staging side is BC blocks, the
++           * texture is the uncompressed stand-in */
++          ERR("CopyTexture: BC readback (default->staging) is not supported under BC emulation (dxgi=",
++              cmd.Src.Format, ")");
++          return;
++        }
+         SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
+         UseCopyDestination(staging_dst);
+         EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst),
+@@ -4001,6 +4113,19 @@ public:
+           });
+           return;
+         }
++        if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++          /* the staging side holds BC blocks; decompress into an upload
++           * buffer (at encode time -- see EmitDecompressedUpload) */
++          auto bc_format = cmd.SrcFormat.EmulatedBC;
++          uint32_t block_x = cmd.SrcOrigin.x >> 2, block_y = cmd.SrcOrigin.y >> 2;
++          uint32_t block_bytes = cmd.SrcFormat.BytesPerTexel;
++          auto size = cmd.SrcSize;
++          EmitDecompressedUpload(
++              std::move(staging_src), std::move(dst), std::move(cmd), bc_format, block_x, block_y, block_bytes,
++              size
++          );
++          return;
++        }
+         // copy from staging to default
+         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
+         UseCopySource(staging_src);
+@@ -4038,6 +4163,14 @@ public:
+           auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
+           if (Forget_sRGB(dst_format) != Forget_sRGB(src_format) || cmd.DimensionIncompatible) {
+ 
++            if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++              /* the textures hold texels, not block bytes: reinterpreting
++               * between different BC families cannot work under emulation */
++              ERR("CopyTexture: cross-format BC copy is not supported under BC emulation (src_dxgi=",
++                  cmd.Src.Format, " dst_dxgi=", cmd.Dst.Format, ")");
++              return;
++            }
++
+             // bitcast, using a temporary buffer
+             size_t bytes_per_row, bytes_per_image, bytes_total;
+             if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_BC) {
+@@ -4097,13 +4230,81 @@ public:
+ 
+   void
+   CopyTextureFromCompressed(TextureCopyCommand &&cmd) {
++    /* src is block-compressed, dst the same-footprint uint format: the copy
++     * reinterprets raw block bytes as uint texels, one dst texel per block
++     * (legal per CopySubresourceRegion's bit-layout-compatibility rule).
++     * Under BC emulation the block bytes exist only where the D3D block
++     * layout is kept: in staging resources.  A default BC texture is the
++     * decompressed stand-in, so it cannot serve as the block source. */
+     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
+-      UNIMPLEMENTED("copy texture: from compressed to staging");
++      if (GetStagingResource(cmd.pSrc, cmd.SrcSubresource)) {
++        UNIMPLEMENTED("copy texture: from compressed staging to staging");
++      } else if (auto src = GetTexture(cmd.pSrc)) {
++        if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++          /* the texture holds decompressed texels; recovering blocks would
++           * need re-compression */
++          ERR("CopyTexture: BC->uint readback is not supported under BC emulation (src_dxgi=", cmd.Src.Format,
++              " dst_dxgi=", cmd.Dst.Format, ")");
++          return;
++        }
++        /* readback: rows of blocks land as rows of uint texels */
++        SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
++        UseCopyDestination(staging_dst);
++        EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst),
++                cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
++          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
++          auto [dst, dst_sub_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
++          auto offset = cmd.DstOrigin.z * dst_->bytesPerImage + cmd.DstOrigin.y * dst_->bytesPerRow +
++                        cmd.DstOrigin.x * cmd.DstFormat.BytesPerTexel;
++          auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
++          cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
++          cmd_cpbuf.src = src;
++          cmd_cpbuf.slice = cmd.Src.ArraySlice;
++          cmd_cpbuf.level = cmd.Src.MipLevel;
++          cmd_cpbuf.origin = cmd.SrcOrigin;
++          cmd_cpbuf.size = cmd.SrcSize;
++          cmd_cpbuf.dst = dst->buffer();
++          cmd_cpbuf.offset = offset + dst_sub_offset;
++          cmd_cpbuf.bytes_per_row = dst_->bytesPerRow;
++          cmd_cpbuf.bytes_per_image = dst_->bytesPerImage;
++        });
++        promote_flush = true;
++      } else {
++        UNREACHABLE
++      }
+     } else if (auto dst = GetTexture(cmd.pDst)) {
+       if (auto staging_src = GetStagingResource(cmd.pSrc, cmd.SrcSubresource)) {
+-        // copy from staging to default
+-        UNIMPLEMENTED("copy texture: from compressed staging to default");
++        /* staging blocks -> uint texture: a plain upload of the raw block
++         * bytes; sound under emulation too, since staging keeps the block
++         * layout and the uint destination is a real texture */
++        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
++        UseCopySource(staging_src);
++        EmitOP([dst_ = std::move(dst), src_ = std::move(staging_src),
++                cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
++          auto [src, src_sub_offset] = enc.access(src_->buffer(), 0, src_->length, ResourceAccess::Read);
++          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
++          auto block_w = (align(cmd.SrcSize.width, 4u) >> 2);
++          auto block_h = (align(cmd.SrcSize.height, 4u) >> 2);
++          auto offset = cmd.SrcOrigin.z * src_->bytesPerImage + (cmd.SrcOrigin.y >> 2) * src_->bytesPerRow +
++                        (cmd.SrcOrigin.x >> 2) * cmd.SrcFormat.BytesPerTexel;
++          auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
++          cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
++          cmd_cptex.src = src->buffer();
++          cmd_cptex.src_offset = offset + src_sub_offset;
++          cmd_cptex.bytes_per_row = src_->bytesPerRow;
++          cmd_cptex.bytes_per_image = src_->bytesPerImage;
++          cmd_cptex.size = {block_w, block_h, cmd.SrcSize.depth};
++          cmd_cptex.dst = dst;
++          cmd_cptex.slice = cmd.Dst.ArraySlice;
++          cmd_cptex.level = cmd.Dst.MipLevel;
++          cmd_cptex.origin = cmd.DstOrigin;
++        });
+       } else if (auto src = GetTexture(cmd.pSrc)) {
++        if (cmd.SrcFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++          ERR("CopyTexture: BC->uint reinterpret copy is not supported under BC emulation (src_dxgi=",
++              cmd.Src.Format, " dst_dxgi=", cmd.Dst.Format, ")");
++          return;
++        }
+         // on-device copy
+         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+@@ -4148,13 +4349,90 @@ public:
+ 
+   void
+   CopyTextureToCompressed(TextureCopyCommand &&cmd) {
++    /* src is the same-footprint uint format, dst is block-compressed: the
++     * uint texels ARE raw BC blocks.  Under emulation the block bytes can be
++     * written wherever the D3D block layout is kept (staging) or wherever
++     * they can be decompressed to (the stand-in texture); only a GPU-resident
++     * uint source feeding a stand-in texture is out of reach. */
+     if (auto staging_dst = GetStagingResource(cmd.pDst, cmd.DstSubresource)) {
+-      UNIMPLEMENTED("copy texture: copy to compressed staging");
++      if (GetStagingResource(cmd.pSrc, cmd.SrcSubresource)) {
++        UNIMPLEMENTED("copy texture: staging to compressed staging");
++      } else if (auto src = GetTexture(cmd.pSrc)) {
++        /* readback of uint texels into rows of blocks; sound under emulation
++         * too, since the uint source is a real texture and staging keeps the
++         * block layout */
++        SwitchToBlitEncoder(CommandBufferState::ReadbackBlitEncoderActive);
++        UseCopyDestination(staging_dst);
++        EmitOP([src_ = std::move(src), dst_ = std::move(staging_dst),
++                cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
++          auto src = enc.access(src_, cmd.Src.MipLevel, cmd.Src.ArraySlice, ResourceAccess::Read);
++          auto [dst, dst_sub_offset] = enc.access(dst_->buffer(), 0, dst_->length, ResourceAccess::Write);
++          auto offset = cmd.DstOrigin.z * dst_->bytesPerImage + (cmd.DstOrigin.y >> 2) * dst_->bytesPerRow +
++                        (cmd.DstOrigin.x >> 2) * cmd.DstFormat.BytesPerTexel;
++          auto &cmd_cpbuf = enc.encodeBlitCommand<wmtcmd_blit_copy_from_texture_to_buffer>();
++          cmd_cpbuf.type = WMTBlitCommandCopyFromTextureToBuffer;
++          cmd_cpbuf.src = src;
++          cmd_cpbuf.slice = cmd.Src.ArraySlice;
++          cmd_cpbuf.level = cmd.Src.MipLevel;
++          cmd_cpbuf.origin = cmd.SrcOrigin;
++          cmd_cpbuf.size = cmd.SrcSize;
++          cmd_cpbuf.dst = dst->buffer();
++          cmd_cpbuf.offset = offset + dst_sub_offset;
++          cmd_cpbuf.bytes_per_row = dst_->bytesPerRow;
++          cmd_cpbuf.bytes_per_image = dst_->bytesPerImage;
++        });
++        promote_flush = true;
++      } else {
++        UNREACHABLE
++      }
+     } else if (auto dst = GetTexture(cmd.pDst)) {
+       if (auto staging_src = GetStagingResource(cmd.pSrc, cmd.SrcSubresource)) {
+-        // copy from staging to default
+-        UNIMPLEMENTED("copy texture: from staging to compressed default");
++        /* uint staging rows are rows of blocks */
++        auto clamped_dst_width =
++            std::min(cmd.SrcSize.width << 2, std::max(cmd.Dst.Width, 1u) - cmd.DstOrigin.x);
++        auto clamped_dst_height =
++            std::min(cmd.SrcSize.height << 2, std::max(cmd.Dst.Height, 1u) - cmd.DstOrigin.y);
++        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++          /* decompress the blocks straight out of the staging buffer into
++           * the stand-in texture (at encode time) */
++          auto bc_format = cmd.DstFormat.EmulatedBC;
++          uint32_t block_x = cmd.SrcOrigin.x, block_y = cmd.SrcOrigin.y;
++          uint32_t block_bytes = cmd.SrcFormat.BytesPerTexel;
++          WMTSize size = {clamped_dst_width, clamped_dst_height, cmd.SrcSize.depth};
++          EmitDecompressedUpload(
++              std::move(staging_src), std::move(dst), std::move(cmd), bc_format, block_x, block_y, block_bytes,
++              size
++          );
++          return;
++        }
++        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
++        UseCopySource(staging_src);
++        EmitOP([dst_ = std::move(dst), src_ = std::move(staging_src), cmd = std::move(cmd), clamped_dst_width,
++                clamped_dst_height](ArgumentEncodingContext &enc) {
++          auto [src, src_sub_offset] = enc.access(src_->buffer(), 0, src_->length, ResourceAccess::Read);
++          auto dst = enc.access(dst_, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
++          auto offset = cmd.SrcOrigin.z * src_->bytesPerImage + cmd.SrcOrigin.y * src_->bytesPerRow +
++                        cmd.SrcOrigin.x * cmd.SrcFormat.BytesPerTexel;
++          auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
++          cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
++          cmd_cptex.src = src->buffer();
++          cmd_cptex.src_offset = offset + src_sub_offset;
++          cmd_cptex.bytes_per_row = src_->bytesPerRow;
++          cmd_cptex.bytes_per_image = src_->bytesPerImage;
++          cmd_cptex.size = {clamped_dst_width, clamped_dst_height, cmd.SrcSize.depth};
++          cmd_cptex.dst = dst;
++          cmd_cptex.slice = cmd.Dst.ArraySlice;
++          cmd_cptex.level = cmd.Dst.MipLevel;
++          cmd_cptex.origin = cmd.DstOrigin;
++        });
+       } else if (auto src = GetTexture(cmd.pSrc)) {
++        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++          /* GPU-resident uint texels feeding a stand-in texture would need a
++           * GPU-side decode */
++          ERR("CopyTexture: uint->BC reinterpret copy from a non-staging source is not supported under BC "
++              "emulation (src_dxgi=", cmd.Src.Format, " dst_dxgi=", cmd.Dst.Format, ")");
++          return;
++        }
+         // on-device copy
+         SwitchToBlitEncoder(CommandBufferState::BlitEncoderActive);
+         EmitOP([dst_ = std::move(dst), src_ = std::move(src), cmd = std::move(cmd)](ArgumentEncodingContext &enc) {
+@@ -4203,7 +4481,8 @@ public:
+ 
+   void
+   UpdateTexture(
+-      TextureUpdateCommand &&cmd, const void *pSrcData, UINT SrcRowPitch, UINT SrcDepthPitch, UINT CopyFlags
++      TextureUpdateCommand &&cmd, const void *pSrcData, UINT SrcRowPitch, UINT SrcDepthPitch, UINT CopyFlags,
++      bool SrcIsWriteCombined = false
+   ) {
+     if (cmd.Invalid)
+       return;
+@@ -4211,6 +4490,56 @@ public:
+     std::lock_guard<mutex_t> lock(mutex);
+ 
+     if (auto dst = GetTexture(cmd.pDst)) {
++      if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++        /* pSrcData is BC blocks (SrcRowPitch = bytes per block row); the
++         * Metal texture is uncompressed, so decompress on the way in */
++        uint32_t texel_size = BCEmulatedTexelSize(cmd.DstFormat.EmulatedBC);
++        uint32_t bytes_per_row = cmd.DstSize.width * texel_size;
++        uint32_t bytes_per_image = bytes_per_row * cmd.DstSize.height;
++        uint32_t src_block_rows = (cmd.DstSize.height + 3) / 4;
++        /* an app-provided pitch (UpdateSubresource) can be smaller than a
++         * tight block row; never read past it */
++        size_t src_bytes_per_row = ((cmd.DstSize.width + 3) / 4) * (size_t)BCBlockSize(cmd.DstFormat.EmulatedBC);
++        size_t src_bytes_per_row_valid = std::min<size_t>(SrcRowPitch, src_bytes_per_row);
++        auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_image * cmd.DstSize.depth, 16);
++        /* bcdec fetches 8/16 bytes at a time; on write-combined sources
++         * (the dynamic ring) each fetch is an uncached transaction, so pull
++         * the compressed bytes into cacheable memory with one streaming
++         * copy first */
++        std::unique_ptr<uint8_t[]> wc_copy;
++        if (SrcIsWriteCombined) {
++          size_t src_total =
++              (size_t)SrcDepthPitch * (cmd.DstSize.depth - 1) + (size_t)SrcRowPitch * src_block_rows;
++          wc_copy.reset(new uint8_t[src_total]);
++          std::memcpy(wc_copy.get(), pSrcData, src_total);
++          pSrcData = wc_copy.get();
++        }
++        auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image]);
++        for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
++          DecompressBC(
++              cmd.DstFormat.EmulatedBC, ((const char *)pSrcData) + depthSlice * SrcDepthPitch, SrcRowPitch,
++              src_bytes_per_row_valid, scratch.get(), bytes_per_row, cmd.DstSize.width, cmd.DstSize.height
++          );
++          staging_buffer.updateContents(offset + depthSlice * bytes_per_image, scratch.get(), bytes_per_image);
++        }
++        SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
++        EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd), bytes_per_row,
++                bytes_per_image](ArgumentEncodingContext &enc) {
++          auto texture = enc.access(dst, cmd.Dst.MipLevel, cmd.Dst.ArraySlice, ResourceAccess::Write);
++          auto &cmd_cptex = enc.encodeBlitCommand<wmtcmd_blit_copy_from_buffer_to_texture>();
++          cmd_cptex.type = WMTBlitCommandCopyFromBufferToTexture;
++          cmd_cptex.src = staging_buffer;
++          cmd_cptex.src_offset = offset;
++          cmd_cptex.bytes_per_row = bytes_per_row;
++          cmd_cptex.bytes_per_image = bytes_per_image;
++          cmd_cptex.size = cmd.DstSize;
++          cmd_cptex.dst = texture;
++          cmd_cptex.slice = cmd.Dst.ArraySlice;
++          cmd_cptex.level = cmd.Dst.MipLevel;
++          cmd_cptex.origin = cmd.DstOrigin;
++        });
++        return;
++      }
+       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
+       auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
+       if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
+@@ -5002,8 +5331,9 @@ public:
+                ArgumentEncodingContext &enc) {
+       MTL_COMPILED_COMPUTE_PIPELINE ComputePipeline;
+       pso->GetPipeline(&ComputePipeline); // may block
+-      if (!ComputePipeline.PipelineState)
++      if (!ComputePipeline.PipelineState) {
+         return;
++      }
+       auto &cmd = enc.encodeComputeCommand<wmtcmd_compute_setpso>();
+       cmd.type = WMTComputeCommandSetPSO;
+       cmd.pso = ComputePipeline.PipelineState;
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 15118d9..970af18 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -537,6 +537,17 @@ public:
+       outFormatSupport |= D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW;
+     }
+ 
++    /* Emulated BC is sample-only: the capability bits above came from the
++     * uncompressed stand-in format, but D3D must not see BC as renderable,
++     * writable or bitcastable. */
++    if (metal_format.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++      outFormatSupport &=
++          (D3D11_FORMAT_SUPPORT_TEXTURE1D | D3D11_FORMAT_SUPPORT_TEXTURE2D | D3D11_FORMAT_SUPPORT_TEXTURE3D |
++           D3D11_FORMAT_SUPPORT_TEXTURECUBE | D3D11_FORMAT_SUPPORT_SHADER_LOAD | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE |
++           D3D11_FORMAT_SUPPORT_SHADER_GATHER | D3D11_FORMAT_SUPPORT_MIP | D3D11_FORMAT_SUPPORT_CPU_LOCKABLE |
++           D3D11_FORMAT_SUPPORT_MULTISAMPLE_LOAD);
++    }
++
+     if (Format == DXGI_FORMAT_R32_FLOAT || Format == DXGI_FORMAT_R32_UINT ||
+         Format == DXGI_FORMAT_R32_SINT || Format == DXGI_FORMAT_R32G32_FLOAT ||
+         Format == DXGI_FORMAT_R32G32_UINT ||
+@@ -624,6 +635,14 @@ public:
+                                     metal_format))) {
+         return E_INVALIDARG;
+       }
++
++      /* Emulated BC: the capability table below would be consulted with the
++       * uncompressed stand-in format and advertise typed UAV load/store for
++       * a block-compressed format, which no real driver reports (matching
++       * the sample-only mask CheckFormatSupport applies).  BC support2 is 0. */
++      if (metal_format.Flag & MTL_DXGI_FORMAT_EMULATED_BC)
++        return S_OK;
++
+       auto Capability = GetMTLPixelFormatCapability(metal_format.PixelFormat);
+ 
+       if (any_bit_set(Capability & FormatCapability::TextureBufferRead)) {
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index c692b36..890204c 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -1,22 +1,65 @@
+ #include "d3d11_texture.hpp"
+ #include "d3d11_resource.hpp"
++#include "dxmt_bc_emulation.hpp"
++#include "dxmt_format.hpp"
++#include <memory>
+ 
+ namespace dxmt {
+ 
++/* Under BC emulation the Metal texture is the uncompressed stand-in while
++ * pSysMem holds BC blocks (SysMemPitch = bytes per block row): pushing the
++ * blocks through replaceRegion would make Metal read them at the texel-row
++ * pitch of the stand-in format -- an out-of-bounds read of the application's
++ * buffer, or a bytesPerRow validation abort.  Decompress on the CPU first,
++ * like every other upload path does.  Reads are clamped to the app-provided
++ * pitch, matching ResourceInitializer::initWithCompressedData. */
++static void
++ReplaceRegionCompressed(
++    WMT::Texture target, const MTL_DXGI_FORMAT_DESC &format, uint32_t width, uint32_t height, uint32_t depth,
++    uint32_t level, uint32_t slice, const void *data, uint32_t row_pitch, uint32_t slice_pitch
++) {
++  uint32_t texel_size = BCEmulatedTexelSize(format.EmulatedBC);
++  size_t bytes_per_row = (size_t)texel_size * width;
++  size_t bytes_per_image = bytes_per_row * height;
++  size_t src_bytes_per_row = ((width + 3) / 4) * (size_t)BCBlockSize(format.EmulatedBC);
++  size_t src_bytes_per_row_valid = std::min<size_t>(row_pitch, src_bytes_per_row);
++
++  auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[bytes_per_image * depth]);
++  for (uint32_t z = 0; z < depth; z++) {
++    DecompressBC(
++        format.EmulatedBC, static_cast<const uint8_t *>(data) + (size_t)z * slice_pitch, row_pitch,
++        src_bytes_per_row_valid, scratch.get() + z * bytes_per_image, bytes_per_row, width, height
++    );
++  }
++  target.replaceRegion(
++      {0, 0, 0}, {width, height, depth}, level, slice, scratch.get(), bytes_per_row,
++      depth > 1 ? bytes_per_image : 0
++  );
++}
++
+ template <>
+ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
+                            const D3D11_TEXTURE3D_DESC1 &Desc,
+                            const D3D11_SUBRESOURCE_DATA *subresources) {
+   if (subresources == nullptr)
+     return;
++  MTL_DXGI_FORMAT_DESC format;
++  MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Desc.Format, format);
+   uint32_t width = Desc.Width;
+   uint32_t height = Desc.Height;
+   uint32_t depth = Desc.Depth;
+   for (uint32_t level = 0; level < Desc.MipLevels; level++) {
+-    target.replaceRegion({0, 0, 0}, {width, height, depth}, level, 0,
+-                         subresources[level].pSysMem,
+-                         subresources[level].SysMemPitch,
+-                         subresources[level].SysMemSlicePitch);
++    if (format.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++      ReplaceRegionCompressed(
++          target, format, width, height, depth, level, 0, subresources[level].pSysMem,
++          subresources[level].SysMemPitch, subresources[level].SysMemSlicePitch
++      );
++    } else {
++      target.replaceRegion({0, 0, 0}, {width, height, depth}, level, 0,
++                           subresources[level].pSysMem,
++                           subresources[level].SysMemPitch,
++                           subresources[level].SysMemSlicePitch);
++    }
+     width = std::max(1u, width >> 1);
+     height = std::max(1u, height >> 1);
+     depth = std::max(1u, depth >> 1);
+@@ -29,6 +72,8 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
+                            const D3D11_SUBRESOURCE_DATA *subresources) {
+   if (subresources == nullptr)
+     return;
++  MTL_DXGI_FORMAT_DESC format;
++  MTLQueryDXGIFormat(pDevice->GetMTLDevice(), Desc.Format, format);
+   uint32_t width = Desc.Width;
+   uint32_t height = Desc.Height;
+   for (uint32_t level = 0; level < Desc.MipLevels; level++) {
+@@ -40,6 +85,13 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
+         WARN("RowPitch provided ", subresources[idx].SysMemPitch,
+              ", expect at least ", bytes_per_row);
+       }
++      if (format.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
++        ReplaceRegionCompressed(
++            target, format, width, height, 1, level, slice, subresources[idx].pSysMem,
++            subresources[idx].SysMemPitch, 0
++        );
++        continue;
++      }
+       target.replaceRegion(
+           {0, 0, 0}, {width, height, 1}, level, slice,
+           subresources[idx].pSysMem,
+@@ -54,6 +106,7 @@ template <>
+ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
+                            const D3D11_TEXTURE1D_DESC &Desc,
+                            const D3D11_SUBRESOURCE_DATA *subresources) {
++  /* BC formats are not legal on 1D textures, so no emulated-BC handling. */
+   if (subresources == nullptr)
+     return;
+   uint32_t width = Desc.Width;
+@@ -70,4 +123,4 @@ void InitializeTextureData(MTLD3D11Device *pDevice, WMT::Texture target,
+   }
+ };
+ 
+-} // namespace dxmt
+\ No newline at end of file
++} // namespace dxmt
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index e1557dd..b657226 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -421,7 +421,7 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+         auto &data = pInitialData[sub.SubresourceId];
+         initializer.initWithData(
+             texture.ptr(), texture->current(), sub.ArraySlice, sub.MipLevel, data.pSysMem, data.SysMemPitch,
+-            data.SysMemSlicePitch, format_desc.Flag
++            data.SysMemSlicePitch, format_desc.Flag, format_desc.EmulatedBC
+         );
+       }
+     }
+diff --git a/src/dxmt/dxmt_bc_emulation.cpp b/src/dxmt/dxmt_bc_emulation.cpp
+new file mode 100644
+index 0000000..efe30db
+--- /dev/null
++++ b/src/dxmt/dxmt_bc_emulation.cpp
+@@ -0,0 +1,131 @@
++#define BCDEC_BC4BC5_PRECISE
++#define BCDEC_IMPLEMENTATION
++#include "bcdec/bcdec.h"
++
++#include "dxmt_bc_emulation.hpp"
++
++#include <algorithm>
++#include <cstring>
++
++namespace dxmt {
++
++uint32_t
++BCEmulatedTexelSize(WMTPixelFormat bc_format) {
++  switch (bc_format) {
++  case WMTPixelFormatBC4_RUnorm:
++  case WMTPixelFormatBC4_RSnorm:
++    return 1;
++  case WMTPixelFormatBC5_RGUnorm:
++  case WMTPixelFormatBC5_RGSnorm:
++    return 2;
++  case WMTPixelFormatBC6H_RGBUfloat:
++  case WMTPixelFormatBC6H_RGBFloat:
++    return 8; /* RGBA16Float */
++  default:
++    return 4; /* BC1/2/3/7 -> RGBA8 */
++  }
++}
++
++uint32_t
++BCBlockSize(WMTPixelFormat bc_format) {
++  switch (bc_format) {
++  case WMTPixelFormatBC1_RGBA:
++  case WMTPixelFormatBC1_RGBA_sRGB:
++  case WMTPixelFormatBC4_RUnorm:
++  case WMTPixelFormatBC4_RSnorm:
++    return 8;
++  default:
++    return 16;
++  }
++}
++
++/* Decode one full 4x4 block, texel rows `pitch` bytes apart. */
++static void
++DecodeBlock(WMTPixelFormat bc_format, const uint8_t *block, uint8_t *texels, size_t pitch) {
++  switch (bc_format) {
++  case WMTPixelFormatBC1_RGBA:
++  case WMTPixelFormatBC1_RGBA_sRGB:
++    bcdec_bc1(block, texels, pitch);
++    break;
++  case WMTPixelFormatBC2_RGBA:
++  case WMTPixelFormatBC2_RGBA_sRGB:
++    bcdec_bc2(block, texels, pitch);
++    break;
++  case WMTPixelFormatBC3_RGBA:
++  case WMTPixelFormatBC3_RGBA_sRGB:
++    bcdec_bc3(block, texels, pitch);
++    break;
++  case WMTPixelFormatBC4_RUnorm:
++    bcdec_bc4(block, texels, pitch, 0);
++    break;
++  case WMTPixelFormatBC4_RSnorm:
++    bcdec_bc4(block, texels, pitch, 1);
++    break;
++  case WMTPixelFormatBC5_RGUnorm:
++    bcdec_bc5(block, texels, pitch, 0);
++    break;
++  case WMTPixelFormatBC5_RGSnorm:
++    bcdec_bc5(block, texels, pitch, 1);
++    break;
++  case WMTPixelFormatBC6H_RGBUfloat:
++  case WMTPixelFormatBC6H_RGBFloat: {
++    /* bcdec emits half3; expand to half4 with alpha = 1.0h */
++    uint16_t rgb[4 * 4 * 3];
++    bcdec_bc6h_half(block, rgb, 4 * 3, bc_format == WMTPixelFormatBC6H_RGBFloat);
++    for (unsigned r = 0; r < 4; r++) {
++      uint16_t *out = reinterpret_cast<uint16_t *>(texels + r * pitch);
++      for (unsigned c = 0; c < 4; c++) {
++        out[c * 4 + 0] = rgb[(r * 4 + c) * 3 + 0];
++        out[c * 4 + 1] = rgb[(r * 4 + c) * 3 + 1];
++        out[c * 4 + 2] = rgb[(r * 4 + c) * 3 + 2];
++        out[c * 4 + 3] = 0x3C00; /* 1.0h */
++      }
++    }
++    break;
++  }
++  case WMTPixelFormatBC7_RGBAUnorm:
++  case WMTPixelFormatBC7_RGBAUnorm_sRGB:
++    bcdec_bc7(block, texels, pitch);
++    break;
++  default:
++    for (unsigned r = 0; r < 4; r++)
++      std::memset(texels + r * pitch, 0, 4 * BCEmulatedTexelSize(bc_format));
++    break;
++  }
++}
++
++void
++DecompressBC(
++    WMTPixelFormat bc_format, const void *src, size_t src_bytes_per_row, size_t src_bytes_per_row_valid,
++    void *dst, size_t dst_bytes_per_row, uint32_t width, uint32_t height
++) {
++  uint32_t texel_size = BCEmulatedTexelSize(bc_format);
++  uint32_t block_size = BCBlockSize(bc_format);
++  uint8_t texels[4 * 4 * 8]; /* one block at the largest texel size */
++
++  for (uint32_t by = 0; by * 4 < height; by++) {
++    const uint8_t *src_row = reinterpret_cast<const uint8_t *>(src) + by * src_bytes_per_row;
++    uint8_t *dst_row = reinterpret_cast<uint8_t *>(dst) + (by * 4) * dst_bytes_per_row;
++    uint32_t rows = std::min(4u, height - by * 4);
++    for (uint32_t bx = 0; bx * 4 < width; bx++) {
++      uint32_t cols = std::min(4u, width - bx * 4);
++      uint8_t *dst_block = dst_row + bx * 4 * texel_size;
++      /* never read past the caller-declared valid bytes of a block row */
++      if ((bx + 1) * (size_t)block_size > src_bytes_per_row_valid) {
++        for (uint32_t r = 0; r < rows; r++)
++          std::memset(dst_block + r * dst_bytes_per_row, 0, cols * texel_size);
++        continue;
++      }
++      if (rows == 4 && cols == 4) {
++        /* interior block: decode straight into the destination */
++        DecodeBlock(bc_format, src_row + bx * block_size, dst_block, dst_bytes_per_row);
++        continue;
++      }
++      DecodeBlock(bc_format, src_row + bx * block_size, texels, 4 * texel_size);
++      for (uint32_t r = 0; r < rows; r++)
++        std::memcpy(dst_block + r * dst_bytes_per_row, texels + r * 4 * texel_size, cols * texel_size);
++    }
++  }
++}
++
++} // namespace dxmt
+diff --git a/src/dxmt/dxmt_bc_emulation.hpp b/src/dxmt/dxmt_bc_emulation.hpp
+new file mode 100644
+index 0000000..27c0275
+--- /dev/null
++++ b/src/dxmt/dxmt_bc_emulation.hpp
+@@ -0,0 +1,43 @@
++#pragma once
++
++#include "winemetal.h"
++#include <cstddef>
++#include <cstdint>
++
++namespace dxmt {
++
++/*
++ * CPU decompression of BC blocks, for devices where Metal has no BC support
++ * (iOS before 16.4, A-series GPUs).  There MTLQueryDXGIFormat maps each BC
++ * format to an uncompressed one (MTL_DXGI_FORMAT_EMULATED_BC) and every
++ * CPU-visible upload path decompresses through these helpers:
++ *
++ *   BC1/BC2/BC3/BC7 (+sRGB) -> RGBA8Unorm(_sRGB)     4 B/texel
++ *   BC4              -> R8Unorm / R8Snorm            1 B/texel
++ *   BC5              -> RG8Unorm / RG8Snorm          2 B/texel
++ *   BC6H             -> RGBA16Float                  8 B/texel
++ */
++
++/* Texel size in bytes of the format `bc_format` is emulated as. */
++uint32_t BCEmulatedTexelSize(WMTPixelFormat bc_format);
++
++/* Size in bytes of one compressed block of `bc_format` (8 or 16). */
++uint32_t BCBlockSize(WMTPixelFormat bc_format);
++
++/*
++ * Decompress `width` x `height` texels.  `src` points at the first BC block
++ * (the origin must be block-aligned), with rows of blocks `src_bytes_per_row`
++ * apart.  Only the first `src_bytes_per_row_valid` bytes of each block row
++ * are read -- applications do pass a SysMemPitch/RowPitch smaller than a
++ * tight block row, and reading a full row regardless would run off the end
++ * of their allocation; blocks beyond the valid bytes decode as zero.  Pass
++ * `src_bytes_per_row` when the pitch is driver-computed.  Texel rows are
++ * written to `dst`, `dst_bytes_per_row` apart, texels tightly packed at
++ * BCEmulatedTexelSize().
++ */
++void DecompressBC(
++    WMTPixelFormat bc_format, const void *src, size_t src_bytes_per_row, size_t src_bytes_per_row_valid,
++    void *dst, size_t dst_bytes_per_row, uint32_t width, uint32_t height
++);
++
++} // namespace dxmt
+diff --git a/src/dxmt/dxmt_format.cpp b/src/dxmt/dxmt_format.cpp
+index 6183453..3540c7f 100644
+--- a/src/dxmt/dxmt_format.cpp
++++ b/src/dxmt/dxmt_format.cpp
+@@ -1,7 +1,10 @@
+ #include "ftl.hpp"
+ #include "dxmt_format.hpp"
++#include "log/log.hpp"
++#include "util_env.hpp"
+ #include "util_error.hpp"
+ #include "dxgi.h"
++#include <atomic>
+ #include <cassert>
+ #include <cmath>
+ #include <cstdint>
+@@ -434,6 +437,28 @@ DepthStencilPlanarFlags(WMTPixelFormat format) {
+   }
+ }
+ 
++static bool
++DeviceSupportsBC(WMT::Device device) {
++  /* DXMT_FORCE_BC_EMULATION=1 forces the emulated path on capable devices, so
++   * the decompression paths can be exercised anywhere (used by the tests). */
++  static const bool force_emulation = env::getEnvVar("DXMT_FORCE_BC_EMULATION") == "1";
++  if (force_emulation)
++    return false;
++  /* This sits on hot paths -- every BlitObject construction and SRV creation
++   * queries the format -- and the device answer never changes, so don't pay
++   * an Objective-C round trip (a unix call, under Wine) per lookup.  Keyed by
++   * handle in case more than one device ever shows up; a benign race merely
++   * repeats the query. */
++  static std::atomic<uint64_t> cached_device{0};
++  static std::atomic<bool> cached_support{false};
++  if (cached_device.load(std::memory_order_acquire) == device.handle)
++    return cached_support.load(std::memory_order_relaxed);
++  bool support = device.supportsBCTextureCompression();
++  cached_support.store(support, std::memory_order_relaxed);
++  cached_device.store(device.handle, std::memory_order_release);
++  return support;
++}
++
+ int32_t
+ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &description) {
+   description.PixelFormat = WMTPixelFormatInvalid;
+@@ -441,6 +466,7 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
+   description.BytesPerTexel = 0;
+   description.PlanarCount = 1;
+   description.Flag = 0;
++  description.EmulatedBC = WMTPixelFormatInvalid;
+ 
+   switch (format) {
+   case DXGI_FORMAT_R32G32B32A32_TYPELESS: {
+@@ -1066,6 +1092,56 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
+     return E_FAIL;
+   }
+ 
++  /* Without device BC support the BC enums are not even valid MTLPixelFormat
++   * values (iOS before 16.4, A-series GPUs): handing one to Metal is a
++   * validation abort, not a soft failure.  BC is also mandatory at FL10+, so
++   * failing creation just moves the crash into the app (a Neptune guest tears
++   * down its whole context).  Instead emulate: stand in an uncompressed
++   * format and decompress on the CPU at every upload (dxmt_bc_emulation).
++   * BlockSize stays the BC block size -- the D3D-visible layout (Map pitches,
++   * UpdateSubresource data, staging contents) remains block-compressed. */
++  if ((description.Flag & MTL_DXGI_FORMAT_BC) && !DeviceSupportsBC(device)) {
++    static bool logged_once = false;
++    if (!logged_once) {
++      logged_once = true;
++      WARN("device has no BC texture support: emulating BC formats (CPU decompression on upload)");
++    }
++    description.EmulatedBC = description.PixelFormat;
++    description.Flag |= MTL_DXGI_FORMAT_EMULATED_BC;
++    switch (description.EmulatedBC) {
++    case WMTPixelFormatBC1_RGBA:
++    case WMTPixelFormatBC2_RGBA:
++    case WMTPixelFormatBC3_RGBA:
++    case WMTPixelFormatBC7_RGBAUnorm:
++      description.PixelFormat = WMTPixelFormatRGBA8Unorm;
++      break;
++    case WMTPixelFormatBC1_RGBA_sRGB:
++    case WMTPixelFormatBC2_RGBA_sRGB:
++    case WMTPixelFormatBC3_RGBA_sRGB:
++    case WMTPixelFormatBC7_RGBAUnorm_sRGB:
++      description.PixelFormat = WMTPixelFormatRGBA8Unorm_sRGB;
++      break;
++    case WMTPixelFormatBC4_RUnorm:
++      description.PixelFormat = WMTPixelFormatR8Unorm;
++      break;
++    case WMTPixelFormatBC4_RSnorm:
++      description.PixelFormat = WMTPixelFormatR8Snorm;
++      break;
++    case WMTPixelFormatBC5_RGUnorm:
++      description.PixelFormat = WMTPixelFormatRG8Unorm;
++      break;
++    case WMTPixelFormatBC5_RGSnorm:
++      description.PixelFormat = WMTPixelFormatRG8Snorm;
++      break;
++    case WMTPixelFormatBC6H_RGBUfloat:
++    case WMTPixelFormatBC6H_RGBFloat:
++      description.PixelFormat = WMTPixelFormatRGBA16Float;
++      break;
++    default:
++      break;
++    }
++  }
++
+   return S_OK;
+ }
+ 
+diff --git a/src/dxmt/dxmt_format.hpp b/src/dxmt/dxmt_format.hpp
+index 024964f..5311085 100644
+--- a/src/dxmt/dxmt_format.hpp
++++ b/src/dxmt/dxmt_format.hpp
+@@ -92,6 +92,9 @@ enum MTL_DXGI_FORMAT_FLAG {
+   MTL_DXGI_FORMAT_STENCIL_PLANER = 32,
+   MTL_DXGI_FORMAT_EMULATED_D24 = 256,
+   MTL_DXGI_FORMAT_EMULATED_LINEAR_DEPTH_STENCIL = 512,
++  /* device has no BC support: PixelFormat is the uncompressed stand-in,
++   * EmulatedBC the original BC format; uploads decompress on the CPU */
++  MTL_DXGI_FORMAT_EMULATED_BC = 1024,
+ };
+ 
+ struct MTL_DXGI_FORMAT_DESC {
+@@ -103,6 +106,8 @@ struct MTL_DXGI_FORMAT_DESC {
+   };
+   uint16_t PlanarCount;
+   uint16_t Flag;
++  /* the BC format PixelFormat stands in for, when MTL_DXGI_FORMAT_EMULATED_BC */
++  WMTPixelFormat EmulatedBC;
+ };
+ 
+ int32_t MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &description);
+diff --git a/src/dxmt/dxmt_resource_initializer.cpp b/src/dxmt/dxmt_resource_initializer.cpp
+index b961a6a..22c256b 100644
+--- a/src/dxmt/dxmt_resource_initializer.cpp
++++ b/src/dxmt/dxmt_resource_initializer.cpp
+@@ -18,9 +18,11 @@
+ 
+ #include "Metal.hpp"
+ #include "dxmt_resource_initializer.hpp"
++#include "dxmt_bc_emulation.hpp"
+ #include "dxmt_format.hpp"
+ #include "util_math.hpp"
+ #include <cstdint>
++#include <memory>
+ #include <mutex>
+ 
+ namespace dxmt {
+@@ -226,11 +228,69 @@ ResourceInitializer::initWithZero(
+   return current_seq_id_;
+ }
+ 
++uint64_t
++ResourceInitializer::initWithCompressedData(
++    const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
++    size_t row_pitch, size_t depth_pitch, WMTPixelFormat bc_format
++) {
++  auto width_sub = std::max(1u, texture->width() >> level);
++  auto height_sub = std::max(1u, texture->height() >> level);
++  auto depth_sub = std::max(1u, texture->depth() >> level);
++
++  bool is_3d_tex = texture->textureType() == WMTTextureType3D;
++  size_t texel_size = MTLGetTexelSize(texture->pixelFormat());
++  size_t bytes_per_row = texel_size * width_sub;
++  size_t bytes_per_image = bytes_per_row * height_sub;
++  size_t total_bytes_needed = bytes_per_image * depth_sub;
++  /* like initWithData, never read more of a source row than the app-provided
++   * pitch says exists */
++  size_t src_bytes_per_row = ((width_sub + 3) / 4) * (size_t)BCBlockSize(bc_format);
++  size_t src_bytes_per_row_valid = std::min(row_pitch, src_bytes_per_row);
++
++  /* The decompression is the expensive part (tens of ms for a large mip) and
++   * needs nothing of the initializer; keep it outside mutex_ so concurrent
++   * initial-data uploads are not serialized behind CPU decode work.  Only the
++   * command/heap allocation and the copy into the GPU heap take the lock. */
++  auto scratch = std::unique_ptr<uint8_t[]>(new uint8_t[total_bytes_needed]);
++  for (auto depth = 0u; depth < depth_sub; depth++) {
++    DecompressBC(
++        bc_format, ptr_add(data, depth * depth_pitch), row_pitch, src_bytes_per_row_valid,
++        scratch.get() + depth * bytes_per_image, bytes_per_row, width_sub, height_sub
++    );
++  }
++
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  do {
++    RETAIN(allocation);
++    ALLOC_BLIT(wmtcmd_blit_copy_from_buffer_to_texture, copy);
++    ALLOC_GPU(temp, total_bytes_needed);
++
++    temp.updateContents(temp_offset, scratch.get(), total_bytes_needed);
++
++    copy->type = WMTBlitCommandCopyFromBufferToTexture;
++    copy->src = temp;
++    copy->src_offset = temp_offset;
++    copy->bytes_per_row = bytes_per_row;
++    copy->bytes_per_image = is_3d_tex ? bytes_per_image : 0;
++    copy->size = {width_sub, height_sub, depth_sub};
++    copy->dst = allocation->texture();
++    copy->slice = slice;
++    copy->level = level;
++    copy->origin = {0, 0, 0};
++
++  } while (0);
++
++  return current_seq_id_;
++}
++
+ uint64_t
+ ResourceInitializer::initWithData(
+     const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
+-    size_t row_pitch, size_t depth_pitch, uint32_t format_flags
++    size_t row_pitch, size_t depth_pitch, uint32_t format_flags, WMTPixelFormat emulated_bc
+ ) {
++  if (format_flags & MTL_DXGI_FORMAT_EMULATED_BC)
++    return initWithCompressedData(texture, allocation, slice, level, data, row_pitch, depth_pitch, emulated_bc);
++
+   auto width_sub = std::max(1u, texture->width() >> level);
+   auto height_sub = std::max(1u, texture->height() >> level);
+   auto depth_sub = std::max(1u, texture->depth() >> level);
+diff --git a/src/dxmt/dxmt_resource_initializer.hpp b/src/dxmt/dxmt_resource_initializer.hpp
+index 187df0b..4d22ccb 100644
+--- a/src/dxmt/dxmt_resource_initializer.hpp
++++ b/src/dxmt/dxmt_resource_initializer.hpp
+@@ -47,7 +47,15 @@ public:
+   uint64_t initWithZero(const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level);
+   uint64_t initWithData(
+       const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
+-      size_t row_pitch, size_t depth_pitch, uint32_t format_flags
++      size_t row_pitch, size_t depth_pitch, uint32_t format_flags,
++      WMTPixelFormat emulated_bc = WMTPixelFormatInvalid
++  );
++
++  /* BC data for a texture whose device has no BC support: decompress on the
++   * CPU into the emulated uncompressed format (MTL_DXGI_FORMAT_EMULATED_BC). */
++  uint64_t initWithCompressedData(
++      const Texture *texture, TextureAllocation *allocation, uint32_t slice, uint32_t level, const void *data,
++      size_t row_pitch, size_t depth_pitch, WMTPixelFormat bc_format
+   );
+ 
+   /*
+diff --git a/src/dxmt/meson.build b/src/dxmt/meson.build
+index f49cfec..fc65ad3 100644
+--- a/src/dxmt/meson.build
++++ b/src/dxmt/meson.build
+@@ -1,4 +1,5 @@
+ dxmt_src = [
++  'dxmt_bc_emulation.cpp',
+   'dxmt_format.cpp',
+   'dxmt_names.cpp',
+   'dxmt_command_queue.cpp',
+diff --git a/src/util/bcdec/bcdec.h b/src/util/bcdec/bcdec.h
+new file mode 100644
+index 0000000..064ee06
+--- /dev/null
++++ b/src/util/bcdec/bcdec.h
+@@ -0,0 +1,1489 @@
++﻿/* bcdec.h - v0.97
++   provides functions to decompress blocks of BC compressed images
++   written by Sergii "iOrange" Kudlai in 2022
++
++   This library does not allocate memory and is trying to use as less stack as possible
++
++   The library was never optimized specifically for speed but for the overall size
++   it has zero external dependencies and is not using any runtime functions
++
++   Supported BC formats:
++   BC1 (also known as DXT1) + it's "binary alpha" variant BC1A (DXT1A)
++   BC2 (also known as DXT3)
++   BC3 (also known as DXT5)
++   BC4 (also known as ATI1N)
++   BC5 (also known as ATI2N)
++   BC6H (HDR format)
++   BC7
++
++   BC1/BC2/BC3/BC7 are expected to decompress into 4*4 RGBA blocks 8bit per component (32bit pixel)
++   BC4/BC5 are expected to decompress into 4*4 R/RG blocks 8bit per component (8bit and 16bit pixel)
++   BC6H is expected to decompress into 4*4 RGB blocks of either 32bit float or 16bit "half" per
++   component (96bit or 48bit pixel)
++
++   For more info, issues and suggestions please visit https://github.com/iOrange/bcdec
++
++   Configuration:
++      #define BCDEC_BC4BC5_PRECISE:
++         enables more precise but slower BC4/BC5 decoding + signed/unsigned mode
++
++   CREDITS:
++      Aras Pranckevicius (@aras-p)      - BC1/BC3 decoders optimizations (up to 3x the speed)
++                                        - BC6H/BC7 bits pulling routines optimizations
++                                        - optimized BC6H by moving unquantize out of the loop
++                                        - Split BC6H decompression function into 'half' and
++                                          'float' variants
++
++      Michael Schmidt (@RunDevelopment) - Found better "magic" coefficients for integer interpolation
++                                          of reference colors in BC1 color block, that match with
++                                          the floating point interpolation. This also made it faster
++                                          than integer division by 3!
++
++   bugfixes:
++      @linkmauve
++
++   LICENSE: See end of file for license information.
++*/
++
++#ifndef BCDEC_HEADER_INCLUDED
++#define BCDEC_HEADER_INCLUDED
++
++#define BCDEC_VERSION_MAJOR 0
++#define BCDEC_VERSION_MINOR 98
++
++/* if BCDEC_STATIC causes problems, try defining BCDECDEF to 'inline' or 'static inline' */
++#ifndef BCDECDEF
++#ifdef BCDEC_STATIC
++#define BCDECDEF    static
++#else
++#ifdef __cplusplus
++#define BCDECDEF    extern "C"
++#else
++#define BCDECDEF    extern
++#endif
++#endif
++#endif
++
++/*  Used information sources:
++    https://docs.microsoft.com/en-us/windows/win32/direct3d10/d3d10-graphics-programming-guide-resources-block-compression
++    https://docs.microsoft.com/en-us/windows/win32/direct3d11/bc6h-format
++    https://docs.microsoft.com/en-us/windows/win32/direct3d11/bc7-format
++    https://docs.microsoft.com/en-us/windows/win32/direct3d11/bc7-format-mode-reference
++
++    ! WARNING ! Khronos's BPTC partitions tables contain mistakes, do not use them!
++    https://www.khronos.org/registry/DataFormat/specs/1.1/dataformat.1.1.html#BPTC
++
++    ! Use tables from here instead !
++    https://www.khronos.org/registry/OpenGL/extensions/ARB/ARB_texture_compression_bptc.txt
++
++    Leaving it here as it's a nice read
++    https://fgiesen.wordpress.com/2021/10/04/gpu-bcn-decoding/
++
++    Fast half to float function from here
++    https://gist.github.com/rygorous/2144712
++*/
++
++#define BCDEC_BC1_BLOCK_SIZE    8
++#define BCDEC_BC2_BLOCK_SIZE    16
++#define BCDEC_BC3_BLOCK_SIZE    16
++#define BCDEC_BC4_BLOCK_SIZE    8
++#define BCDEC_BC5_BLOCK_SIZE    16
++#define BCDEC_BC6H_BLOCK_SIZE   16
++#define BCDEC_BC7_BLOCK_SIZE    16
++
++#define BCDEC_BC1_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC1_BLOCK_SIZE)
++#define BCDEC_BC2_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC2_BLOCK_SIZE)
++#define BCDEC_BC3_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC3_BLOCK_SIZE)
++#define BCDEC_BC4_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC4_BLOCK_SIZE)
++#define BCDEC_BC5_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC5_BLOCK_SIZE)
++#define BCDEC_BC6H_COMPRESSED_SIZE(w, h)    ((((w)>>2)*((h)>>2))*BCDEC_BC6H_BLOCK_SIZE)
++#define BCDEC_BC7_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC7_BLOCK_SIZE)
++
++BCDECDEF void bcdec_bc1(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++BCDECDEF void bcdec_bc2(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++BCDECDEF void bcdec_bc3(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++#ifndef BCDEC_BC4BC5_PRECISE
++BCDECDEF void bcdec_bc4(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++BCDECDEF void bcdec_bc5(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++#else
++BCDECDEF void bcdec_bc4(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++BCDECDEF void bcdec_bc5(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++BCDECDEF void bcdec_bc4_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++BCDECDEF void bcdec_bc5_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++#endif
++BCDECDEF void bcdec_bc6h_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++BCDECDEF void bcdec_bc6h_half(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++BCDECDEF void bcdec_bc7(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++
++#endif /* BCDEC_HEADER_INCLUDED */
++
++#ifdef BCDEC_IMPLEMENTATION
++
++static void bcdec__color_block(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int onlyOpaqueMode) {
++    unsigned short c0, c1;
++    unsigned int refColors[4]; /* 0xAABBGGRR */
++    unsigned char* dstColors;
++    unsigned int colorIndices;
++    int i, j, idx;
++    unsigned int r0, g0, b0, r1, g1, b1, r, g, b;
++
++    c0 = ((unsigned short*)compressedBlock)[0];
++    c1 = ((unsigned short*)compressedBlock)[1];
++
++    /* Unpack 565 ref colors */
++    r0 = (c0 >> 11) & 0x1F;
++    g0 = (c0 >> 5)  & 0x3F;
++    b0 =  c0        & 0x1F;
++
++    r1 = (c1 >> 11) & 0x1F;
++    g1 = (c1 >> 5)  & 0x3F;
++    b1 =  c1        & 0x1F;
++
++    /* Expand 565 ref colors to 888 */
++    r = (r0 * 527 + 23) >> 6;
++    g = (g0 * 259 + 33) >> 6;
++    b = (b0 * 527 + 23) >> 6;
++    refColors[0] = 0xFF000000 | (b << 16) | (g << 8) | r;
++
++    r = (r1 * 527 + 23) >> 6;
++    g = (g1 * 259 + 33) >> 6;
++    b = (b1 * 527 + 23) >> 6;
++    refColors[1] = 0xFF000000 | (b << 16) | (g << 8) | r;
++
++    if (c0 > c1 || onlyOpaqueMode) {    /* Standard BC1 mode (also BC3 color block uses ONLY this mode) */
++        /* color_2 = 2/3*color_0 + 1/3*color_1
++           color_3 = 1/3*color_0 + 2/3*color_1 */
++        r = ((2 * r0 + r1) *  351 +   61) >>  7;
++        g = ((2 * g0 + g1) * 2763 + 1039) >> 11;
++        b = ((2 * b0 + b1) *  351 +   61) >>  7;
++        refColors[2] = 0xFF000000 | (b << 16) | (g << 8) | r;
++
++        r = ((r0 + r1 * 2) *  351 +   61) >>  7;
++        g = ((g0 + g1 * 2) * 2763 + 1039) >> 11;
++        b = ((b0 + b1 * 2) *  351 +   61) >>  7;
++        refColors[3] = 0xFF000000 | (b << 16) | (g << 8) | r;
++    } else {                            /* Quite rare BC1A mode */
++        /* color_2 = 1/2*color_0 + 1/2*color_1;
++           color_3 = 0;                         */
++        r = ((r0 + r1) * 1053 +  125) >>  8;
++        g = ((g0 + g1) * 4145 + 1019) >> 11;
++        b = ((b0 + b1) * 1053 +  125) >>  8;
++        refColors[2] = 0xFF000000 | (b << 16) | (g << 8) | r;
++
++        refColors[3] = 0x00000000;
++    }
++
++    colorIndices = ((unsigned int*)compressedBlock)[1];
++
++    /* Fill out the decompressed color block */
++    dstColors = (unsigned char*)decompressedBlock;
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            idx = colorIndices & 0x03;
++            ((unsigned int*)dstColors)[j] = refColors[idx];
++            colorIndices >>= 2;
++        }
++
++        dstColors += destinationPitch;
++    }
++}
++
++static void bcdec__sharp_alpha_block(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    unsigned short* alpha;
++    unsigned char* decompressed;
++    int i, j;
++
++    alpha = (unsigned short*)compressedBlock;
++    decompressed = (unsigned char*)decompressedBlock;
++
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            decompressed[j * 4] = ((alpha[i] >> (4 * j)) & 0x0F) * 17;
++        }
++
++        decompressed += destinationPitch;
++    }
++}
++
++static void bcdec__smooth_alpha_block(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int pixelSize) {
++    unsigned char* decompressed;
++    unsigned char alpha[8];
++    int i, j;
++    unsigned long long block, indices;
++
++    block = *(unsigned long long*)compressedBlock;
++    decompressed = (unsigned char*)decompressedBlock;
++
++    alpha[0] = block & 0xFF;
++    alpha[1] = (block >> 8) & 0xFF;
++
++    if (alpha[0] > alpha[1]) {
++        /* 6 interpolated alpha values. */
++        alpha[2] = (6 * alpha[0] +     alpha[1]) / 7;   /* 6/7*alpha_0 + 1/7*alpha_1 */
++        alpha[3] = (5 * alpha[0] + 2 * alpha[1]) / 7;   /* 5/7*alpha_0 + 2/7*alpha_1 */
++        alpha[4] = (4 * alpha[0] + 3 * alpha[1]) / 7;   /* 4/7*alpha_0 + 3/7*alpha_1 */
++        alpha[5] = (3 * alpha[0] + 4 * alpha[1]) / 7;   /* 3/7*alpha_0 + 4/7*alpha_1 */
++        alpha[6] = (2 * alpha[0] + 5 * alpha[1]) / 7;   /* 2/7*alpha_0 + 5/7*alpha_1 */
++        alpha[7] = (    alpha[0] + 6 * alpha[1]) / 7;   /* 1/7*alpha_0 + 6/7*alpha_1 */
++    }
++    else {
++        /* 4 interpolated alpha values. */
++        alpha[2] = (4 * alpha[0] +     alpha[1]) / 5;   /* 4/5*alpha_0 + 1/5*alpha_1 */
++        alpha[3] = (3 * alpha[0] + 2 * alpha[1]) / 5;   /* 3/5*alpha_0 + 2/5*alpha_1 */
++        alpha[4] = (2 * alpha[0] + 3 * alpha[1]) / 5;   /* 2/5*alpha_0 + 3/5*alpha_1 */
++        alpha[5] = (    alpha[0] + 4 * alpha[1]) / 5;   /* 1/5*alpha_0 + 4/5*alpha_1 */
++        alpha[6] = 0x00;
++        alpha[7] = 0xFF;
++    }
++
++    indices = block >> 16;
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            decompressed[j * pixelSize] = alpha[indices & 0x07];
++            indices >>= 3;
++        }
++
++        decompressed += destinationPitch;
++    }
++}
++
++#ifdef BCDEC_BC4BC5_PRECISE
++static void bcdec__bc4_block(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int pixelSize, int isSigned) {
++    signed char* sblock;
++    unsigned char* ublock;
++    int alpha[8];
++    int i, j;
++    unsigned long long block, indices;
++
++    static int aWeights4[4] = { 13107, 26215, 39321, 52429 };
++    static int aWeights6[6] = { 9363, 18724, 28086, 37450, 46812, 56173 };
++
++    block = *(unsigned long long*)compressedBlock;
++
++    if (isSigned) {
++        alpha[0] = (char)(block & 0xFF);
++        alpha[1] = (char)((block >> 8) & 0xFF);
++        if (alpha[0] < -127) alpha[0] = -127;     /* -128 clamps to -127 */
++        if (alpha[1] < -127) alpha[1] = -127;     /* -128 clamps to -127 */
++    } else {
++        alpha[0] = block & 0xFF;
++        alpha[1] = (block >> 8) & 0xFF;
++    }
++
++    if (alpha[0] > alpha[1]) {
++        /* 6 interpolated alpha values. */
++        alpha[2] = (aWeights6[5] * alpha[0] + aWeights6[0] * alpha[1] + 32768) >> 16;   /* 6/7*alpha_0 + 1/7*alpha_1 */
++        alpha[3] = (aWeights6[4] * alpha[0] + aWeights6[1] * alpha[1] + 32768) >> 16;   /* 5/7*alpha_0 + 2/7*alpha_1 */
++        alpha[4] = (aWeights6[3] * alpha[0] + aWeights6[2] * alpha[1] + 32768) >> 16;   /* 4/7*alpha_0 + 3/7*alpha_1 */
++        alpha[5] = (aWeights6[2] * alpha[0] + aWeights6[3] * alpha[1] + 32768) >> 16;   /* 3/7*alpha_0 + 4/7*alpha_1 */
++        alpha[6] = (aWeights6[1] * alpha[0] + aWeights6[4] * alpha[1] + 32768) >> 16;   /* 2/7*alpha_0 + 5/7*alpha_1 */
++        alpha[7] = (aWeights6[0] * alpha[0] + aWeights6[5] * alpha[1] + 32768) >> 16;   /* 1/7*alpha_0 + 6/7*alpha_1 */
++    } else {
++        /* 4 interpolated alpha values. */
++        alpha[2] = (aWeights4[3] * alpha[0] + aWeights4[0] * alpha[1] + 32768) >> 16;   /* 4/5*alpha_0 + 1/5*alpha_1 */
++        alpha[3] = (aWeights4[2] * alpha[0] + aWeights4[1] * alpha[1] + 32768) >> 16;   /* 3/5*alpha_0 + 2/5*alpha_1 */
++        alpha[4] = (aWeights4[1] * alpha[0] + aWeights4[2] * alpha[1] + 32768) >> 16;   /* 2/5*alpha_0 + 3/5*alpha_1 */
++        alpha[5] = (aWeights4[0] * alpha[0] + aWeights4[3] * alpha[1] + 32768) >> 16;   /* 1/5*alpha_0 + 4/5*alpha_1 */
++        alpha[6] = isSigned ? -127 :   0;
++        alpha[7] = isSigned ?  127 : 255;
++    }
++
++    indices = block >> 16;
++    if (isSigned) {
++        sblock = (signed char*)decompressedBlock;
++        for (i = 0; i < 4; ++i) {
++            for (j = 0; j < 4; ++j) {
++                sblock[j * pixelSize] = (signed char)alpha[indices & 0x07];
++                indices >>= 3;
++            }
++            sblock += destinationPitch;
++        }
++    } else {
++        ublock = (unsigned char*)decompressedBlock;
++        for (i = 0; i < 4; ++i) {
++            for (j = 0; j < 4; ++j) {
++                ublock[j * pixelSize] = (unsigned char)alpha[indices & 0x07];
++                indices >>= 3;
++            }
++            ublock += destinationPitch;
++        }
++    }
++}
++
++static void bcdec__bc4_block_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int pixelSize, int isSigned) {
++    float* decompressed;
++    float alpha[8];
++    int i, j;
++    unsigned long long block, indices;
++
++    block = *(unsigned long long*)compressedBlock;
++    decompressed = (float*)decompressedBlock;
++
++    if (isSigned) {
++        alpha[0] = (float)((char)(block & 0xFF)) / 127.0f;
++        alpha[1] = (float)((char)((block >> 8) & 0xFF)) / 127.0f;
++        if (alpha[0] < -1.0f) alpha[0] = -1.0f;     /* -128 clamps to -127 */
++        if (alpha[1] < -1.0f) alpha[1] = -1.0f;     /* -128 clamps to -127 */
++    } else {
++        alpha[0] = (float)(block & 0xFF) / 255.0f;
++        alpha[1] = (float)((block >> 8) & 0xFF) / 255.0f;
++    }
++
++    if (alpha[0] > alpha[1]) {
++        /* 6 interpolated alpha values. */
++        alpha[2] = (6.0f * alpha[0] +        alpha[1]) / 7.0f;   /* 6/7*alpha_0 + 1/7*alpha_1 */
++        alpha[3] = (5.0f * alpha[0] + 2.0f * alpha[1]) / 7.0f;   /* 5/7*alpha_0 + 2/7*alpha_1 */
++        alpha[4] = (4.0f * alpha[0] + 3.0f * alpha[1]) / 7.0f;   /* 4/7*alpha_0 + 3/7*alpha_1 */
++        alpha[5] = (3.0f * alpha[0] + 4.0f * alpha[1]) / 7.0f;   /* 3/7*alpha_0 + 4/7*alpha_1 */
++        alpha[6] = (2.0f * alpha[0] + 5.0f * alpha[1]) / 7.0f;   /* 2/7*alpha_0 + 5/7*alpha_1 */
++        alpha[7] = (       alpha[0] + 6.0f * alpha[1]) / 7.0f;   /* 1/7*alpha_0 + 6/7*alpha_1 */
++    } else {
++        /* 4 interpolated alpha values. */
++        alpha[2] = (4.0f * alpha[0] +        alpha[1]) / 5.0f;   /* 4/5*alpha_0 + 1/5*alpha_1 */
++        alpha[3] = (3.0f * alpha[0] + 2.0f * alpha[1]) / 5.0f;   /* 3/5*alpha_0 + 2/5*alpha_1 */
++        alpha[4] = (2.0f * alpha[0] + 3.0f * alpha[1]) / 5.0f;   /* 2/5*alpha_0 + 3/5*alpha_1 */
++        alpha[5] = (       alpha[0] + 4.0f * alpha[1]) / 5.0f;   /* 1/5*alpha_0 + 4/5*alpha_1 */
++        alpha[6] = isSigned ? -1.0f : 0.0f;
++        alpha[7] = 1.0f;
++    }
++
++    indices = block >> 16;
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            decompressed[j * pixelSize] = alpha[indices & 0x07];
++            indices >>= 3;
++        }
++        decompressed += destinationPitch;
++    }
++}
++#endif /* BCDEC_BC4BC5_PRECISE */
++
++typedef struct bcdec__bitstream {
++    unsigned long long low;
++    unsigned long long high;
++} bcdec__bitstream_t;
++
++static int bcdec__bitstream_read_bits(bcdec__bitstream_t* bstream, int numBits) {
++    unsigned int mask = (1 << numBits) - 1;
++    /* Read the low N bits */
++    unsigned int bits = (bstream->low & mask);
++
++    bstream->low >>= numBits;
++    /* Put the low N bits of "high" into the high 64-N bits of "low". */
++    bstream->low |= (bstream->high & mask) << (sizeof(bstream->high) * 8 - numBits);
++    bstream->high >>= numBits;
++    
++    return bits;
++}
++
++static int bcdec__bitstream_read_bit(bcdec__bitstream_t* bstream) {
++    return bcdec__bitstream_read_bits(bstream, 1);
++}
++
++/*  reversed bits pulling, used in BC6H decoding
++    why ?? just why ??? */
++static int bcdec__bitstream_read_bits_r(bcdec__bitstream_t* bstream, int numBits) {
++    int bits = bcdec__bitstream_read_bits(bstream, numBits);
++    /* Reverse the bits. */
++    int result = 0;
++    while (numBits--) {
++        result <<= 1;
++        result |= (bits & 1);
++        bits >>= 1;
++    }
++    return result;
++}
++
++
++
++BCDECDEF void bcdec_bc1(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    bcdec__color_block(compressedBlock, decompressedBlock, destinationPitch, 0);
++}
++
++BCDECDEF void bcdec_bc2(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    bcdec__color_block(((char*)compressedBlock) + 8, decompressedBlock, destinationPitch, 1);
++    bcdec__sharp_alpha_block(compressedBlock, ((char*)decompressedBlock) + 3, destinationPitch);
++}
++
++BCDECDEF void bcdec_bc3(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    bcdec__color_block(((char*)compressedBlock) + 8, decompressedBlock, destinationPitch, 1);
++    bcdec__smooth_alpha_block(compressedBlock, ((char*)decompressedBlock) + 3, destinationPitch, 4);
++}
++
++#ifndef BCDEC_BC4BC5_PRECISE
++BCDECDEF void bcdec_bc4(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    bcdec__smooth_alpha_block(compressedBlock, decompressedBlock, destinationPitch, 1);
++#else
++BCDECDEF void bcdec_bc4(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    bcdec__bc4_block(compressedBlock, decompressedBlock, destinationPitch, 1, isSigned);
++#endif
++}
++
++#ifndef BCDEC_BC4BC5_PRECISE
++BCDECDEF void bcdec_bc5(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    bcdec__smooth_alpha_block(compressedBlock, decompressedBlock, destinationPitch, 2);
++    bcdec__smooth_alpha_block(((char*)compressedBlock) + 8, ((char*)decompressedBlock) + 1, destinationPitch, 2);
++#else
++BCDECDEF void bcdec_bc5(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    bcdec__bc4_block(compressedBlock, decompressedBlock, destinationPitch, 2, isSigned);
++    bcdec__bc4_block(((char*)compressedBlock) + 8, ((char*)decompressedBlock) + 1, destinationPitch, 2, isSigned);
++#endif
++}
++
++#ifdef BCDEC_BC4BC5_PRECISE
++BCDECDEF void bcdec_bc4_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    bcdec__bc4_block_float(compressedBlock, decompressedBlock, destinationPitch, 1, isSigned);
++}
++
++BCDECDEF void bcdec_bc5_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    bcdec__bc4_block_float(compressedBlock, decompressedBlock, destinationPitch, 2, isSigned);
++    bcdec__bc4_block_float(((char*)compressedBlock) + 8, ((float*)decompressedBlock) + 1, destinationPitch, 2, isSigned);
++}
++#endif /* BCDEC_BC4BC5_PRECISE */
++
++/* http://graphics.stanford.edu/~seander/bithacks.html#VariableSignExtend */
++static int bcdec__extend_sign(int val, int bits) {
++    return (val << (32 - bits)) >> (32 - bits);
++}
++
++static int bcdec__transform_inverse(int val, int a0, int bits, int isSigned) {
++    /* If the precision of A0 is "p" bits, then the transform algorithm is:
++       B0 = (B0 + A0) & ((1 << p) - 1) */
++    val = (val + a0) & ((1 << bits) - 1);
++    if (isSigned) {
++        val = bcdec__extend_sign(val, bits);
++    }
++    return val;
++}
++
++/* pretty much copy-paste from documentation */
++static int bcdec__unquantize(int val, int bits, int isSigned) {
++    int unq, s = 0;
++
++    if (!isSigned) {
++        if (bits >= 15) {
++            unq = val;
++        } else if (!val) {
++            unq = 0;
++        } else if (val == ((1 << bits) - 1)) {
++            unq = 0xFFFF;
++        } else {
++            unq = ((val << 16) + 0x8000) >> bits;
++        }
++    } else {
++        if (bits >= 16) {
++            unq = val;
++        } else {
++            if (val < 0) {
++                s = 1;
++                val = -val;
++            }
++
++            if (val == 0) {
++                unq = 0;
++            } else if (val >= ((1 << (bits - 1)) - 1)) {
++                unq = 0x7FFF;
++            } else {
++                unq = ((val << 15) + 0x4000) >> (bits - 1);
++            }
++
++            if (s) {
++                unq = -unq;
++            }
++        }
++    }
++    return unq;
++}
++
++static int bcdec__interpolate(int a, int b, int* weights, int index) {
++    return (a * (64 - weights[index]) + b * weights[index] + 32) >> 6;
++}
++
++static unsigned short bcdec__finish_unquantize(int val, int isSigned) {
++    int s;
++
++    if (!isSigned) {
++        return (unsigned short)((val * 31) >> 6);                   /* scale the magnitude by 31 / 64 */
++    } else {
++        val = (val < 0) ? -(((-val) * 31) >> 5) : (val * 31) >> 5;  /* scale the magnitude by 31 / 32 */
++        s = 0;
++        if (val < 0) {
++            s = 0x8000;
++            val = -val;
++        }
++        return (unsigned short)(s | val);
++    }
++}
++
++/* modified half_to_float_fast4 from https://gist.github.com/rygorous/2144712 */
++static float bcdec__half_to_float_quick(unsigned short half) {
++    typedef union {
++        unsigned int u;
++        float f;
++    } FP32;
++
++    static const FP32 magic = { 113 << 23 };
++    static const unsigned int shifted_exp = 0x7c00 << 13;   /* exponent mask after shift */
++    FP32 o;
++    unsigned int exp;
++
++    o.u = (half & 0x7fff) << 13;                            /* exponent/mantissa bits */
++    exp = shifted_exp & o.u;                                /* just the exponent */
++    o.u += (127 - 15) << 23;                                /* exponent adjust */
++
++    /* handle exponent special cases */
++    if (exp == shifted_exp) {                               /* Inf/NaN? */
++        o.u += (128 - 16) << 23;                            /* extra exp adjust */
++    } else if (exp == 0) {                                  /* Zero/Denormal? */
++        o.u += 1 << 23;                                     /* extra exp adjust */
++        o.f -= magic.f;                                     /* renormalize */
++    }
++
++    o.u |= (half & 0x8000) << 16;                           /* sign bit */
++    return o.f;
++}
++
++BCDECDEF void bcdec_bc6h_half(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    static char actual_bits_count[4][14] = {
++        { 10, 7, 11, 11, 11, 9, 8, 8, 8, 6, 10, 11, 12, 16 },   /*  W */
++        {  5, 6,  5,  4,  4, 5, 6, 5, 5, 6, 10,  9,  8,  4 },   /* dR */
++        {  5, 6,  4,  5,  4, 5, 5, 6, 5, 6, 10,  9,  8,  4 },   /* dG */
++        {  5, 6,  4,  4,  5, 5, 5, 5, 6, 6, 10,  9,  8,  4 }    /* dB */
++    };
++
++    /* There are 32 possible partition sets for a two-region tile.
++       Each 4x4 block represents a single shape.
++       Here also every fix-up index has MSB bit set. */
++    static unsigned char partition_sets[32][4][4] = {
++        { {128, 0,   1, 1}, {0, 0, 1, 1}, {  0, 0, 1, 1}, {0, 0, 1, 129} },   /*  0 */
++        { {128, 0,   0, 1}, {0, 0, 0, 1}, {  0, 0, 0, 1}, {0, 0, 0, 129} },   /*  1 */
++        { {128, 1,   1, 1}, {0, 1, 1, 1}, {  0, 1, 1, 1}, {0, 1, 1, 129} },   /*  2 */
++        { {128, 0,   0, 1}, {0, 0, 1, 1}, {  0, 0, 1, 1}, {0, 1, 1, 129} },   /*  3 */
++        { {128, 0,   0, 0}, {0, 0, 0, 1}, {  0, 0, 0, 1}, {0, 0, 1, 129} },   /*  4 */
++        { {128, 0,   1, 1}, {0, 1, 1, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} },   /*  5 */
++        { {128, 0,   0, 1}, {0, 0, 1, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} },   /*  6 */
++        { {128, 0,   0, 0}, {0, 0, 0, 1}, {  0, 0, 1, 1}, {0, 1, 1, 129} },   /*  7 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {  0, 0, 0, 1}, {0, 0, 1, 129} },   /*  8 */
++        { {128, 0,   1, 1}, {0, 1, 1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} },   /*  9 */
++        { {128, 0,   0, 0}, {0, 0, 0, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} },   /* 10 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {  0, 0, 0, 1}, {0, 1, 1, 129} },   /* 11 */
++        { {128, 0,   0, 1}, {0, 1, 1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} },   /* 12 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {  1, 1, 1, 1}, {1, 1, 1, 129} },   /* 13 */
++        { {128, 0,   0, 0}, {1, 1, 1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} },   /* 14 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {  0, 0, 0, 0}, {1, 1, 1, 129} },   /* 15 */
++        { {128, 0,   0, 0}, {1, 0, 0, 0}, {  1, 1, 1, 0}, {1, 1, 1, 129} },   /* 16 */
++        { {128, 1, 129, 1}, {0, 0, 0, 1}, {  0, 0, 0, 0}, {0, 0, 0,   0} },   /* 17 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {129, 0, 0, 0}, {1, 1, 1,   0} },   /* 18 */
++        { {128, 1, 129, 1}, {0, 0, 1, 1}, {  0, 0, 0, 1}, {0, 0, 0,   0} },   /* 19 */
++        { {128, 0, 129, 1}, {0, 0, 0, 1}, {  0, 0, 0, 0}, {0, 0, 0,   0} },   /* 20 */
++        { {128, 0,   0, 0}, {1, 0, 0, 0}, {129, 1, 0, 0}, {1, 1, 1,   0} },   /* 21 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {129, 0, 0, 0}, {1, 1, 0,   0} },   /* 22 */
++        { {128, 1,   1, 1}, {0, 0, 1, 1}, {  0, 0, 1, 1}, {0, 0, 0, 129} },   /* 23 */
++        { {128, 0, 129, 1}, {0, 0, 0, 1}, {  0, 0, 0, 1}, {0, 0, 0,   0} },   /* 24 */
++        { {128, 0,   0, 0}, {1, 0, 0, 0}, {129, 0, 0, 0}, {1, 1, 0,   0} },   /* 25 */
++        { {128, 1, 129, 0}, {0, 1, 1, 0}, {  0, 1, 1, 0}, {0, 1, 1,   0} },   /* 26 */
++        { {128, 0, 129, 1}, {0, 1, 1, 0}, {  0, 1, 1, 0}, {1, 1, 0,   0} },   /* 27 */
++        { {128, 0,   0, 1}, {0, 1, 1, 1}, {129, 1, 1, 0}, {1, 0, 0,   0} },   /* 28 */
++        { {128, 0,   0, 0}, {1, 1, 1, 1}, {129, 1, 1, 1}, {0, 0, 0,   0} },   /* 29 */
++        { {128, 1, 129, 1}, {0, 0, 0, 1}, {  1, 0, 0, 0}, {1, 1, 1,   0} },   /* 30 */
++        { {128, 0, 129, 1}, {1, 0, 0, 1}, {  1, 0, 0, 1}, {1, 1, 0,   0} }    /* 31 */
++    };
++
++    static int aWeight3[8] = { 0, 9, 18, 27, 37, 46, 55, 64 };
++    static int aWeight4[16] = { 0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64 };
++
++    bcdec__bitstream_t bstream;
++    int mode, partition, numPartitions, i, j, partitionSet, indexBits, index, ep_i, actualBits0Mode;
++    int r[4], g[4], b[4];       /* wxyz */
++    unsigned short* decompressed;
++    int* weights;
++
++    decompressed = (unsigned short*)decompressedBlock;
++
++    bstream.low = ((unsigned long long*)compressedBlock)[0];
++    bstream.high = ((unsigned long long*)compressedBlock)[1];
++
++    r[0] = r[1] = r[2] = r[3] = 0;
++    g[0] = g[1] = g[2] = g[3] = 0;
++    b[0] = b[1] = b[2] = b[3] = 0;
++
++    mode = bcdec__bitstream_read_bits(&bstream, 2);
++    if (mode > 1) {
++        mode |= (bcdec__bitstream_read_bits(&bstream, 3) << 2);
++    }
++
++    /* modes >= 11 (10 in my code) are using 0 one, others will read it from the bitstream */
++    partition = 0;
++
++    switch (mode) {
++        /* mode 1 */
++        case 0b00: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 75 bits (10.555, 10.555, 10.555) */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rx[4:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* gx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 5);        /* ry[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rz[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 0;
++        } break;
++
++        /* mode 2 */
++        case 0b01: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 75 bits (7666, 7666, 7666) */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gy[5]   */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gz[5]   */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 7);        /* rw[6:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 7);        /* gw[6:0] */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* by[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 7);        /* bw[6:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* bz[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rx[5:0] */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* gx[5:0] */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* bx[5:0] */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 6);        /* ry[5:0] */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rz[5:0] */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 1;
++        } break;
++
++        /* mode 3 */
++        case 0b00010: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (11.555, 11.444, 11.444) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rx[4:0] */
++            r[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* rw[10]  */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gx[3:0] */
++            g[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* gw[10]  */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* bx[3:0] */
++            b[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* bw[10]  */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 5);        /* ry[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rz[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 2;
++        } break;
++
++        /* mode 4 */
++        case 0b00110: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (11.444, 11.555, 11.444) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* rx[3:0] */
++            r[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* rw[10]  */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* gx[4:0] */
++            g[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* gw[10]  */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* bx[3:0] */
++            b[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* bw[10]  */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* ry[3:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* rz[3:0] */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 3;
++        } break;
++
++        /* mode 5 */
++        case 0b01010: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (11.444, 11.444, 11.555) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* rx[3:0] */
++            r[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* rw[10]  */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gx[3:0] */
++            g[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* gw[10]  */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bx[4:0] */
++            b[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* bw[10]  */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* ry[3:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* rz[3:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */ 
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 4;
++        } break;
++
++        /* mode 6 */
++        case 0b01110: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (9555, 9555, 9555) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 9);        /* rw[8:0] */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 9);        /* gw[8:0] */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 9);        /* bw[8:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rx[4:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* gx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gx[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 5);        /* ry[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rz[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 5;
++        } break;
++
++        /* mode 7 */
++        case 0b10010: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (8666, 8555, 8555) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* rw[7:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* gw[7:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* bw[7:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rx[5:0] */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* gx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 6);        /* ry[5:0] */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rz[5:0] */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 6;
++        } break;
++
++        /* mode 8 */
++        case 0b10110: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (8555, 8666, 8555) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* rw[7:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* gw[7:0] */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gy[5]   */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* bw[7:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gz[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rx[4:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* gx[5:0] */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* zx[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 5);        /* ry[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rz[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 7;
++        } break;
++
++        /* mode 9 */
++        case 0b11010: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (8555, 8555, 8666) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* rw[7:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* gw[7:0] */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* by[5]   */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* bw[7:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* bz[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bw[4:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* gx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* bx[5:0] */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 5);        /* ry[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rz[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 8;
++        } break;
++
++        /* mode 10 */
++        case 0b11110: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (6666, 6666, 6666) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rw[5:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 6);        /* gw[5:0] */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gy[5]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* by[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 6);        /* bw[5:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gz[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* bz[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rx[5:0] */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* gx[5:0] */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* bx[5:0] */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 6);        /* ry[5:0] */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rz[5:0] */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 9;
++        } break;
++
++        /* mode 11 */
++        case 0b00011: {
++            /* Partitition indices: 63 bits
++               Partition: 0 bits
++               Color Endpoints: 60 bits (10.10, 10.10, 10.10) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rx[9:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gx[9:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bx[9:0] */
++            mode = 10;
++        } break;
++
++        /* mode 12 */
++        case 0b00111: {
++            /* Partitition indices: 63 bits
++               Partition: 0 bits
++               Color Endpoints: 60 bits (11.9, 11.9, 11.9) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 9);        /* rx[8:0] */
++            r[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* rw[10]  */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 9);        /* gx[8:0] */
++            g[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* gw[10]  */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 9);        /* bx[8:0] */
++            b[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* bw[10]  */
++            mode = 11;
++        } break;
++
++        /* mode 13 */
++        case 0b01011: {
++            /* Partitition indices: 63 bits
++               Partition: 0 bits
++               Color Endpoints: 60 bits (12.8, 12.8, 12.8) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 8);        /* rx[7:0] */
++            r[0] |= bcdec__bitstream_read_bits_r(&bstream, 2) << 10;/* rx[10:11] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 8);        /* gx[7:0] */
++            g[0] |= bcdec__bitstream_read_bits_r(&bstream, 2) << 10;/* gx[10:11] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 8);        /* bx[7:0] */
++            b[0] |= bcdec__bitstream_read_bits_r(&bstream, 2) << 10;/* bx[10:11] */
++            mode = 12;
++        } break;
++
++        /* mode 14 */
++        case 0b01111: {
++            /* Partitition indices: 63 bits
++               Partition: 0 bits
++               Color Endpoints: 60 bits (16.4, 16.4, 16.4) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* rx[3:0] */
++            r[0] |= bcdec__bitstream_read_bits_r(&bstream, 6) << 10;/* rw[10:15] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gx[3:0] */
++            g[0] |= bcdec__bitstream_read_bits_r(&bstream, 6) << 10;/* gw[10:15] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* bx[3:0] */
++            b[0] |= bcdec__bitstream_read_bits_r(&bstream, 6) << 10;/* bw[10:15] */
++            mode = 13;
++        } break;
++
++        default: {
++            /* Modes 10011, 10111, 11011, and 11111 (not shown) are reserved.
++               Do not use these in your encoder. If the hardware is passed blocks
++               with one of these modes specified, the resulting decompressed block
++               must contain all zeroes in all channels except for the alpha channel. */
++            for (i = 0; i < 4; ++i) {
++                for (j = 0; j < 4; ++j) {
++                    decompressed[j * 3 + 0] = 0;
++                    decompressed[j * 3 + 1] = 0;
++                    decompressed[j * 3 + 2] = 0;
++                }
++                decompressed += destinationPitch;
++            }
++
++            return;
++        }
++    }
++
++    numPartitions = (mode >= 10) ? 0 : 1;
++
++    actualBits0Mode = actual_bits_count[0][mode];
++    if (isSigned) {
++        r[0] = bcdec__extend_sign(r[0], actualBits0Mode);
++        g[0] = bcdec__extend_sign(g[0], actualBits0Mode);
++        b[0] = bcdec__extend_sign(b[0], actualBits0Mode);
++    }
++
++    /* Mode 11 (like Mode 10) does not use delta compression,
++       and instead stores both color endpoints explicitly.  */
++    if ((mode != 9 && mode != 10) || isSigned) {
++        for (i = 1; i < (numPartitions + 1) * 2; ++i) {
++            r[i] = bcdec__extend_sign(r[i], actual_bits_count[1][mode]);
++            g[i] = bcdec__extend_sign(g[i], actual_bits_count[2][mode]);
++            b[i] = bcdec__extend_sign(b[i], actual_bits_count[3][mode]);
++        }
++    }
++
++    if (mode != 9 && mode != 10) {
++        for (i = 1; i < (numPartitions + 1) * 2; ++i) {
++            r[i] = bcdec__transform_inverse(r[i], r[0], actualBits0Mode, isSigned);
++            g[i] = bcdec__transform_inverse(g[i], g[0], actualBits0Mode, isSigned);
++            b[i] = bcdec__transform_inverse(b[i], b[0], actualBits0Mode, isSigned);
++        }
++    }
++
++    for (i = 0; i < (numPartitions + 1) * 2; ++i) {
++        r[i] = bcdec__unquantize(r[i], actualBits0Mode, isSigned);
++        g[i] = bcdec__unquantize(g[i], actualBits0Mode, isSigned);
++        b[i] = bcdec__unquantize(b[i], actualBits0Mode, isSigned);
++    }
++
++    weights = (mode >= 10) ? aWeight4 : aWeight3;
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            partitionSet = (mode >= 10) ? ((i|j) ? 0 : 128) : partition_sets[partition][i][j];
++
++            indexBits = (mode >= 10) ? 4 : 3;
++            /* fix-up index is specified with one less bit */
++            /* The fix-up index for subset 0 is always index 0 */
++            if (partitionSet & 0x80) {
++                indexBits--;
++            }
++            partitionSet &= 0x01;
++
++            index = bcdec__bitstream_read_bits(&bstream, indexBits);
++
++            ep_i = partitionSet * 2;
++            decompressed[j * 3 + 0] = bcdec__finish_unquantize(
++                                            bcdec__interpolate(r[ep_i], r[ep_i+1], weights, index), isSigned);
++            decompressed[j * 3 + 1] = bcdec__finish_unquantize(
++                                            bcdec__interpolate(g[ep_i], g[ep_i+1], weights, index), isSigned);
++            decompressed[j * 3 + 2] = bcdec__finish_unquantize(
++                                            bcdec__interpolate(b[ep_i], b[ep_i+1], weights, index), isSigned);
++        }
++
++        decompressed += destinationPitch;
++    }
++}
++
++BCDECDEF void bcdec_bc6h_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    unsigned short block[16*3];
++    float* decompressed;
++    const unsigned short* b;
++    int i, j;
++
++    bcdec_bc6h_half(compressedBlock, block, 4*3, isSigned);
++    b = block;
++    decompressed = (float*)decompressedBlock;
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            decompressed[j * 3 + 0] = bcdec__half_to_float_quick(*b++);
++            decompressed[j * 3 + 1] = bcdec__half_to_float_quick(*b++);
++            decompressed[j * 3 + 2] = bcdec__half_to_float_quick(*b++);
++        }
++        decompressed += destinationPitch;
++    }
++}
++
++static void bcdec__swap_values(int* a, int* b) {
++    a[0] ^= b[0], b[0] ^= a[0], a[0] ^= b[0];
++}
++
++BCDECDEF void bcdec_bc7(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    static char actual_bits_count[2][8] = {
++        { 4, 6, 5, 7, 5, 7, 7, 5 },     /* RGBA  */
++        { 0, 0, 0, 0, 6, 8, 7, 5 },     /* Alpha */
++    };
++
++    /* There are 64 possible partition sets for a two-region tile.
++       Each 4x4 block represents a single shape.
++       Here also every fix-up index has MSB bit set. */
++    static unsigned char partition_sets[2][64][4][4] = {
++        {   /* Partition table for 2-subset BPTC */
++            { {128, 0,   1, 1}, {0, 0,   1, 1}, {  0, 0, 1, 1}, {0, 0, 1, 129} }, /*  0 */
++            { {128, 0,   0, 1}, {0, 0,   0, 1}, {  0, 0, 0, 1}, {0, 0, 0, 129} }, /*  1 */
++            { {128, 1,   1, 1}, {0, 1,   1, 1}, {  0, 1, 1, 1}, {0, 1, 1, 129} }, /*  2 */
++            { {128, 0,   0, 1}, {0, 0,   1, 1}, {  0, 0, 1, 1}, {0, 1, 1, 129} }, /*  3 */
++            { {128, 0,   0, 0}, {0, 0,   0, 1}, {  0, 0, 0, 1}, {0, 0, 1, 129} }, /*  4 */
++            { {128, 0,   1, 1}, {0, 1,   1, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} }, /*  5 */
++            { {128, 0,   0, 1}, {0, 0,   1, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} }, /*  6 */
++            { {128, 0,   0, 0}, {0, 0,   0, 1}, {  0, 0, 1, 1}, {0, 1, 1, 129} }, /*  7 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {  0, 0, 0, 1}, {0, 0, 1, 129} }, /*  8 */
++            { {128, 0,   1, 1}, {0, 1,   1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} }, /*  9 */
++            { {128, 0,   0, 0}, {0, 0,   0, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} }, /* 10 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {  0, 0, 0, 1}, {0, 1, 1, 129} }, /* 11 */
++            { {128, 0,   0, 1}, {0, 1,   1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} }, /* 12 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {  1, 1, 1, 1}, {1, 1, 1, 129} }, /* 13 */
++            { {128, 0,   0, 0}, {1, 1,   1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} }, /* 14 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {  0, 0, 0, 0}, {1, 1, 1, 129} }, /* 15 */
++            { {128, 0,   0, 0}, {1, 0,   0, 0}, {  1, 1, 1, 0}, {1, 1, 1, 129} }, /* 16 */
++            { {128, 1, 129, 1}, {0, 0,   0, 1}, {  0, 0, 0, 0}, {0, 0, 0,   0} }, /* 17 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {129, 0, 0, 0}, {1, 1, 1,   0} }, /* 18 */
++            { {128, 1, 129, 1}, {0, 0,   1, 1}, {  0, 0, 0, 1}, {0, 0, 0,   0} }, /* 19 */
++            { {128, 0, 129, 1}, {0, 0,   0, 1}, {  0, 0, 0, 0}, {0, 0, 0,   0} }, /* 20 */
++            { {128, 0,   0, 0}, {1, 0,   0, 0}, {129, 1, 0, 0}, {1, 1, 1,   0} }, /* 21 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {129, 0, 0, 0}, {1, 1, 0,   0} }, /* 22 */
++            { {128, 1,   1, 1}, {0, 0,   1, 1}, {  0, 0, 1, 1}, {0, 0, 0, 129} }, /* 23 */
++            { {128, 0, 129, 1}, {0, 0,   0, 1}, {  0, 0, 0, 1}, {0, 0, 0,   0} }, /* 24 */
++            { {128, 0,   0, 0}, {1, 0,   0, 0}, {129, 0, 0, 0}, {1, 1, 0,   0} }, /* 25 */
++            { {128, 1, 129, 0}, {0, 1,   1, 0}, {  0, 1, 1, 0}, {0, 1, 1,   0} }, /* 26 */
++            { {128, 0, 129, 1}, {0, 1,   1, 0}, {  0, 1, 1, 0}, {1, 1, 0,   0} }, /* 27 */
++            { {128, 0,   0, 1}, {0, 1,   1, 1}, {129, 1, 1, 0}, {1, 0, 0,   0} }, /* 28 */
++            { {128, 0,   0, 0}, {1, 1,   1, 1}, {129, 1, 1, 1}, {0, 0, 0,   0} }, /* 29 */
++            { {128, 1, 129, 1}, {0, 0,   0, 1}, {  1, 0, 0, 0}, {1, 1, 1,   0} }, /* 30 */
++            { {128, 0, 129, 1}, {1, 0,   0, 1}, {  1, 0, 0, 1}, {1, 1, 0,   0} }, /* 31 */
++            { {128, 1,   0, 1}, {0, 1,   0, 1}, {  0, 1, 0, 1}, {0, 1, 0, 129} }, /* 32 */
++            { {128, 0,   0, 0}, {1, 1,   1, 1}, {  0, 0, 0, 0}, {1, 1, 1, 129} }, /* 33 */
++            { {128, 1,   0, 1}, {1, 0, 129, 0}, {  0, 1, 0, 1}, {1, 0, 1,   0} }, /* 34 */
++            { {128, 0,   1, 1}, {0, 0,   1, 1}, {129, 1, 0, 0}, {1, 1, 0,   0} }, /* 35 */
++            { {128, 0, 129, 1}, {1, 1,   0, 0}, {  0, 0, 1, 1}, {1, 1, 0,   0} }, /* 36 */
++            { {128, 1,   0, 1}, {0, 1,   0, 1}, {129, 0, 1, 0}, {1, 0, 1,   0} }, /* 37 */
++            { {128, 1,   1, 0}, {1, 0,   0, 1}, {  0, 1, 1, 0}, {1, 0, 0, 129} }, /* 38 */
++            { {128, 1,   0, 1}, {1, 0,   1, 0}, {  1, 0, 1, 0}, {0, 1, 0, 129} }, /* 39 */
++            { {128, 1, 129, 1}, {0, 0,   1, 1}, {  1, 1, 0, 0}, {1, 1, 1,   0} }, /* 40 */
++            { {128, 0,   0, 1}, {0, 0,   1, 1}, {129, 1, 0, 0}, {1, 0, 0,   0} }, /* 41 */
++            { {128, 0, 129, 1}, {0, 0,   1, 0}, {  0, 1, 0, 0}, {1, 1, 0,   0} }, /* 42 */
++            { {128, 0, 129, 1}, {1, 0,   1, 1}, {  1, 1, 0, 1}, {1, 1, 0,   0} }, /* 43 */
++            { {128, 1, 129, 0}, {1, 0,   0, 1}, {  1, 0, 0, 1}, {0, 1, 1,   0} }, /* 44 */
++            { {128, 0,   1, 1}, {1, 1,   0, 0}, {  1, 1, 0, 0}, {0, 0, 1, 129} }, /* 45 */
++            { {128, 1,   1, 0}, {0, 1,   1, 0}, {  1, 0, 0, 1}, {1, 0, 0, 129} }, /* 46 */
++            { {128, 0,   0, 0}, {0, 1, 129, 0}, {  0, 1, 1, 0}, {0, 0, 0,   0} }, /* 47 */
++            { {128, 1,   0, 0}, {1, 1, 129, 0}, {  0, 1, 0, 0}, {0, 0, 0,   0} }, /* 48 */
++            { {128, 0, 129, 0}, {0, 1,   1, 1}, {  0, 0, 1, 0}, {0, 0, 0,   0} }, /* 49 */
++            { {128, 0,   0, 0}, {0, 0, 129, 0}, {  0, 1, 1, 1}, {0, 0, 1,   0} }, /* 50 */
++            { {128, 0,   0, 0}, {0, 1,   0, 0}, {129, 1, 1, 0}, {0, 1, 0,   0} }, /* 51 */
++            { {128, 1,   1, 0}, {1, 1,   0, 0}, {  1, 0, 0, 1}, {0, 0, 1, 129} }, /* 52 */
++            { {128, 0,   1, 1}, {0, 1,   1, 0}, {  1, 1, 0, 0}, {1, 0, 0, 129} }, /* 53 */
++            { {128, 1, 129, 0}, {0, 0,   1, 1}, {  1, 0, 0, 1}, {1, 1, 0,   0} }, /* 54 */
++            { {128, 0, 129, 1}, {1, 0,   0, 1}, {  1, 1, 0, 0}, {0, 1, 1,   0} }, /* 55 */
++            { {128, 1,   1, 0}, {1, 1,   0, 0}, {  1, 1, 0, 0}, {1, 0, 0, 129} }, /* 56 */
++            { {128, 1,   1, 0}, {0, 0,   1, 1}, {  0, 0, 1, 1}, {1, 0, 0, 129} }, /* 57 */
++            { {128, 1,   1, 1}, {1, 1,   1, 0}, {  1, 0, 0, 0}, {0, 0, 0, 129} }, /* 58 */
++            { {128, 0,   0, 1}, {1, 0,   0, 0}, {  1, 1, 1, 0}, {0, 1, 1, 129} }, /* 59 */
++            { {128, 0,   0, 0}, {1, 1,   1, 1}, {  0, 0, 1, 1}, {0, 0, 1, 129} }, /* 60 */
++            { {128, 0, 129, 1}, {0, 0,   1, 1}, {  1, 1, 1, 1}, {0, 0, 0,   0} }, /* 61 */
++            { {128, 0, 129, 0}, {0, 0,   1, 0}, {  1, 1, 1, 0}, {1, 1, 1,   0} }, /* 62 */
++            { {128, 1,   0, 0}, {0, 1,   0, 0}, {  0, 1, 1, 1}, {0, 1, 1, 129} }  /* 63 */
++        },
++        {   /* Partition table for 3-subset BPTC */
++            { {128, 0, 1, 129}, {0,   0,   1, 1}, {  0,   2,   2, 1}, {  2,   2, 2, 130} }, /*  0 */
++            { {128, 0, 0, 129}, {0,   0,   1, 1}, {130,   2,   1, 1}, {  2,   2, 2,   1} }, /*  1 */
++            { {128, 0, 0,   0}, {2,   0,   0, 1}, {130,   2,   1, 1}, {  2,   2, 1, 129} }, /*  2 */
++            { {128, 2, 2, 130}, {0,   0,   2, 2}, {  0,   0,   1, 1}, {  0,   1, 1, 129} }, /*  3 */
++            { {128, 0, 0,   0}, {0,   0,   0, 0}, {129,   1,   2, 2}, {  1,   1, 2, 130} }, /*  4 */
++            { {128, 0, 1, 129}, {0,   0,   1, 1}, {  0,   0,   2, 2}, {  0,   0, 2, 130} }, /*  5 */
++            { {128, 0, 2, 130}, {0,   0,   2, 2}, {  1,   1,   1, 1}, {  1,   1, 1, 129} }, /*  6 */
++            { {128, 0, 1,   1}, {0,   0,   1, 1}, {130,   2,   1, 1}, {  2,   2, 1, 129} }, /*  7 */
++            { {128, 0, 0,   0}, {0,   0,   0, 0}, {129,   1,   1, 1}, {  2,   2, 2, 130} }, /*  8 */
++            { {128, 0, 0,   0}, {1,   1,   1, 1}, {129,   1,   1, 1}, {  2,   2, 2, 130} }, /*  9 */
++            { {128, 0, 0,   0}, {1,   1, 129, 1}, {  2,   2,   2, 2}, {  2,   2, 2, 130} }, /* 10 */
++            { {128, 0, 1,   2}, {0,   0, 129, 2}, {  0,   0,   1, 2}, {  0,   0, 1, 130} }, /* 11 */
++            { {128, 1, 1,   2}, {0,   1, 129, 2}, {  0,   1,   1, 2}, {  0,   1, 1, 130} }, /* 12 */
++            { {128, 1, 2,   2}, {0, 129,   2, 2}, {  0,   1,   2, 2}, {  0,   1, 2, 130} }, /* 13 */
++            { {128, 0, 1, 129}, {0,   1,   1, 2}, {  1,   1,   2, 2}, {  1,   2, 2, 130} }, /* 14 */
++            { {128, 0, 1, 129}, {2,   0,   0, 1}, {130,   2,   0, 0}, {  2,   2, 2,   0} }, /* 15 */
++            { {128, 0, 0, 129}, {0,   0,   1, 1}, {  0,   1,   1, 2}, {  1,   1, 2, 130} }, /* 16 */
++            { {128, 1, 1, 129}, {0,   0,   1, 1}, {130,   0,   0, 1}, {  2,   2, 0,   0} }, /* 17 */
++            { {128, 0, 0,   0}, {1,   1,   2, 2}, {129,   1,   2, 2}, {  1,   1, 2, 130} }, /* 18 */
++            { {128, 0, 2, 130}, {0,   0,   2, 2}, {  0,   0,   2, 2}, {  1,   1, 1, 129} }, /* 19 */
++            { {128, 1, 1, 129}, {0,   1,   1, 1}, {  0,   2,   2, 2}, {  0,   2, 2, 130} }, /* 20 */
++            { {128, 0, 0, 129}, {0,   0,   0, 1}, {130,   2,   2, 1}, {  2,   2, 2,   1} }, /* 21 */
++            { {128, 0, 0,   0}, {0,   0, 129, 1}, {  0,   1,   2, 2}, {  0,   1, 2, 130} }, /* 22 */
++            { {128, 0, 0,   0}, {1,   1,   0, 0}, {130,   2, 129, 0}, {  2,   2, 1,   0} }, /* 23 */
++            { {128, 1, 2, 130}, {0, 129,   2, 2}, {  0,   0,   1, 1}, {  0,   0, 0,   0} }, /* 24 */
++            { {128, 0, 1,   2}, {0,   0,   1, 2}, {129,   1,   2, 2}, {  2,   2, 2, 130} }, /* 25 */
++            { {128, 1, 1,   0}, {1,   2, 130, 1}, {129,   2,   2, 1}, {  0,   1, 1,   0} }, /* 26 */
++            { {128, 0, 0,   0}, {0,   1, 129, 0}, {  1,   2, 130, 1}, {  1,   2, 2,   1} }, /* 27 */
++            { {128, 0, 2,   2}, {1,   1,   0, 2}, {129,   1,   0, 2}, {  0,   0, 2, 130} }, /* 28 */
++            { {128, 1, 1,   0}, {0, 129,   1, 0}, {  2,   0,   0, 2}, {  2,   2, 2, 130} }, /* 29 */
++            { {128, 0, 1,   1}, {0,   1,   2, 2}, {  0,   1, 130, 2}, {  0,   0, 1, 129} }, /* 30 */
++            { {128, 0, 0,   0}, {2,   0,   0, 0}, {130,   2,   1, 1}, {  2,   2, 2, 129} }, /* 31 */
++            { {128, 0, 0,   0}, {0,   0,   0, 2}, {129,   1,   2, 2}, {  1,   2, 2, 130} }, /* 32 */
++            { {128, 2, 2, 130}, {0,   0,   2, 2}, {  0,   0,   1, 2}, {  0,   0, 1, 129} }, /* 33 */
++            { {128, 0, 1, 129}, {0,   0,   1, 2}, {  0,   0,   2, 2}, {  0,   2, 2, 130} }, /* 34 */
++            { {128, 1, 2,   0}, {0, 129,   2, 0}, {  0,   1, 130, 0}, {  0,   1, 2,   0} }, /* 35 */
++            { {128, 0, 0,   0}, {1,   1, 129, 1}, {  2,   2, 130, 2}, {  0,   0, 0,   0} }, /* 36 */
++            { {128, 1, 2,   0}, {1,   2,   0, 1}, {130,   0, 129, 2}, {  0,   1, 2,   0} }, /* 37 */
++            { {128, 1, 2,   0}, {2,   0,   1, 2}, {129, 130,   0, 1}, {  0,   1, 2,   0} }, /* 38 */
++            { {128, 0, 1,   1}, {2,   2,   0, 0}, {  1,   1, 130, 2}, {  0,   0, 1, 129} }, /* 39 */
++            { {128, 0, 1,   1}, {1,   1, 130, 2}, {  2,   2,   0, 0}, {  0,   0, 1, 129} }, /* 40 */
++            { {128, 1, 0, 129}, {0,   1,   0, 1}, {  2,   2,   2, 2}, {  2,   2, 2, 130} }, /* 41 */
++            { {128, 0, 0,   0}, {0,   0,   0, 0}, {130,   1,   2, 1}, {  2,   1, 2, 129} }, /* 42 */
++            { {128, 0, 2,   2}, {1, 129,   2, 2}, {  0,   0,   2, 2}, {  1,   1, 2, 130} }, /* 43 */
++            { {128, 0, 2, 130}, {0,   0,   1, 1}, {  0,   0,   2, 2}, {  0,   0, 1, 129} }, /* 44 */
++            { {128, 2, 2,   0}, {1,   2, 130, 1}, {  0,   2,   2, 0}, {  1,   2, 2, 129} }, /* 45 */
++            { {128, 1, 0,   1}, {2,   2, 130, 2}, {  2,   2,   2, 2}, {  0,   1, 0, 129} }, /* 46 */
++            { {128, 0, 0,   0}, {2,   1,   2, 1}, {130,   1,   2, 1}, {  2,   1, 2, 129} }, /* 47 */
++            { {128, 1, 0, 129}, {0,   1,   0, 1}, {  0,   1,   0, 1}, {  2,   2, 2, 130} }, /* 48 */
++            { {128, 2, 2, 130}, {0,   1,   1, 1}, {  0,   2,   2, 2}, {  0,   1, 1, 129} }, /* 49 */
++            { {128, 0, 0,   2}, {1, 129,   1, 2}, {  0,   0,   0, 2}, {  1,   1, 1, 130} }, /* 50 */
++            { {128, 0, 0,   0}, {2, 129,   1, 2}, {  2,   1,   1, 2}, {  2,   1, 1, 130} }, /* 51 */
++            { {128, 2, 2,   2}, {0, 129,   1, 1}, {  0,   1,   1, 1}, {  0,   2, 2, 130} }, /* 52 */
++            { {128, 0, 0,   2}, {1,   1,   1, 2}, {129,   1,   1, 2}, {  0,   0, 0, 130} }, /* 53 */
++            { {128, 1, 1,   0}, {0, 129,   1, 0}, {  0,   1,   1, 0}, {  2,   2, 2, 130} }, /* 54 */
++            { {128, 0, 0,   0}, {0,   0,   0, 0}, {  2,   1, 129, 2}, {  2,   1, 1, 130} }, /* 55 */
++            { {128, 1, 1,   0}, {0, 129,   1, 0}, {  2,   2,   2, 2}, {  2,   2, 2, 130} }, /* 56 */
++            { {128, 0, 2,   2}, {0,   0,   1, 1}, {  0,   0, 129, 1}, {  0,   0, 2, 130} }, /* 57 */
++            { {128, 0, 2,   2}, {1,   1,   2, 2}, {129,   1,   2, 2}, {  0,   0, 2, 130} }, /* 58 */
++            { {128, 0, 0,   0}, {0,   0,   0, 0}, {  0,   0,   0, 0}, {  2, 129, 1, 130} }, /* 59 */
++            { {128, 0, 0, 130}, {0,   0,   0, 1}, {  0,   0,   0, 2}, {  0,   0, 0, 129} }, /* 60 */
++            { {128, 2, 2,   2}, {1,   2,   2, 2}, {  0,   2,   2, 2}, {129,   2, 2, 130} }, /* 61 */
++            { {128, 1, 0, 129}, {2,   2,   2, 2}, {  2,   2,   2, 2}, {  2,   2, 2, 130} }, /* 62 */
++            { {128, 1, 1, 129}, {2,   0,   1, 1}, {130,   2,   0, 1}, {  2,   2, 2,   0} }  /* 63 */
++        }
++    };
++
++    static int aWeight2[] = { 0, 21, 43, 64 };
++    static int aWeight3[] = { 0, 9, 18, 27, 37, 46, 55, 64 };
++    static int aWeight4[] = { 0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64 };
++
++    static unsigned char sModeHasPBits = 0b11001011;
++
++    bcdec__bitstream_t bstream;
++    int mode, partition, numPartitions, numEndpoints, i, j, k, rotation, partitionSet;
++    int indexSelectionBit, indexBits, indexBits2, index, index2;
++    int endpoints[6][4];
++    char indices[4][4];
++    int r, g, b, a;
++    int* weights, * weights2;
++    unsigned char* decompressed;
++
++    decompressed = (unsigned char*)decompressedBlock;
++
++    bstream.low = ((unsigned long long*)compressedBlock)[0];
++    bstream.high = ((unsigned long long*)compressedBlock)[1];
++
++    for (mode = 0; mode < 8 && (0 == bcdec__bitstream_read_bit(&bstream)); ++mode);
++
++    /* unexpected mode, clear the block (transparent black) */
++    if (mode >= 8) {
++        for (i = 0; i < 4; ++i) {
++            for (j = 0; j < 4; ++j) {
++                decompressed[j * 4 + 0] = 0;
++                decompressed[j * 4 + 1] = 0;
++                decompressed[j * 4 + 2] = 0;
++                decompressed[j * 4 + 3] = 0;
++            }
++            decompressed += destinationPitch;
++        }
++
++        return;
++    }
++
++    partition = 0;
++    numPartitions = 1;
++    rotation = 0;
++    indexSelectionBit = 0;
++
++    if (mode == 0 || mode == 1 || mode == 2 || mode == 3 || mode == 7) {
++        numPartitions = (mode == 0 || mode == 2) ? 3 : 2;
++        partition = bcdec__bitstream_read_bits(&bstream, (mode == 0) ? 4 : 6);
++    }
++
++    numEndpoints = numPartitions * 2;
++
++    if (mode == 4 || mode == 5) {
++        rotation = bcdec__bitstream_read_bits(&bstream, 2);
++
++        if (mode == 4) {
++            indexSelectionBit = bcdec__bitstream_read_bit(&bstream);
++        }
++    }
++
++    /* Extract endpoints */
++    /* RGB */
++    for (i = 0; i < 3; ++i) {
++        for (j = 0; j < numEndpoints; ++j) {
++            endpoints[j][i] = bcdec__bitstream_read_bits(&bstream, actual_bits_count[0][mode]);
++        }
++    }
++    /* Alpha (if any) */
++    if (actual_bits_count[1][mode] > 0) {
++        for (j = 0; j < numEndpoints; ++j) {
++            endpoints[j][3] = bcdec__bitstream_read_bits(&bstream, actual_bits_count[1][mode]);
++        }
++    }
++
++    /* Fully decode endpoints */
++    /* First handle modes that have P-bits */
++    if (mode == 0 || mode == 1 || mode == 3 || mode == 6 || mode == 7) {
++        for (i = 0; i < numEndpoints; ++i) {
++            /* component-wise left-shift */
++            for (j = 0; j < 4; ++j) {
++                endpoints[i][j] <<= 1;
++            }
++        }
++
++        /* if P-bit is shared */
++        if (mode == 1) {
++            i = bcdec__bitstream_read_bit(&bstream);
++            j = bcdec__bitstream_read_bit(&bstream);
++
++            /* rgb component-wise insert pbits */
++            for (k = 0; k < 3; ++k) {
++                endpoints[0][k] |= i;
++                endpoints[1][k] |= i;
++                endpoints[2][k] |= j;
++                endpoints[3][k] |= j;
++            }
++        } else if (sModeHasPBits & (1 << mode)) {
++            /* unique P-bit per endpoint */
++            for (i = 0; i < numEndpoints; ++i) {
++                j = bcdec__bitstream_read_bit(&bstream);
++                for (k = 0; k < 4; ++k) {
++                    endpoints[i][k] |= j;
++                }
++            }
++        }
++    }
++
++    for (i = 0; i < numEndpoints; ++i) {
++        /* get color components precision including pbit */
++        j = actual_bits_count[0][mode] + ((sModeHasPBits >> mode) & 1);
++
++        for (k = 0; k < 3; ++k) {
++            /* left shift endpoint components so that their MSB lies in bit 7 */
++            endpoints[i][k] = endpoints[i][k] << (8 - j);
++            /* Replicate each component's MSB into the LSBs revealed by the left-shift operation above */
++            endpoints[i][k] = endpoints[i][k] | (endpoints[i][k] >> j);
++        }
++
++        /* get alpha component precision including pbit */
++        j = actual_bits_count[1][mode] + ((sModeHasPBits >> mode) & 1);
++
++        /* left shift endpoint components so that their MSB lies in bit 7 */
++        endpoints[i][3] = endpoints[i][3] << (8 - j);
++        /* Replicate each component's MSB into the LSBs revealed by the left-shift operation above */
++        endpoints[i][3] = endpoints[i][3] | (endpoints[i][3] >> j);
++    }
++
++    /* If this mode does not explicitly define the alpha component */
++    /* set alpha equal to 1.0 */
++    if (!actual_bits_count[1][mode]) {
++        for (j = 0; j < numEndpoints; ++j) {
++            endpoints[j][3] = 0xFF;
++        }
++    }
++
++    /* Determine weights tables */
++    indexBits = (mode == 0 || mode == 1) ? 3 : ((mode == 6) ? 4 : 2);
++    indexBits2 = (mode == 4) ? 3 : ((mode == 5) ? 2 : 0);
++    weights = (indexBits == 2) ? aWeight2 : ((indexBits == 3) ? aWeight3 : aWeight4);
++    weights2 = (indexBits2 == 2) ? aWeight2 : aWeight3;
++
++    /* Quite inconvenient that indices aren't interleaved so we have to make 2 passes here */
++    /* Pass #1: collecting color indices */
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            partitionSet = (numPartitions == 1) ? ((i | j) ? 0 : 128) : partition_sets[numPartitions - 2][partition][i][j];
++
++            indexBits = (mode == 0 || mode == 1) ? 3 : ((mode == 6) ? 4 : 2);
++            /* fix-up index is specified with one less bit */
++            /* The fix-up index for subset 0 is always index 0 */
++            if (partitionSet & 0x80) {
++                indexBits--;
++            }
++
++            indices[i][j] = bcdec__bitstream_read_bits(&bstream, indexBits);
++        }
++    }
++
++    /* Pass #2: reading alpha indices (if any) and interpolating & rotating */
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            partitionSet = (numPartitions == 1) ? ((i|j) ? 0 : 128) : partition_sets[numPartitions - 2][partition][i][j];
++            partitionSet &= 0x03;
++
++            index = indices[i][j];
++
++            if (!indexBits2) {
++                r = bcdec__interpolate(endpoints[partitionSet * 2][0], endpoints[partitionSet * 2 + 1][0], weights, index);
++                g = bcdec__interpolate(endpoints[partitionSet * 2][1], endpoints[partitionSet * 2 + 1][1], weights, index);
++                b = bcdec__interpolate(endpoints[partitionSet * 2][2], endpoints[partitionSet * 2 + 1][2], weights, index);
++                a = bcdec__interpolate(endpoints[partitionSet * 2][3], endpoints[partitionSet * 2 + 1][3], weights, index);
++            } else {
++                index2 = bcdec__bitstream_read_bits(&bstream, (i|j) ? indexBits2 : (indexBits2 - 1));
++                /* The index value for interpolating color comes from the secondary index bits for the texel
++                   if the mode has an index selection bit and its value is one, and from the primary index bits otherwise.
++                   The alpha index comes from the secondary index bits if the block has a secondary index and
++                   the block either doesn’t have an index selection bit or that bit is zero, and from the primary index bits otherwise. */
++                if (!indexSelectionBit) {
++                    r = bcdec__interpolate(endpoints[partitionSet * 2][0], endpoints[partitionSet * 2 + 1][0],  weights,  index);
++                    g = bcdec__interpolate(endpoints[partitionSet * 2][1], endpoints[partitionSet * 2 + 1][1],  weights,  index);
++                    b = bcdec__interpolate(endpoints[partitionSet * 2][2], endpoints[partitionSet * 2 + 1][2],  weights,  index);
++                    a = bcdec__interpolate(endpoints[partitionSet * 2][3], endpoints[partitionSet * 2 + 1][3], weights2, index2);
++                } else {
++                    r = bcdec__interpolate(endpoints[partitionSet * 2][0], endpoints[partitionSet * 2 + 1][0], weights2, index2);
++                    g = bcdec__interpolate(endpoints[partitionSet * 2][1], endpoints[partitionSet * 2 + 1][1], weights2, index2);
++                    b = bcdec__interpolate(endpoints[partitionSet * 2][2], endpoints[partitionSet * 2 + 1][2], weights2, index2);
++                    a = bcdec__interpolate(endpoints[partitionSet * 2][3], endpoints[partitionSet * 2 + 1][3],  weights,  index);
++                }
++            }
++
++            switch (rotation) {
++                case 1: {   /* 01 – Block format is Scalar(R) Vector(AGB) - swap A and R */
++                    bcdec__swap_values(&a, &r);
++                } break;
++                case 2: {   /* 10 – Block format is Scalar(G) Vector(RAB) - swap A and G */
++                    bcdec__swap_values(&a, &g);
++                } break;
++                case 3: {   /* 11 - Block format is Scalar(B) Vector(RGA) - swap A and B */
++                    bcdec__swap_values(&a, &b);
++                } break;
++            }
++
++            decompressed[j * 4 + 0] = r;
++            decompressed[j * 4 + 1] = g;
++            decompressed[j * 4 + 2] = b;
++            decompressed[j * 4 + 3] = a;
++        }
++
++        decompressed += destinationPitch;
++    }
++}
++
++#endif /* BCDEC_IMPLEMENTATION */
++
++/* LICENSE:
++
++This software is available under 2 licenses -- choose whichever you prefer.
++
++------------------------------------------------------------------------------
++ALTERNATIVE A - MIT License
++
++Copyright (c) 2022 Sergii Kudlai
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
++of the Software, and to permit persons to whom the Software is furnished to do
++so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++
++------------------------------------------------------------------------------
++ALTERNATIVE B - The Unlicense
++
++This is free and unencumbered software released into the public domain.
++
++Anyone is free to copy, modify, publish, use, compile, sell, or
++distribute this software, either in source code form or as a compiled
++binary, for any purpose, commercial or non-commercial, and by any
++means.
++
++In jurisdictions that recognize copyright laws, the author or authors
++of this software dedicate any and all copyright interest in the
++software to the public domain. We make this dedication for the benefit
++of the public at large and to the detriment of our heirs and
++successors. We intend this dedication to be an overt act of
++relinquishment in perpetuity of all present and future rights to this
++software under copyright law.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
++OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
++ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
++OTHER DEALINGS IN THE SOFTWARE.
++
++For more information, please refer to <https://unlicense.org>
++
++*/
+diff --git a/tests/meson.build b/tests/meson.build
+index 1e19e25..67c39e8 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -1 +1,3 @@
+-subdir('dx11')
+\ No newline at end of file
++if dxmt_crossbuild
++subdir('dx11')
++endif
+diff --git a/tests/native/README.md b/tests/native/README.md
+index c10edb4..aea9419 100644
+--- a/tests/native/README.md
++++ b/tests/native/README.md
+@@ -12,7 +12,14 @@ buffer/texture round-trips (DEFAULT/DYNAMIC/IMMUTABLE/STAGING, mips, partial
+ copies), draw (basic / deferred-context / cbuffer / textured / instanced),
+ depth test, additive blending, 4x MSAA resolve, compute (structured buffer +
+ raw-view atomics), EVENT + OCCLUSION queries, ID3D11Fence with dxmt_event_*,
+-and sRGB render targets.
++sRGB render targets, and BC1 through every upload path (IMMUTABLE initial
++data, UpdateSubresource, staging copy -- including one written after being
++recorded on a deferred context -- DYNAMIC initial data / Map(DISCARD) on the
++immediate and deferred contexts, the R32G32_UINT reinterpret-alias upload,
++staging-to-staging copies, and the FORMAT_SUPPORT2 mask).  All BC tests run
++against hardware BC or CPU emulation, whichever the device has;
++`DXMT_FORCE_BC_EMULATION=1` forces the emulated path on capable devices and
++must produce CRC-identical images.
+ 
+ Shaders are compiled offline with fxc (SM 5.0) and embedded as DXBC
+ (`shaders_dxbc.h`, regenerate with `xxd -n dxbc_<name> -i <name>.cso`); there
+diff --git a/tests/native/d3d11_test.cpp b/tests/native/d3d11_test.cpp
+index 5313f54..c4afdca 100644
+--- a/tests/native/d3d11_test.cpp
++++ b/tests/native/d3d11_test.cpp
+@@ -22,6 +22,8 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#include <fcntl.h>
++#include <sys/file.h>
+ #include <string>
+ #include <unistd.h>
+ #include <vector>
+@@ -963,6 +965,284 @@ test_srgb(Ctx &c) {
+   emit("[CRC] %s.rt = 0x%08x", T, crc32_of(img.data(), img.size()));
+ }
+ 
++/* BC1 sampling.  8x8 IMMUTABLE BC1 texture = 2x2 blocks, each a solid color;
++ * point-sample it over a fullscreen quad and expect one color per quadrant.
++ *
++ * On devices where Metal has no BC support (iOS < 16.4, A-series GPUs) the
++ * formats must not reach Metal at all: CheckFormatSupport reports 0 and
++ * creation fails cleanly.  Handing MTLPixelFormatBC1_RGBA (130) to such a
++ * device is the `pixelFormat (130) is not a valid MTLPixelFormat' validation
++ * abort. */
++static void
++test_bc1_texture(Ctx &c) {
++  const char *T = "bc1_texture";
++  UINT support = 0;
++  HRESULT hr = c.device->CheckFormatSupport(DXGI_FORMAT_BC1_UNORM, &support);
++  bool supported = SUCCEEDED(hr) && (support & D3D11_FORMAT_SUPPORT_TEXTURE2D);
++  emit("[INFO] bc1: support=0x%08x -> %s", support, supported ? "supported" : "unsupported");
++
++  /* A solid BC1 block: color0 == color1 (RGB565), all indices 0. */
++  auto solid_block = [](uint8_t *out, uint16_t c565) {
++    out[0] = (uint8_t)(c565 & 0xff);
++    out[1] = (uint8_t)(c565 >> 8);
++    out[2] = out[0];
++    out[3] = out[1];
++    out[4] = out[5] = out[6] = out[7] = 0;
++  };
++  /* Block row 0: red, green; block row 1: blue, yellow. */
++  uint8_t blocks[4][8];
++  solid_block(blocks[0], 0xF800);
++  solid_block(blocks[1], 0x07E0);
++  solid_block(blocks[2], 0x001F);
++  solid_block(blocks[3], 0xFFE0);
++
++  D3D11_TEXTURE2D_DESC td = {};
++  td.Width = 8;
++  td.Height = 8;
++  td.MipLevels = 1;
++  td.ArraySize = 1;
++  td.Format = DXGI_FORMAT_BC1_UNORM;
++  td.SampleDesc = {1, 0};
++  td.Usage = D3D11_USAGE_IMMUTABLE;
++  td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++  D3D11_SUBRESOURCE_DATA init = {blocks, 16 /* 2 blocks per row * 8 bytes */, 0};
++  Com<ID3D11Texture2D> tex;
++  hr = c.device->CreateTexture2D(&td, &init, &tex);
++  if (!supported) {
++    /* Must fail cleanly -- reaching Metal with a BC pixel format aborts. */
++    CHECK(T, FAILED(hr) && !tex);
++    return;
++  }
++  CHECK(T, SUCCEEDED(hr), return);
++  CHECK_HR(T, c.device->CreateShaderResourceView(tex, nullptr, &g_srv));
++  D3D11_SAMPLER_DESC sd = {};
++  sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
++  sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
++  CHECK_HR(T, c.device->CreateSamplerState(&sd, &g_sampler));
++
++  const UINT W = 64, H = 64;
++  auto img = draw_and_read(
++      c, W, H, kQuadFull, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_tex, sizeof(dxbc_ps_tex),
++      DXGI_FORMAT_R8G8B8A8_UNORM, extra_bind_tex
++  );
++  CHECK(T, img.size() == W * H * 4, return);
++  CHECK(T, px_eq(img, W, 16, 16, 255, 0, 0, 255, 1), log_px(img, W, 16, 16, "tl"));
++  CHECK(T, px_eq(img, W, 48, 16, 0, 255, 0, 255, 1), log_px(img, W, 48, 16, "tr"));
++  CHECK(T, px_eq(img, W, 16, 48, 0, 0, 255, 255, 1), log_px(img, W, 16, 48, "bl"));
++  CHECK(T, px_eq(img, W, 48, 48, 255, 255, 0, 255, 1), log_px(img, W, 48, 48, "br"));
++  emit("[CRC] %s.rt = 0x%08x", T, crc32_of(img.data(), img.size()));
++
++  /* Same content through the other upload paths; each draw must match the
++   * IMMUTABLE image bit-for-bit. */
++  auto ref = img;
++
++  /* UpdateSubresource on a DEFAULT texture */
++  {
++    const char *T2 = "bc1_update";
++    td.Usage = D3D11_USAGE_DEFAULT;
++    Com<ID3D11Texture2D> tex2;
++    CHECK_HR(T2, c.device->CreateTexture2D(&td, nullptr, &tex2));
++    c.ctx->UpdateSubresource(tex2, 0, nullptr, blocks, 16, 0);
++    g_srv.p->Release();
++    g_srv.p = nullptr;
++    CHECK_HR(T2, c.device->CreateShaderResourceView(tex2, nullptr, &g_srv));
++    auto img2 = draw_and_read(
++        c, W, H, kQuadFull, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_tex, sizeof(dxbc_ps_tex),
++        DXGI_FORMAT_R8G8B8A8_UNORM, extra_bind_tex
++    );
++    CHECK(T2, img2 == ref);
++  }
++
++  /* Rebind a texture as PS resource 0 and draw the reference quad. */
++  auto draw_tex = [&](ID3D11Texture2D *t) -> std::vector<uint8_t> {
++    if (g_srv.p) {
++      g_srv.p->Release();
++      g_srv.p = nullptr;
++    }
++    if (FAILED(c.device->CreateShaderResourceView(t, nullptr, &g_srv)))
++      return {};
++    return draw_and_read(
++        c, W, H, kQuadFull, 6, dxbc_vs_pass, sizeof(dxbc_vs_pass), dxbc_ps_tex, sizeof(dxbc_ps_tex),
++        DXGI_FORMAT_R8G8B8A8_UNORM, extra_bind_tex
++    );
++  };
++
++  /* STAGING texture written through Map, copied into a DEFAULT texture */
++  {
++    const char *T2 = "bc1_staging_copy";
++    D3D11_TEXTURE2D_DESC sd2 = td;
++    sd2.Usage = D3D11_USAGE_STAGING;
++    sd2.BindFlags = 0;
++    sd2.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++    Com<ID3D11Texture2D> stage;
++    CHECK_HR(T2, c.device->CreateTexture2D(&sd2, nullptr, &stage));
++    D3D11_MAPPED_SUBRESOURCE map = {};
++    CHECK_HR(T2, c.ctx->Map(stage, 0, D3D11_MAP_WRITE, 0, &map));
++    /* two block rows of 2 blocks (8 bytes each) */
++    for (unsigned row = 0; row < 2; row++)
++      memcpy((char *)map.pData + row * map.RowPitch, blocks[row * 2], 16);
++    c.ctx->Unmap(stage, 0);
++    td.Usage = D3D11_USAGE_DEFAULT;
++    Com<ID3D11Texture2D> tex3;
++    CHECK_HR(T2, c.device->CreateTexture2D(&td, nullptr, &tex3));
++    c.ctx->CopyResource(tex3, stage);
++    CHECK(T2, draw_tex(tex3) == ref);
++  }
++
++  /* DYNAMIC texture created with initial data: the creation path uploads
++   * through replaceRegion, which must decompress under BC emulation. */
++  {
++    const char *T2 = "bc1_dynamic_init";
++    D3D11_TEXTURE2D_DESC dd = td;
++    dd.Usage = D3D11_USAGE_DYNAMIC;
++    dd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++    dd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++    Com<ID3D11Texture2D> dtex;
++    CHECK_HR(T2, c.device->CreateTexture2D(&dd, &init, &dtex));
++    CHECK(T2, draw_tex(dtex) == ref);
++  }
++
++  /* DYNAMIC texture filled through Map(WRITE_DISCARD)/Unmap. */
++  {
++    const char *T2 = "bc1_dynamic_map";
++    D3D11_TEXTURE2D_DESC dd = td;
++    dd.Usage = D3D11_USAGE_DYNAMIC;
++    dd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++    dd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++    Com<ID3D11Texture2D> dtex;
++    CHECK_HR(T2, c.device->CreateTexture2D(&dd, nullptr, &dtex));
++    D3D11_MAPPED_SUBRESOURCE map = {};
++    CHECK_HR(T2, c.ctx->Map(dtex, 0, D3D11_MAP_WRITE_DISCARD, 0, &map));
++    for (unsigned row = 0; row < 2; row++)
++      memcpy((char *)map.pData + row * map.RowPitch, blocks[row * 2], 16);
++    c.ctx->Unmap(dtex, 0);
++    CHECK(T2, draw_tex(dtex) == ref);
++  }
++
++  /* DYNAMIC texture written on a DEFERRED context: the Unmap must read the
++   * allocation the deferred Map handed out, not the immediate name. */
++  {
++    const char *T2 = "bc1_dynamic_deferred";
++    D3D11_TEXTURE2D_DESC dd = td;
++    dd.Usage = D3D11_USAGE_DYNAMIC;
++    dd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
++    dd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++    Com<ID3D11Texture2D> dtex;
++    CHECK_HR(T2, c.device->CreateTexture2D(&dd, nullptr, &dtex));
++    Com<ID3D11DeviceContext> def;
++    CHECK_HR(T2, c.device->CreateDeferredContext(0, &def));
++    D3D11_MAPPED_SUBRESOURCE map = {};
++    CHECK_HR(T2, def->Map(dtex, 0, D3D11_MAP_WRITE_DISCARD, 0, &map));
++    for (unsigned row = 0; row < 2; row++)
++      memcpy((char *)map.pData + row * map.RowPitch, blocks[row * 2], 16);
++    def->Unmap(dtex, 0);
++    Com<ID3D11CommandList> cl;
++    CHECK_HR(T2, def->FinishCommandList(FALSE, &cl));
++    c.ctx->ExecuteCommandList(cl, FALSE);
++    CHECK(T2, draw_tex(dtex) == ref);
++  }
++
++  /* A staging->default copy recorded on a DEFERRED context samples the
++   * staging contents at ExecuteCommandList time, not at record time. */
++  {
++    const char *T2 = "bc1_staging_late_write";
++    D3D11_TEXTURE2D_DESC sd2 = td;
++    sd2.Usage = D3D11_USAGE_STAGING;
++    sd2.BindFlags = 0;
++    sd2.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++    Com<ID3D11Texture2D> stage;
++    CHECK_HR(T2, c.device->CreateTexture2D(&sd2, nullptr, &stage));
++    td.Usage = D3D11_USAGE_DEFAULT;
++    Com<ID3D11Texture2D> dst;
++    CHECK_HR(T2, c.device->CreateTexture2D(&td, nullptr, &dst));
++    Com<ID3D11DeviceContext> def;
++    CHECK_HR(T2, c.device->CreateDeferredContext(0, &def));
++    def->CopyResource(dst, stage); /* recorded while `stage` is still empty */
++    D3D11_MAPPED_SUBRESOURCE map = {};
++    CHECK_HR(T2, c.ctx->Map(stage, 0, D3D11_MAP_WRITE, 0, &map));
++    for (unsigned row = 0; row < 2; row++)
++      memcpy((char *)map.pData + row * map.RowPitch, blocks[row * 2], 16);
++    c.ctx->Unmap(stage, 0);
++    Com<ID3D11CommandList> cl;
++    CHECK_HR(T2, def->FinishCommandList(FALSE, &cl));
++    c.ctx->ExecuteCommandList(cl, FALSE);
++    CHECK(T2, draw_tex(dst) == ref);
++  }
++
++  /* Reinterpreting upload: BC1 blocks staged as R32G32_UINT texels (one
++   * texel per block) copied into a BC1 texture -- the texture-streaming
++   * alias trick MSDN permits for CopySubresourceRegion. */
++  {
++    const char *T2 = "bc1_uint_alias_upload";
++    D3D11_TEXTURE2D_DESC ud = {};
++    ud.Width = 2;
++    ud.Height = 2;
++    ud.MipLevels = 1;
++    ud.ArraySize = 1;
++    ud.Format = DXGI_FORMAT_R32G32_UINT;
++    ud.SampleDesc = {1, 0};
++    ud.Usage = D3D11_USAGE_STAGING;
++    ud.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++    Com<ID3D11Texture2D> alias;
++    CHECK_HR(T2, c.device->CreateTexture2D(&ud, nullptr, &alias));
++    D3D11_MAPPED_SUBRESOURCE map = {};
++    CHECK_HR(T2, c.ctx->Map(alias, 0, D3D11_MAP_WRITE, 0, &map));
++    for (unsigned row = 0; row < 2; row++)
++      memcpy((char *)map.pData + row * map.RowPitch, blocks[row * 2], 16);
++    c.ctx->Unmap(alias, 0);
++    td.Usage = D3D11_USAGE_DEFAULT;
++    Com<ID3D11Texture2D> dst;
++    CHECK_HR(T2, c.device->CreateTexture2D(&td, nullptr, &dst));
++    c.ctx->CopySubresourceRegion(dst, 0, 0, 0, 0, alias, 0, nullptr);
++    CHECK(T2, draw_tex(dst) == ref);
++  }
++
++  /* STAGING -> STAGING copy keeps the block layout on both sides. */
++  {
++    const char *T2 = "bc1_staging_to_staging";
++    D3D11_TEXTURE2D_DESC sd2 = td;
++    sd2.Usage = D3D11_USAGE_STAGING;
++    sd2.BindFlags = 0;
++    sd2.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
++    Com<ID3D11Texture2D> src;
++    CHECK_HR(T2, c.device->CreateTexture2D(&sd2, nullptr, &src));
++    D3D11_MAPPED_SUBRESOURCE map = {};
++    CHECK_HR(T2, c.ctx->Map(src, 0, D3D11_MAP_WRITE, 0, &map));
++    for (unsigned row = 0; row < 2; row++)
++      memcpy((char *)map.pData + row * map.RowPitch, blocks[row * 2], 16);
++    c.ctx->Unmap(src, 0);
++    sd2.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
++    Com<ID3D11Texture2D> dst;
++    CHECK_HR(T2, c.device->CreateTexture2D(&sd2, nullptr, &dst));
++    c.ctx->CopyResource(dst, src);
++    CHECK_HR(T2, c.ctx->Map(dst, 0, D3D11_MAP_READ, 0, &map));
++    bool same = true;
++    for (unsigned row = 0; row < 2 && same; row++)
++      same = memcmp((char *)map.pData + row * map.RowPitch, blocks[row * 2], 16) == 0;
++    c.ctx->Unmap(dst, 0);
++    CHECK(T2, same);
++  }
++
++  /* FORMAT_SUPPORT2 must not advertise typed-UAV/atomic ops for BC formats
++   * (under emulation the stand-in's capabilities must not leak through). */
++  {
++    const char *T2 = "bc_format_support2";
++    D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fs2 = {DXGI_FORMAT_BC7_UNORM, 0};
++    HRESULT hr2 = c.device->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &fs2, sizeof(fs2));
++    emit("[INFO] bc7 format_support2 = 0x%08x (hr=0x%08x)", fs2.OutFormatSupport2, (unsigned)hr2);
++    const UINT uav_bits = D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE |
++                          D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_ADD | D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS |
++                          D3D11_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE;
++    CHECK(T2, SUCCEEDED(hr2) && (fs2.OutFormatSupport2 & uav_bits) == 0);
++  }
++
++  g_srv.p->Release();
++  g_srv.p = nullptr;
++  g_sampler.p->Release();
++  g_sampler.p = nullptr;
++}
++
++
+ int
+ main(int argc, char **argv) {
+   g_out = stdout;
+@@ -1017,6 +1297,7 @@ main(int argc, char **argv) {
+   test_query_event(c);
+   test_fence_event(c);
+   test_srgb(c);
++  test_bc1_texture(c);
+ 
+   emit("[SUMMARY] passed=%d failed=%d", g_passes, g_fails);
+   if (g_out != stdout)

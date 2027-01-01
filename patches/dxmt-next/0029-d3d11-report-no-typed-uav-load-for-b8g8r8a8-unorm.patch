@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Fri, 4 Dec 2026 12:05:52 -0800
+Subject: [PATCH] d3d11: report no typed UAV load for B8G8R8A8_UNORM
+
+FORMAT_SUPPORT2_UAV_TYPED_LOAD was reported for every format Metal can
+read as a texture buffer, BGRA8Unorm among them, so B8G8R8A8_UNORM (and
+B8G8R8X8_UNORM, which shares the pixel format) claimed typed UAV loads.
+A typed UAV load reads a UAV the shader may also write, and BGRA8Unorm is
+the one format here Metal reads as a texture buffer but cannot write as
+one; Metal's feature set tables list no read_write access to BGRA8Unorm
+textures either, and D3D lists no typed UAV load of B8G8R8A8_UNORM, even
+as an optional format.
+
+The typed load now takes a format Metal both reads and writes as a
+texture buffer, which leaves every other format's answer as it was.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit dd6af89216e384429aeac31d70718334f1b09c72)
+---
+ src/d3d11/d3d11_device.cpp  | 7 ++++++-
+ tests/native/d3d11_test.cpp | 8 +++++++-
+ 2 files changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 075ddc7..bc9f802 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -645,7 +645,12 @@ public:
+ 
+       auto Capability = GetMTLPixelFormatCapability(metal_format.PixelFormat);
+ 
+-      if (any_bit_set(Capability & FormatCapability::TextureBufferRead)) {
++      /* A typed UAV load reads a UAV the shader may also write: a format
++       * Metal only reads as a texture buffer (BGRA8Unorm) has none.  Metal
++       * documents no read_write access to BGRA8Unorm textures either, and
++       * D3D lists no typed UAV load of B8G8R8A8_UNORM. */
++      if (any_bit_set(Capability & FormatCapability::TextureBufferRead) &&
++          any_bit_set(Capability & FormatCapability::TextureBufferWrite)) {
+         info->OutFormatSupport2 |= D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
+       }
+ 
+diff --git a/tests/native/d3d11_test.cpp b/tests/native/d3d11_test.cpp
+index 7b17d14..f56a6a0 100644
+--- a/tests/native/d3d11_test.cpp
++++ b/tests/native/d3d11_test.cpp
+@@ -280,7 +280,8 @@ test_format_support(Ctx &c) {
+  * has UAV_TYPED_STORE (one bit for textures and buffers alike); its X8
+  * and sRGB variants allow none.  Metal's texture buffers only read BGRA8,
+  * so a typed buffer UAV of it is refused, where one of R8G8B8A8_UNORM is
+- * made. */
++ * made.  No typed UAV load of BGRA8 either: Metal documents no read_write
++ * BGRA8Unorm texture. */
+ static void
+ test_format_support2(Ctx &c) {
+   const char *T = "format_support2";
+@@ -295,6 +296,11 @@ test_format_support2(Ctx &c) {
+   CHECK(T, (a.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0);
+   CHECK(T, (x.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0);
+   CHECK(T, (s.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0);
++  CHECK(T, ((a.OutFormatSupport2 | x.OutFormatSupport2 | s.OutFormatSupport2) &
++            D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD) == 0);
++  D3D11_FEATURE_DATA_FORMAT_SUPPORT2 r = {DXGI_FORMAT_R8G8B8A8_UNORM, 0};
++  CHECK_HR(T, c.device->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &r, sizeof(r)));
++  CHECK(T, (r.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0);
+ 
+   D3D11_BUFFER_DESC bd = {};
+   bd.ByteWidth = 256;

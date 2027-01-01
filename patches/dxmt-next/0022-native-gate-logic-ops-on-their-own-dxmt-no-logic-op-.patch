@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: osy <osy@turing.llc>
+Date: Mon, 19 Oct 2026 19:14:38 -0700
+Subject: [PATCH] native: gate logic ops on their own DXMT_NO_LOGIC_OP, keep
+ them everywhere
+
+After the private symbols moved to DXMT_NO_PRIVATE_SYMBOLS, every
+remaining DXMT_NO_PRIVATE_API site was a logic-op site: the private
+setLogicOperation* selectors, the OutputMergerLogicOp option, the
+per-format LOGIC_OP cap and the blend-state branch.  Name the switch for
+what it controls; the shader-cache stub now depends on
+DXMT_NO_PRIVATE_SYMBOLS alone.
+
+The build no longer defines it on any platform.  Only the imported
+private symbols had to go; the selectors are not imports, and Metal
+implements them on iOS as well (MTLRenderPipelineDescriptorInternal and
+MTLMeshRenderPipelineDescriptor in the iOS 26.7 Metal binary).  Building
+iOS and the other non-macOS platforms without them only cost
+OutputMergerLogicOp while D3D11 still reported feature level 11_1, which
+requires it.  DXMT_NO_LOGIC_OP remains as an opt-out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 0d765e7aff9eefdf63e496681504ccc2edf018ba)
+---
+ meson.build                         | 3 ---
+ src/d3d11/d3d11_device.cpp          | 2 +-
+ src/d3d11/d3d11_inspection.cpp      | 2 +-
+ src/d3d11/d3d11_state_object.cpp    | 2 +-
+ src/winemetal/unix/cache.c          | 2 +-
+ src/winemetal/unix/winemetal_unix.c | 6 +++---
+ 6 files changed, 7 insertions(+), 10 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 00f4784..594a7fd 100644
+--- a/meson.build
++++ b/meson.build
+@@ -233,9 +233,6 @@ else
+   add_project_arguments('-DDXMT_NATIVE=1', language : ['c', 'cpp'])
+   # App Store validation rejects any image that imports a private symbol
+   add_project_arguments('-DDXMT_NO_PRIVATE_SYMBOLS=1', language : ['c', 'cpp'])
+-  if apple_subsystem != 'macos'
+-    add_project_arguments('-DDXMT_NO_PRIVATE_API=1', language : ['c', 'cpp'])
+-  endif
+ endif
+ 
+ native_compiler_arch = cpu_family == 'aarch64' ? 'arm64' : 'x86_64'
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index 970af18..cb786bc 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -669,7 +669,7 @@ public:
+             D3D11_FORMAT_SUPPORT2_SHAREABLE;
+       }
+ 
+-#ifndef DXMT_NO_PRIVATE_API
++#ifndef DXMT_NO_LOGIC_OP
+       if (any_bit_set(Capability & FormatCapability::Blend)) {
+         /* UNCHECKED */
+         info->OutFormatSupport2 |= D3D11_FORMAT_SUPPORT2_OUTPUT_MERGER_LOGIC_OP;
+diff --git a/src/d3d11/d3d11_inspection.cpp b/src/d3d11/d3d11_inspection.cpp
+index e7d8dd1..1151817 100644
+--- a/src/d3d11/d3d11_inspection.cpp
++++ b/src/d3d11/d3d11_inspection.cpp
+@@ -53,7 +53,7 @@ MTLD3D11Inspection::MTLD3D11Inspection(WMT::Device pDevice)
+   m_d3d11Options.ExtendedResourceSharing = TRUE;
+   m_d3d11Options.SAD4ShaderInstructions = TRUE;
+   m_d3d11Options.FlagsForUpdateAndCopySeenByDriver = TRUE;
+-#ifdef DXMT_NO_PRIVATE_API
++#ifdef DXMT_NO_LOGIC_OP
+   m_d3d11Options.OutputMergerLogicOp = FALSE;
+ #else
+   m_d3d11Options.OutputMergerLogicOp = TRUE;
+diff --git a/src/d3d11/d3d11_state_object.cpp b/src/d3d11/d3d11_state_object.cpp
+index c0801b4..7e7c27d 100644
+--- a/src/d3d11/d3d11_state_object.cpp
++++ b/src/d3d11/d3d11_state_object.cpp
+@@ -344,7 +344,7 @@ public:
+     (b) when logic blending all RenderTargets bound must have a UINT format (undefined rendering otherwise).
+     */
+     if (!desc_.IndependentBlendEnable && desc_.RenderTarget[0].LogicOpEnable) {
+-#ifdef DXMT_NO_PRIVATE_API
++#ifdef DXMT_NO_LOGIC_OP
+       // Unreachable in practice: OutputMergerLogicOp is reported unsupported,
+       // so the runtime rejects such blend states before they get here.
+       ERR("OutputMerger LogicOp is not supported");
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+index 85aa539..2f0c8dc 100644
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -228,7 +228,7 @@ _CacheWriter_set(void *obj) {
+   return 0;
+ }
+ 
+-#if !defined(DXMT_NO_PRIVATE_API) && !defined(DXMT_NO_PRIVATE_SYMBOLS)
++#ifndef DXMT_NO_PRIVATE_SYMBOLS
+ 
+ extern void MTLSetShaderCachePath(NSString* path);
+ extern NSString* MTLGetShaderCachePath();
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 25df24b..d55b0ef 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -564,7 +564,7 @@ _MTLCommandEncoder_endEncoding(void *obj) {
+   return STATUS_SUCCESS;
+ }
+ 
+-#ifndef DXMT_NO_PRIVATE_API
++#ifndef DXMT_NO_LOGIC_OP
+ 
+ typedef NS_ENUM(NSUInteger, MTLLogicOperation) {
+   MTLLogicOperationClear,
+@@ -630,7 +630,7 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+       descriptor.vertexBuffers[i].mutability = MTLMutabilityImmutable;
+   }
+ 
+-#ifndef DXMT_NO_PRIVATE_API
++#ifndef DXMT_NO_LOGIC_OP
+   [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
+   [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
+ #endif
+@@ -697,7 +697,7 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+       descriptor.objectBuffers[i].mutability = MTLMutabilityImmutable;
+   }
+ 
+-#ifndef DXMT_NO_PRIVATE_API
++#ifndef DXMT_NO_LOGIC_OP
+   [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
+   [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
+ #endif
