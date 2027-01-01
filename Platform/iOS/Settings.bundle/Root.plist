@@ -267,7 +267,7 @@
 			<key>Type</key>
 			<string>PSToggleSwitchSpecifier</string>
 			<key>Title</key>
-			<string>Tessellation (Experimental, May Crash the iPad)</string>
+			<string>Tessellation (Native Metal, Experimental)</string>
 			<key>Key</key>
 			<string>DXMTTessellation</string>
 			<key>DefaultValue</key>

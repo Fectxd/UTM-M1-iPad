@@ -206,7 +206,7 @@
 /* UTM fork: Vulkan without the private 4K IPA granule (16K + blob alignment) */
 "Vulkan 4K Memory Mapping" = "Vulkan 使用 4K 内存映射（上游行为，可能导致整机重启）";
 "Skip Redundant Render Target Reloads (Experimental)" = "跳过多余的渲染目标读回（实验）";
-"Tessellation (Experimental, May Crash the iPad)" = "曲面细分（实验，可能导致 iPad 崩溃）";
+"Tessellation (Native Metal, Experimental)" = "曲面细分（原生 Metal，实验）";
 "Tessellation Probe (Runs Once, May Reboot the iPad)" = "曲面细分探针（只运行一次，可能让 iPad 重启）";
 "1: Native Tessellation" = "1：原生细分";
 "2: Old DXMT Style (Mesh Writes, Native Draws)" = "2：旧版 DXMT 方式（mesh 写数据，原生细分绘制）";

@@ -50,7 +50,7 @@ for utmapp/dxmt to rebase.  The combination was tested on the iPad as
 | `0100-winemetal-ios-fixes-for-call-sites-upstream-added-af` | ours | call sites upstream added after the port's base: `out_handle()` in newLibraryWithSource, iOS 17 guards (mesh descriptor `supportIndirectCommandBuffers`, ICB `supportDynamicAttributeStride` and bind counts; `MTLLanguageVersion3_1`) |
 
 
-### Ours (0100–0111)
+### Ours (0100–0112)
 
 0100 is listed above.  0107 was ported to upstream's `IOHelper` epilogue and
 `ClearRTV`; 0108 was rebased onto upstream's `d3d11.maxTessFactor`.
@@ -68,6 +68,7 @@ for utmapp/dxmt to rebase.  The combination was tested on the iPad as
 | 0109-utm-bc-compact-astc | `UTM_BC_COMPACT`, `UTM_BC_ASTC` | — |
 | 0110-utm-gpuerr-cpu-signal | — | — |
 | 0111-utm-elide-load | `UTM_ELIDE_LOAD` (opt-in) | — |
+| 0112-utm-native-tessellation | `UTM_MESH_MODE=8` (Settings > UTM > Tessellation) | M1 mesh pipelines are safe |
 
 Skipped: utmapp/dxmt `92850a6` (R32Sint caps on Mac2) is already upstream.
 The former `0001-upstream-3shain-4cab557` (identity swizzle) is upstream.
@@ -82,7 +83,12 @@ clean `f9bff57` gives exactly the rebased tree.
 Tessellation: mesh-pipeline tessellation panics the M1 GPU firmware on
 iPadOS 16.3 even with upstream's fixes (GFX DATA ABORT in agx_background,
 2027-01-01, factor <= 8, opening Word), so 0108 keeps skipping it by
-default.
+default.  0112 brings back DXMT's former native pipeline (removed upstream
+in 2025-08): VS+HS as an object function writing buffers, replayed at the
+start of each render pass, then drawPatches with the domain shader as a
+post-tessellation vertex function.  UTM's tessellation probe (Settings >
+UTM > Tessellation Probe) showed drawPatches and this layout run clean on
+the M1 where the mesh pipeline panics.
 
 Refresh: rebase `next` (UTM port, `git cherry-pick -x`) and `next-ours` onto a
 newer 3Shain main, then regenerate with `git format-patch --zero-commit`.
