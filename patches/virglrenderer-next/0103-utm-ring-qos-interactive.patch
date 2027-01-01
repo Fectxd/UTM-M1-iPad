@@ -1,0 +1,43 @@
+Subject: neptune: NPT_RING_QOS=interactive keeps every ring on the P-cores
+
+UTM fork.  Upstream demotes the rings of multi-ring contexts to UTILITY
+QoS, so multi-threaded D3D11 games decode their command streams on the
+efficiency cores.  NPT_RING_QOS=interactive (Settings > UTM > Neptune
+Rings on Performance Cores) keeps them USER_INTERACTIVE.  Idea from
+SteamAC's compile-QoS work; our implementation.
+
+Added in d02e868 (2026-12-29), off by default; not yet built or measured.
+---
+ src/neptune/npt_ring.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/src/neptune/npt_ring.c b/src/neptune/npt_ring.c
+index 72deadc1..3b4ecef9 100644
+--- a/src/neptune/npt_ring.c
++++ b/src/neptune/npt_ring.c
+@@ -672,7 +672,15 @@ npt_ring_thread(void *arg)
+     * decoder is on the frame's critical path and loses frame time on an
+     * efficiency core.  The first ring therefore starts USER_INTERACTIVE
+     * and moves itself once the context turns multi-ring (see the loop). */
+-   ring->qos_utility =
++   /* UTM fork: NPT_RING_QOS=interactive keeps every ring on the
++    * performance cores (Settings > UTM > Neptune Rings on Performance
++    * Cores); multi-threaded D3D11 games otherwise decode on E-cores. */
++   static int keep_interactive = -1;
++   if (keep_interactive < 0) {
++      const char *q = getenv("NPT_RING_QOS");
++      keep_interactive = q && !strcmp(q, "interactive");
++   }
++   ring->qos_utility = !keep_interactive &&
+       atomic_load_explicit(&ctx->multi_ring, memory_order_acquire);
+    {
+       const int qos_rc = pthread_set_qos_class_self_np(
+@@ -718,7 +726,7 @@ npt_ring_thread(void *arg)
+    }
+    while (registered && ring->started) {
+ #if defined(__APPLE__)
+-      if (unlikely(!ring->qos_utility) &&
++      if (unlikely(!ring->qos_utility) && !keep_interactive &&
+           atomic_load_explicit(&ctx->multi_ring, memory_order_acquire)) {
+          pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+          ring->qos_utility = true;

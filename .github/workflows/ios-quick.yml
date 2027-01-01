@@ -13,6 +13,10 @@ on:
         description: 'Debug build: also apply patches/debug (diagnostic logs, see patches/debug/README.md)'
         type: boolean
         default: false
+      virgl_next:
+        description: 'virglrenderer (Neptune) from dev/neptune-next + patches/virglrenderer-next instead of the pin + patches/virglrenderer'
+        type: boolean
+        default: false
 concurrency:
   group: ios-quick-${{ github.ref }}
   cancel-in-progress: true
@@ -28,7 +32,9 @@ jobs:
     env:
       # patches/debug: build_dependencies.sh applies the diagnostics when set
       UTM_DEBUG_PATCHES: ${{ inputs.debug && '1' || '' }}
-      IPA_SUFFIX: ${{ inputs.debug && '-debug' || '' }}
+      # patches/virglrenderer-next on dev/neptune-next (VIRGLRENDERER_NEXT_COMMIT in patches/sources)
+      VIRGL_NEXT: ${{ inputs.virgl_next && '1' || '' }}
+      IPA_SUFFIX: ${{ inputs.virgl_next && '-vnext' || '' }}${{ inputs.debug && '-debug' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -105,7 +111,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: qemu-frameworks
-          key: qemu-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
+          key: qemu-ios-arm64${{ inputs.virgl_next && '-vnext' || '' }}${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'patches/virglrenderer-next/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
       - name: Use cached QEMU
         if: steps.qemu-cache.outputs.cache-hit == 'true'
         run: |
@@ -137,7 +143,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: qemu-frameworks
-          key: qemu-ios-arm64${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
+          key: qemu-ios-arm64${{ inputs.virgl_next && '-vnext' || '' }}${{ inputs.debug && '-debug' || '' }}-${{ hashFiles('patches/qemu-*.patch', 'patches/qemu/*.patch', 'patches/virglrenderer/*.patch', 'patches/virglrenderer-next/*.patch', 'scripts/build_dependencies.sh', 'patches/sources', 'patches/debug/qemu-*.patch', 'patches/debug/virglrenderer-*.patch') }}
       - name: Upload QEMU build log
         if: always()
         uses: actions/upload-artifact@v4

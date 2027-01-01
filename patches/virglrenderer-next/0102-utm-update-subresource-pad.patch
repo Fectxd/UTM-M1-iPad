@@ -1,0 +1,65 @@
+Subject: neptune: hand UpdateSubresource payloads to the backend zero-padded
+
+UTM fork.  The guest's payload is byte_size bytes, but D3D's
+UpdateSubresource takes no size: the backend reads rows * row_pitch.  When
+the guest packed fewer bytes (block-compressed uploads, tight last rows)
+DXMT's BC path read past the mapping and crashed in the npt-ring thread
+(bcdec).  Copy into a zero-padded buffer (row_pitch * 8 + 64 KiB).
+
+In UTM builds since 8109662 (2026-12-23).
+
+Rebased onto dev/neptune-next: upstream now refuses an update whose region
+reaches past the payload D3D requires (3c5bdb35); the padding stays for
+DXMT reading whole rows past a tightly packed last row.
+---
+ src/neptune/npt_resource.c | 33 +++++++++++++++++++++++++++++++--
+ 1 file changed, 31 insertions(+), 2 deletions(-)
+
+diff --git a/src/neptune/npt_resource.c b/src/neptune/npt_resource.c
+index 529119ac..eacde4de 100644
+--- a/src/neptune/npt_resource.c
++++ b/src/neptune/npt_resource.c
+@@ -360,8 +360,8 @@ npt_update_source_bytes_d3d11(void *resource, uint32_t subresource,
+                                   depth_pitch, need);
+ }
+ 
+-void
+-npt_resource_update(struct npt_context *ctx, uint64_t context_id,
++static void
++npt_resource_update_impl(struct npt_context *ctx, uint64_t context_id,
+                     uint64_t resource_id, uint32_t subresource,
+                     uint32_t row_pitch, uint32_t depth_pitch,
+                     uint32_t byte_size,
+@@ -1036,3 +1036,32 @@ npt_resource_unmap(struct npt_context *ctx,
+    npt_context_unpin_resource(ctx, shmem_res);
+    return hr;
+ }
++
++/* UTM fork: the guest's payload is byte_size bytes -- what D3D requires,
++ * which the checks above hold it to -- but DXMT's block-compressed upload
++ * path reads whole rows at row_pitch, past a tightly packed last row, and
++ * crashed in the npt-ring thread (bcdec) reading past the mapping.  Hand
++ * the backend a zero-padded copy. */
++void
++npt_resource_update(struct npt_context *ctx, uint64_t context_id,
++                    uint64_t resource_id, uint32_t subresource,
++                    uint32_t row_pitch, uint32_t depth_pitch,
++                    uint32_t byte_size,
++                    bool has_box,
++                    uint32_t box_left, uint32_t box_top, uint32_t box_front,
++                    uint32_t box_right, uint32_t box_bottom, uint32_t box_back,
++                    const void *payload)
++{
++   void *padded = NULL;
++   if (payload && byte_size) {
++      size_t pad = (size_t)row_pitch * 8 + 65536;
++      padded = calloc(1, (size_t)byte_size + pad);
++      if (padded) {
++         memcpy(padded, payload, byte_size);
++         payload = padded;
++      }
++   }
++   npt_resource_update_impl(ctx, context_id, resource_id, subresource, row_pitch, depth_pitch, byte_size,
++                            has_box, box_left, box_top, box_front, box_right, box_bottom, box_back, payload);
++   free(padded);
++}

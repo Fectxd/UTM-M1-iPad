@@ -1262,13 +1262,20 @@ if [ -n "$QEMU_ONLY" ]; then
     export PKG_CONFIG="$PREFIX/host/bin/pkg-config"
     export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
     # UTM fork: rebuild virglrenderer (Neptune) too when there are patches for it
-    if ls "$PATCHES_DIR"/virglrenderer/*.patch >/dev/null 2>&1; then
+    # patches/virglrenderer on the pin, or with VIRGL_NEXT=1
+    # patches/virglrenderer-next on dev/neptune-next (README.md in each)
+    VIRGL_SERIES=virglrenderer
+    if [ -n "$VIRGL_NEXT" ]; then
+        VIRGLRENDERER_COMMIT="$VIRGLRENDERER_NEXT_COMMIT"
+        VIRGL_SERIES=virglrenderer-next
+        echo "${GREEN}VIRGL_NEXT: virglrenderer $VIRGLRENDERER_COMMIT + patches/$VIRGL_SERIES${NC}"
+    fi
+    if ls "$PATCHES_DIR/$VIRGL_SERIES"/*.patch >/dev/null 2>&1; then
         clone $VIRGLRENDERER_REPO $VIRGLRENDERER_COMMIT
         VIRGL_SRC_DIR="$BUILD_DIR/$(basename $VIRGLRENDERER_REPO .git)"
         [ -d "$VIRGL_SRC_DIR" ] || VIRGL_SRC_DIR="$BUILD_DIR/$(basename $VIRGLRENDERER_REPO)"
-        # patch series on the pinned commit: patches/virglrenderer/README.md
         git -C "$VIRGL_SRC_DIR" reset -q --hard "$VIRGLRENDERER_COMMIT" && git -C "$VIRGL_SRC_DIR" clean -fdq || exit 1
-        for p in "$PATCHES_DIR"/virglrenderer/*.patch; do
+        for p in "$PATCHES_DIR/$VIRGL_SERIES"/*.patch; do
             echo "${GREEN}Patching virglrenderer with $(basename $p)${NC}"
             git -C "$VIRGL_SRC_DIR" apply "$p" || exit 1
         done
