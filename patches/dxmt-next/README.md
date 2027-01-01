@@ -26,7 +26,7 @@ carried as borrowed patches instead.
 | `0008-build-key-dxmt-crossbuild-off-the-target-system` | utmapp/dxmt accc881 |  |
 | `0009-build-lower-the-deployment-target-floor-to-macos-13-` | utmapp/dxmt be80e14 | also converts upstream's later std::format sites |
 | `0010-airconv-target-metal-3-0-where-nothing-newer-is-need` | utmapp/dxmt 8a2d534 |  |
-| `0011-native-target-ios-tvos-and-visionos` | utmapp/dxmt b601860 | iOS display description releases its profile |
+| `0011-native-target-ios-tvos-and-visionos` | utmapp/dxmt b601860 | iOS display description releases its profile; the iOS early return in `_WMTQueryDisplaySettingForLayer` sits outside upstream's `@autoreleasepool` |
 | `0012-tests-add-a-native-offscreen-d3d11-smoke-suite` | utmapp/dxmt 20d9679 |  |
 | `0013-dxmt-emulate-bc-textures-on-devices-without-hardware` | utmapp/dxmt 6b28417 | `Flag` is uint16_t upstream |
 | `0014-airconv-emit-air-that-pre-metal-3-1-agx-compilers-ac` | utmapp/dxmt 64a284c |  |
@@ -47,7 +47,7 @@ carried as borrowed patches instead.
 | `0029-d3d11-report-no-typed-uav-load-for-b8g8r8a8-unorm` | utmapp/dxmt dd6af89 |  |
 | `0030-native-export-d3d11-fence-signal` | utmapp/dxmt b1b945d |  |
 | `0031-d3d11-make-a-buffer-view-shader-writable-only-in-a-f` | utmapp/dxmt 0df22f6 |  |
-| `0100-winemetal-take-the-out-error-handle-in-newlibrarywit` | ours | a call site upstream added after the port's `out_handle()` change |
+| `0100-winemetal-ios-fixes-for-call-sites-upstream-added-af` | ours | call sites upstream added after the port's base: `out_handle()` in newLibraryWithSource, iOS 17 guard for the mesh descriptor's `supportIndirectCommandBuffers` |
 | `0101`–`0111` | ours, same as `patches/dxmt` | see `../dxmt/README.md`; 0107 ported to `IOHelper` / `ClearRTV`, 0108 rebased onto `d3d11.maxTessFactor` |
 
 Skipped: utmapp/dxmt `92850a6` (R32Sint caps on Mac2) is already upstream.
@@ -55,8 +55,7 @@ Skipped: utmapp/dxmt `92850a6` (R32Sint caps on Mac2) is already upstream.
 
 Checks done while rebasing: every winemetal `UNIX_CALL(n)` matches its slot
 in both unix call tables (148 entries); the series applied in order to a
-clean `f9bff57` gives exactly the rebased tree.  Not yet compiled for iOS
-before the first CI run.
+clean `f9bff57` gives exactly the rebased tree.
 
 Tessellation: Settings > UTM > Tessellation sets `UTM_MESH_MODE=4`
 (factor <= 8); off leaves 0108's default (mode 1, tessellation draws

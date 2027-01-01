@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 12:36:59 +0800
+Subject: [PATCH] winemetal: iOS fixes for call sites upstream added after the
+ port
+
+Two call sites 3Shain added after utmapp/dxmt's base (73d42c5), so the
+UTM port's changes did not cover them:
+
+- newLibraryWithSource still passed &error.handle instead of
+  error.out_handle(), leaking a previous error.
+- the mesh pipeline descriptor set supportIndirectCommandBuffers
+  unguarded; the setter exists only from iOS 17 (unrecognized selector
+  on iPadOS 16).
+---
+ src/winemetal/Metal.hpp             | 2 +-
+ src/winemetal/unix/winemetal_unix.c | 4 +++-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
+index 8633c48..43ee781 100644
+--- a/src/winemetal/Metal.hpp
++++ b/src/winemetal/Metal.hpp
+@@ -864,7 +864,7 @@ public:
+ 
+   Reference<Library>
+   newLibraryWithSource(std::string_view view, Error &error) {
+-    return Reference<Library>(MTLDevice_newLibraryWithSource(handle, view.data(), view.length(), &error.handle));
++    return Reference<Library>(MTLDevice_newLibraryWithSource(handle, view.data(), view.length(), error.out_handle()));
+   }
+ 
+   Reference<ComputePipelineState>
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 4e029df..3f61d84 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -714,7 +714,9 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+ 
+   descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->mesh_tgsize_is_multiple_of_sgwidth;
+   descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
+-  descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
++  /* iOS 17: the setter does not exist on iOS 16 (unrecognized selector) */
++  if (@available(macOS 14, iOS 17, tvOS 18.1, visionOS 2.1, *))
++    descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+ 
+   MTLPipelineOption options = MTLPipelineOptionNone;
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000

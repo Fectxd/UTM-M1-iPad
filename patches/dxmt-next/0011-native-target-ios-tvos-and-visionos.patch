@@ -52,8 +52,8 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
  src/dxmt/meson.build                      |   2 +-
  src/nativemetal/meson.build               |  14 +-
  src/winemetal/unix/cache.c                |  15 +-
- src/winemetal/unix/winemetal_unix.c       | 206 +++++++++++++++++++++-
- 16 files changed, 523 insertions(+), 89 deletions(-)
+ src/winemetal/unix/winemetal_unix.c       | 208 +++++++++++++++++++++-
+ 16 files changed, 524 insertions(+), 90 deletions(-)
  create mode 100644 src/airconv/airconv_metal_target.hpp
 
 diff --git a/docs/DEVELOPMENT.md b/docs/DEVELOPMENT.md
@@ -770,7 +770,7 @@ index f5a36e7..a26fad4 100644
    }
    [[NSFileManager defaultManager] createDirectoryAtPath:path_is_file ? [path stringByDeletingLastPathComponent] : path
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 1a4ba43..1798bbd 100644
+index 1a4ba43..5725f26 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -1,13 +1,44 @@
@@ -1192,15 +1192,18 @@ index 1a4ba43..1798bbd 100644
  }
  
  static NTSTATUS
-@@ -2532,6 +2686,11 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
+@@ -2530,8 +2684,13 @@ _WMTQueryDisplaySettingForLayer(void *obj) {
+   CAMetalLayer *layer = (CAMetalLayer *)params->layer;
+   struct WMTHDRMetadata *hdr_metadata_out = params->hdr_metadata.ptr;
  
-   @autoreleasepool {
+-  @autoreleasepool {
    params->version = 0;
 +#if !TARGET_OS_OSX
 +  (void)layer;
 +  (void)hdr_metadata_out; /* headless: version 0 means "no setting" */
 +  return STATUS_SUCCESS;
 +#else
++  @autoreleasepool {
    if (![layer.delegate isKindOfClass:NSView.class])
      return STATUS_SUCCESS;
  
