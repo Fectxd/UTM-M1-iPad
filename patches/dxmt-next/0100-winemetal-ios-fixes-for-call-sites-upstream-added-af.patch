@@ -11,13 +11,14 @@ UTM port's changes therefore did not cover:
   error.out_handle(), leaking a previous error.
 - iOS 17-only API used unguarded (unrecognized selector or rejected
   value on iPadOS 16): the mesh descriptor's supportIndirectCommandBuffers,
-  the indirect command buffer descriptor's supportDynamicAttributeStride,
+  the indirect command buffer descriptor's supportDynamicAttributeStride
+  and its kernel-threadgroup / mesh / object bind counts,
   and MTLLanguageVersion3_1 for newLibraryWithSource (3.0 below iOS 17).
   All three are D3D12 paths except the mesh descriptor.
 ---
  src/winemetal/Metal.hpp             |  2 +-
- src/winemetal/unix/winemetal_unix.c | 12 +++++++++---
- 2 files changed, 10 insertions(+), 4 deletions(-)
+ src/winemetal/unix/winemetal_unix.c | 22 +++++++++++++++-------
+ 2 files changed, 16 insertions(+), 8 deletions(-)
 
 diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
 index 8633c48..43ee781 100644
@@ -33,7 +34,7 @@ index 8633c48..43ee781 100644
  
    Reference<ComputePipelineState>
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 4e029df..252a18d 100644
+index 4e029df..8792008 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -714,7 +714,9 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
@@ -47,7 +48,21 @@ index 4e029df..252a18d 100644
  
    MTLPipelineOption options = MTLPipelineOptionNone;
  #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-@@ -3485,7 +3487,8 @@ _MTLDevice_newIndirectCommandBuffer(void *obj) {
+@@ -3477,15 +3479,18 @@ _MTLDevice_newIndirectCommandBuffer(void *obj) {
+ 
+   desc.maxFragmentBufferBindCount = info->max_fragment_buffer_binding;
+   desc.maxKernelBufferBindCount = info->max_kernel_buffer_binding;
+-  desc.maxKernelThreadgroupMemoryBindCount = info->max_kernel_threadgroup_memory_binding;
+-  desc.maxMeshBufferBindCount = info->max_mesh_buffer_binding;
+-  desc.maxObjectBufferBindCount = info->max_object_buffer_binding;
+-  desc.maxObjectThreadgroupMemoryBindCount = info->max_object_threadgroup_memory_binding;
++  if (@available(macOS 14, iOS 17, tvOS 17, visionOS 1.0, *)) {
++    desc.maxKernelThreadgroupMemoryBindCount = info->max_kernel_threadgroup_memory_binding;
++    desc.maxMeshBufferBindCount = info->max_mesh_buffer_binding;
++    desc.maxObjectBufferBindCount = info->max_object_buffer_binding;
++    desc.maxObjectThreadgroupMemoryBindCount = info->max_object_threadgroup_memory_binding;
++  }
+   desc.maxVertexBufferBindCount = info->max_vertex_buffer_binding;
  
    desc.inheritBuffers = info->inherit_buffers;
    desc.inheritPipelineState = info->inherit_pso;
@@ -57,7 +72,7 @@ index 4e029df..252a18d 100644
    desc.supportRayTracing = info->support_ray_tracing;
  
  #if 0 // needs macOS 26 SDK, and we don't really use it at the moment
-@@ -3516,7 +3519,10 @@ _MTLDevice_newLibraryWithSource(void *obj) {
+@@ -3516,7 +3521,10 @@ _MTLDevice_newLibraryWithSource(void *obj) {
        [[NSString alloc] initWithBytes:params->source.ptr length:params->length encoding:NSASCIIStringEncoding];
    NSError *err = NULL;
    MTLCompileOptions * options = [[MTLCompileOptions alloc] init];

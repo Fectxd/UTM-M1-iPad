@@ -1254,7 +1254,7 @@ index 6c6c496..194abe5 100644
  
  WINEMETAL_API obj_handle_t MTLDevice_newEvent(obj_handle_t device);
 diff --git a/src/winemetal/winemetal_thunks.c b/src/winemetal/winemetal_thunks.c
-index 8980985..1e9e370 100644
+index 8980985..dcc6fbc 100644
 --- a/src/winemetal/winemetal_thunks.c
 +++ b/src/winemetal/winemetal_thunks.c
 @@ -1341,3 +1341,12 @@ MTLDevice_newBufferMapped(obj_handle_t device, struct WMTBufferInfo *info) {
@@ -1268,7 +1268,7 @@ index 8980985..1e9e370 100644
 +  params.shared_event = event;
 +  params.after_event = after_event;
 +  params.after_value = after_value;
-+  UNIX_CALL(139, &params);
++  UNIX_CALL(147, &params);
 +}
 diff --git a/src/winemetal/winemetal_thunks.h b/src/winemetal/winemetal_thunks.h
 index 37645c9..1413cdc 100644

@@ -35,7 +35,7 @@ carried as borrowed patches instead.
 | `0017-dxmt-complete-an-occlusion-query-that-ends-in-a-draw` | utmapp/dxmt 4edefc3 |  |
 | `0018-native-let-an-embedder-s-shared-memory-back-dynamic-` | utmapp/dxmt b75ff41 |  |
 | `0019-d3d11-updatesubresource-into-staging-buffers-and-tex` | utmapp/dxmt b5e9e58 |  |
-| `0020-native-take-the-embedder-contract-events-and-shm-fro` | utmapp/dxmt 44e865c | `Signal` keeps one device lock (upstream added its own) |
+| `0020-native-take-the-embedder-contract-events-and-shm-fro` | utmapp/dxmt 44e865c | `Signal` keeps one device lock (upstream added its own); `cancelWin32Events` renumbered 139 → 147 |
 | `0021-native-drop-the-private-symbols-on-macos-too` | utmapp/dxmt b94a87f |  |
 | `0022-native-gate-logic-ops-on-their-own-dxmt-no-logic-op-` | utmapp/dxmt 0d765e7 |  |
 | `0023-native-use-the-microsoft-x64-calling-convention-on-x` | utmapp/dxmt 014a322 |  |
@@ -47,14 +47,17 @@ carried as borrowed patches instead.
 | `0029-d3d11-report-no-typed-uav-load-for-b8g8r8a8-unorm` | utmapp/dxmt dd6af89 |  |
 | `0030-native-export-d3d11-fence-signal` | utmapp/dxmt b1b945d |  |
 | `0031-d3d11-make-a-buffer-view-shader-writable-only-in-a-f` | utmapp/dxmt 0df22f6 |  |
-| `0100-winemetal-ios-fixes-for-call-sites-upstream-added-af` | ours | call sites upstream added after the port's base: `out_handle()` in newLibraryWithSource, iOS 17 guards (mesh descriptor `supportIndirectCommandBuffers`, ICB `supportDynamicAttributeStride`, `MTLLanguageVersion3_1`) |
+| `0100-winemetal-ios-fixes-for-call-sites-upstream-added-af` | ours | call sites upstream added after the port's base: `out_handle()` in newLibraryWithSource, iOS 17 guards (mesh descriptor `supportIndirectCommandBuffers`, ICB `supportDynamicAttributeStride` and bind counts; `MTLLanguageVersion3_1`) |
 | `0101`–`0111` | ours, same as `patches/dxmt` | see `../dxmt/README.md`; 0107 ported to `IOHelper` / `ClearRTV`, 0108 rebased onto `d3d11.maxTessFactor` |
 
 Skipped: utmapp/dxmt `92850a6` (R32Sint caps on Mac2) is already upstream.
 `0001-upstream-3shain-4cab557` of `patches/dxmt` is not needed (upstream).
 
-Checks done while rebasing: every winemetal `UNIX_CALL(n)` matches its slot
-in both unix call tables (148 entries); the series applied in order to a
+Checks done while rebasing: every winemetal `UNIX_CALL(n)` (all 135, found
+by their enclosing function) names the function in slot n of both unix call
+tables (148 entries) -- a port call that merged cleanly still carries UTM's
+number, and a wrong slot runs another call's code (first test build: the
+fence release sent a device selector to an event and UTM aborted); the series applied in order to a
 clean `f9bff57` gives exactly the rebased tree.
 
 Tessellation: Settings > UTM > Tessellation sets `UTM_MESH_MODE=4`
