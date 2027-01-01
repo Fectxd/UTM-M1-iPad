@@ -38,7 +38,7 @@ shader variants hash the mode, so mesh and native compiles never mix.
  src/airconv/dxbc_signature.cpp        |  52 +++++
  src/d3d11/d3d11_context_impl.cpp      |  95 +++++++-
  src/d3d11/d3d11_pipeline.hpp          |   7 +
- src/d3d11/d3d11_pipeline_ts.cpp       | 183 +++++++++++++++-
+ src/d3d11/d3d11_pipeline_ts.cpp       | 184 +++++++++++++++-
  src/d3d11/d3d11_shader.cpp            |   5 +
  src/d3d12/d3d12_pipeline_graphics.cpp |   1 +
  src/dxmt/dxmt_context.cpp             |  35 ++-
@@ -46,7 +46,7 @@ shader variants hash the mode, so mesh and native compiles never mix.
  src/dxmt/dxmt_utm_tess.hpp            |  24 ++
  src/winemetal/unix/winemetal_unix.c   |  46 ++++
  src/winemetal/winemetal.h             |  41 ++++
- 17 files changed, 1012 insertions(+), 21 deletions(-)
+ 17 files changed, 1013 insertions(+), 21 deletions(-)
 
 diff --git a/src/airconv/air_signature.cpp b/src/airconv/air_signature.cpp
 index b72ab6f..c74a556 100644
@@ -1014,10 +1014,18 @@ index 0e45448..0f0fa0c 100644
  
  namespace std {
 diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
-index 2e090dc..da8186f 100644
+index 2e090dc..9748bee 100644
 --- a/src/d3d11/d3d11_pipeline_ts.cpp
 +++ b/src/d3d11/d3d11_pipeline_ts.cpp
-@@ -25,6 +25,7 @@ namespace {
+@@ -17,6 +17,7 @@
+  */
+ 
+ #include "Metal.hpp"
++#include "DXBCParser/d3d12tokenizedprogramformat.hpp"
+ 
+ #include <cstdlib>
+ namespace {
+@@ -25,6 +26,7 @@ namespace {
   * 0 skip tessellation + GS (safe)  1 GS only        2 tess factor<=1 + GS
   * 3 tess factor<=4 + GS            4 tess<=8 + GS   5 tess<=8, skip GS
   * 6 tess factor<=2 + GS            7 tess factor<=3 + GS
@@ -1025,7 +1033,7 @@ index 2e090dc..da8186f 100644
   * Default 1: any tessellation through the mesh pipeline can panic the AGX
   * firmware on M1/iPadOS 16.3 (factor 4 always, factor 1 intermittently);
   * geometry shaders alone are stable. */
-@@ -32,7 +33,7 @@ int UtmMeshMode() {
+@@ -32,7 +34,7 @@ int UtmMeshMode() {
    static int mode = [] {
      const char *v = getenv("UTM_MESH_MODE");
      int m = v ? atoi(v) : 1;
@@ -1034,7 +1042,7 @@ index 2e090dc..da8186f 100644
    }();
    return mode;
  }
-@@ -44,6 +45,7 @@ int UtmMeshMode() {
+@@ -44,6 +46,7 @@ int UtmMeshMode() {
  #include "d3d11_shader.hpp"
  #include "log/log.hpp"
  #include "thread.hpp"
@@ -1042,7 +1050,7 @@ index 2e090dc..da8186f 100644
  
  namespace dxmt {
  
-@@ -75,10 +77,14 @@ public:
+@@ -75,10 +78,14 @@ public:
      }
  
      hull_reflection = pDesc->HullShader->reflection();
@@ -1058,7 +1066,7 @@ index 2e090dc..da8186f 100644
        // indeed this value might be too conservative
        const int mode = UtmMeshMode();
        const uint32_t clamp = mode == 2 ? 1u : mode == 6 ? 2u : mode == 7 ? 3u : mode == 3 ? 4u : 8u;
-@@ -90,7 +96,7 @@ public:
+@@ -90,7 +97,7 @@ public:
        expected_tess_factor = tess_factor_config;
        max_potential_factor = std::min(tess_factor_config, max_potential_factor);
      }
@@ -1067,7 +1075,7 @@ index 2e090dc..da8186f 100644
        WARN(
            "maxtessfactor(", expected_tess_factor, ") is too large for a mesh pipeline. Clamping to ",
            max_potential_factor
-@@ -127,7 +133,12 @@ public:
+@@ -127,7 +134,12 @@ public:
    void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
      ready_.wait(false, std::memory_order_acquire);
      *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
@@ -1081,7 +1089,7 @@ index 2e090dc..da8186f 100644
    }
  
    ThreadpoolWork *RunThreadpoolWork() {
-@@ -159,6 +170,11 @@ public:
+@@ -159,6 +171,11 @@ public:
        }
      }
  
@@ -1093,7 +1101,7 @@ index 2e090dc..da8186f 100644
      WMTMeshRenderPipelineInfo info;
      WMT::InitializeMeshRenderPipelineInfo(info);
  
-@@ -255,6 +271,165 @@ public:
+@@ -255,6 +272,165 @@ public:
    }
  
  private:
