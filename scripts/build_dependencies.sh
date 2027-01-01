@@ -895,9 +895,27 @@ build_vulkan_drivers () {
     patch_vulkan_icd "$PREFIX/share/vulkan/icd.d/MoltenVK_icd.json"
 }
 
+# DXMT: 3Shain/dxmt pinned in patches/sources + the patch series in
+# patches/dxmt (UTM's iOS port, then ours; see patches/dxmt/README.md).
+# UTM_DEBUG_PATCHES adds patches/debug/dxmt-diagnostics.patch.
+patch_dxmt () {
+    DXMT_SRC_DIR="$BUILD_DIR/$(basename $DXMT_REPO)"
+    git -C "$DXMT_SRC_DIR" reset -q --hard "$DXMT_COMMIT" && git -C "$DXMT_SRC_DIR" clean -fdq || exit 1
+    for p in "$PATCHES_DIR"/dxmt/*.patch; do
+        [ -f "$p" ] || continue
+        echo "${GREEN}Patching DXMT with $(basename "$p")${NC}"
+        git -C "$DXMT_SRC_DIR" apply "$p" || exit 1
+    done
+    if [ -n "$UTM_DEBUG_PATCHES" ]; then
+        echo "${GREEN}Patching DXMT with debug/dxmt-diagnostics.patch${NC}"
+        git -C "$DXMT_SRC_DIR" apply "$PATCHES_DIR/debug/dxmt-diagnostics.patch" || exit 1
+    fi
+}
+
 build_d3d_drivers () {
     LLVM15_NAME=$(basename "${LLVM15_SRC%.tar.*}")
     cmake_build "$BUILD_DIR/$LLVM15_NAME/llvm" -DLLVM_ENABLE_ZSTD=Off -DLLVM_TARGETS_TO_BUILD="" -DLLVM_BUILD_TOOLS=Off -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off -DLLVM_ENABLE_TERMINFO=Off
+    patch_dxmt
     (
         case $PLATFORM in
         ios* )
@@ -1195,29 +1213,8 @@ if [ -n "$DXMT_ONLY" ]; then
         LLVM15_NAME=$(basename "${LLVM15_SRC%.tar.*}")
         cmake_build "$BUILD_DIR/$LLVM15_NAME/llvm" -DLLVM_ENABLE_ZSTD=Off -DLLVM_TARGETS_TO_BUILD="" -DLLVM_BUILD_TOOLS=Off -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off -DLLVM_ENABLE_TERMINFO=Off
     fi
-    # patch series on the pinned commit: patches/dxmt/README.md, or with
-    # DXMT_NEXT=1 patches/dxmt-next/README.md (3Shain/dxmt main + UTM's port)
-    DXMT_SERIES=dxmt
-    DXMT_DIAGNOSTICS=dxmt-diagnostics.patch
-    if [ -n "$DXMT_NEXT" ]; then
-        DXMT_REPO="$DXMT_NEXT_REPO"
-        DXMT_COMMIT="$DXMT_NEXT_COMMIT"
-        DXMT_SERIES=dxmt-next
-        DXMT_DIAGNOSTICS=dxmt-next-diagnostics.patch
-        echo "${GREEN}DXMT_NEXT: $DXMT_REPO $DXMT_COMMIT + patches/$DXMT_SERIES${NC}"
-    fi
     clone $DXMT_REPO $DXMT_COMMIT
-    DXMT_SRC_DIR="$BUILD_DIR/$(basename $DXMT_REPO)"
-    git -C "$DXMT_SRC_DIR" reset -q --hard "$DXMT_COMMIT" && git -C "$DXMT_SRC_DIR" clean -fdq || exit 1
-    for p in "$PATCHES_DIR/$DXMT_SERIES"/*.patch; do
-        [ -f "$p" ] || continue
-        echo "${GREEN}Patching DXMT with $(basename "$p")${NC}"
-        git -C "$DXMT_SRC_DIR" apply "$p" || exit 1
-    done
-    if [ -n "$UTM_DEBUG_PATCHES" ]; then
-        echo "${GREEN}Patching DXMT with debug/$DXMT_DIAGNOSTICS${NC}"
-        git -C "$DXMT_SRC_DIR" apply "$PATCHES_DIR/debug/$DXMT_DIAGNOSTICS" || exit 1
-    fi
+    patch_dxmt
     rm -rf "$PREFIX/Frameworks/"dxmt-native.framework
     (
         DXMT_SDKMINVER="16.0"

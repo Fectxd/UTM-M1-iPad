@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Fectxd <Fectxd@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 14:12:53 +0800
-Subject: [PATCH 08/12] d3d11: render, clear and resolve A8_UNORM targets
+Subject: [PATCH] d3d11: render, clear and resolve A8_UNORM targets
  through R8Unorm views
 
 UTM fork (Apple GPUs).  A8Unorm is not colour-renderable on Apple GPUs, so
@@ -16,31 +16,35 @@ descriptors.  UTM_A8_SOLID=1 is a diagnostic that writes coverage 1.0;
 utm-a8 logs each distinct A8 pipeline configuration once (at most 64).
 
 In UTM builds since a7267ea .. dfc28cf (2026-12-14).
+
+Ported to 3Shain/dxmt f9bff57: the alpha-to-red epilogue is an IOHelper
+method (PopulateOutputAlphaToRed) and the ClearView path lives in ClearRTV
+(dxmt_command_clear.hpp).
 ---
- src/airconv/airconv_public.h              |  3 +
- src/airconv/dxbc_converter.cpp            |  3 +
- src/airconv/dxbc_converter.hpp            |  7 ++-
- src/airconv/dxbc_converter_basicblock.cpp | 17 ++++++
- src/airconv/dxbc_signature.cpp            |  5 ++
- src/d3d11/d3d11_context_impl.cpp          | 22 ++++++-
- src/d3d11/d3d11_device.cpp                |  3 +
- src/d3d11/d3d11_pipeline.cpp              |  4 +-
- src/d3d11/d3d11_pipeline.hpp              | 70 +++++++++++++++++++++++
- src/d3d11/d3d11_pipeline_gs.cpp           |  4 +-
- src/d3d11/d3d11_pipeline_ts.cpp           |  4 +-
- src/d3d11/d3d11_resource_helper.cpp       |  9 +++
- src/d3d11/d3d11_shader.cpp                |  2 +
- src/d3d11/d3d11_shader.hpp                |  2 +
- src/dxmt/dxmt_command.cpp                 | 14 ++++-
- src/dxmt/dxmt_command.hpp                 |  1 +
- src/dxmt/dxmt_format.cpp                  |  6 +-
- 17 files changed, 167 insertions(+), 9 deletions(-)
+ src/airconv/airconv_public.h        |  3 ++
+ src/airconv/dxbc_converter.cpp      |  3 ++
+ src/airconv/dxbc_converter.hpp      |  6 ++--
+ src/airconv/dxbc_signature.cpp      |  8 ++++-
+ src/airconv/nt/dxbc_io_helper.cpp   | 13 +++++++
+ src/airconv/nt/dxbc_io_helper.hpp   |  5 +++
+ src/d3d11/d3d11_context_impl.cpp    | 22 ++++++++++--
+ src/d3d11/d3d11_device.cpp          |  3 ++
+ src/d3d11/d3d11_pipeline.cpp        |  4 ++-
+ src/d3d11/d3d11_pipeline.hpp        | 70 +++++++++++++++++++++++++++++++++++++
+ src/d3d11/d3d11_pipeline_gs.cpp     |  4 ++-
+ src/d3d11/d3d11_pipeline_ts.cpp     |  4 ++-
+ src/d3d11/d3d11_resource_helper.cpp |  9 +++++
+ src/d3d11/d3d11_shader.cpp          |  2 ++
+ src/d3d11/d3d11_shader.hpp          |  2 ++
+ src/dxmt/dxmt_command_clear.hpp     | 15 +++++++-
+ src/dxmt/dxmt_format.cpp            |  6 +++-
+ 17 files changed, 168 insertions(+), 11 deletions(-)
 
 diff --git a/src/airconv/airconv_public.h b/src/airconv/airconv_public.h
-index cc1be7b..0bc1d65 100644
+index d82a404..b25284f 100644
 --- a/src/airconv/airconv_public.h
 +++ b/src/airconv/airconv_public.h
-@@ -257,6 +257,9 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
+@@ -267,6 +267,9 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
     * bit-reinterprets, and Metal rejects the pipeline otherwise). */
    uint32_t uint_output_reg_mask;
    uint32_t sint_output_reg_mask;
@@ -51,27 +55,27 @@ index cc1be7b..0bc1d65 100644
  
  struct SM50_IA_INPUT_ELEMENT {
 diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
-index 7c9d49f..abf3502 100644
+index e3d8c1d..96c447b 100644
 --- a/src/airconv/dxbc_converter.cpp
 +++ b/src/airconv/dxbc_converter.cpp
-@@ -253,6 +253,7 @@ llvm::Error convert_dxbc_pixel_shader(
-   uint32_t pso_unorm_output_reg_mask = 0;
+@@ -328,6 +328,7 @@ llvm::Error convert_dxbc_pixel_shader(
+   uint32_t *pso_pixel_formats = nullptr;
    uint32_t pso_uint_output_reg_mask = 0;
    uint32_t pso_sint_output_reg_mask = 0;
 +  uint32_t pso_alpha_to_red_output_reg_mask = 0;
    SM50_SHADER_PSO_PIXEL_SHADER_DATA *pso_data = nullptr;
    if (args_get_data<SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_PSO_PIXEL_SHADER_DATA>(pArgs, &pso_data)) {
      pso_dual_source_blending = pso_data->dual_source_blending;
-@@ -260,6 +261,7 @@ llvm::Error convert_dxbc_pixel_shader(
+@@ -335,6 +336,7 @@ llvm::Error convert_dxbc_pixel_shader(
      pso_unorm_output_reg_mask = pso_data->unorm_output_reg_mask;
      pso_uint_output_reg_mask = pso_data->uint_output_reg_mask;
      pso_sint_output_reg_mask = pso_data->sint_output_reg_mask;
 +    pso_alpha_to_red_output_reg_mask = pso_data->alpha_to_red_output_reg_mask;
      pso_sample_mask = pso_data->sample_mask;
+     pso_pixel_formats = pso_data->pixel_formats;
    }
-   SM50_SHADER_METAL_VERSION metal_version = SM50_SHADER_METAL_310;
-@@ -292,6 +294,7 @@ llvm::Error convert_dxbc_pixel_shader(
-     sig_ctx.unorm_output_reg_mask = pso_unorm_output_reg_mask;
+@@ -365,6 +367,7 @@ llvm::Error convert_dxbc_pixel_shader(
+       memcpy(sig_ctx.pixel_formats, pso_pixel_formats, sizeof(sig_ctx.pixel_formats));
      sig_ctx.uint_output_reg_mask = pso_uint_output_reg_mask;
      sig_ctx.sint_output_reg_mask = pso_sint_output_reg_mask;
 +    sig_ctx.alpha_to_red_output_reg_mask = pso_alpha_to_red_output_reg_mask;
@@ -79,85 +83,96 @@ index 7c9d49f..abf3502 100644
        p(sig_ctx);
      }
 diff --git a/src/airconv/dxbc_converter.hpp b/src/airconv/dxbc_converter.hpp
-index 8a0c133..7d12b99 100644
+index c6734f8..27af7a1 100644
 --- a/src/airconv/dxbc_converter.hpp
 +++ b/src/airconv/dxbc_converter.hpp
-@@ -274,6 +274,9 @@ pop_output_reg(uint32_t from_reg, uint32_t mask, uint32_t to_element);
- std::function<IRValue(pvalue)>
- pop_output_reg_fix_unorm(uint32_t from_reg, uint32_t mask, uint32_t to_element);
- 
-+std::function<IRValue(pvalue)>
-+pop_output_reg_alpha_to_red(uint32_t from_reg, bool fix_unorm, uint32_t to_element, bool solid = false);
-+
- std::function<IRValue(pvalue)>
- pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element);
- 
-@@ -332,13 +335,15 @@ struct SignatureContext {
+@@ -257,11 +257,12 @@ struct SignatureContext {
+   bool skip_vertex_output;
+   uint32_t pull_mode_reg_mask;
    uint32_t unorm_output_reg_mask;
-   uint32_t uint_output_reg_mask;
-   uint32_t sint_output_reg_mask;
++  uint32_t uint_output_reg_mask;
++  uint32_t sint_output_reg_mask;
 +  uint32_t alpha_to_red_output_reg_mask;
+   uint32_t pso_sample_mask;
+   // it is considered optional (as a hint)
+   air::MTLPixelFormat pixel_formats[8];
+-  uint32_t uint_output_reg_mask;
+-  uint32_t sint_output_reg_mask;
  
    SignatureContext(
-     IREffect &prologue, IRValue &epilogue, air::FunctionSignatureBuilder &func_signature, io_binding_map &resource
-   )
-       : prologue(prologue), epilogue(epilogue), func_signature(func_signature), resource(resource), ia_layout(nullptr),
-         dual_source_blending(false), disable_depth_output(false), skip_vertex_output(false), pull_mode_reg_mask(0),
--        unorm_output_reg_mask(0), uint_output_reg_mask(0), sint_output_reg_mask(0){};
-+        unorm_output_reg_mask(0), uint_output_reg_mask(0), sint_output_reg_mask(0),
-+        alpha_to_red_output_reg_mask(0){};
- };
- 
- struct MeshOutputContext {
-diff --git a/src/airconv/dxbc_converter_basicblock.cpp b/src/airconv/dxbc_converter_basicblock.cpp
-index a289a58..2a4d3dc 100644
---- a/src/airconv/dxbc_converter_basicblock.cpp
-+++ b/src/airconv/dxbc_converter_basicblock.cpp
-@@ -320,6 +320,23 @@ std::function<IRValue(pvalue)> pop_output_reg_fix_unorm(uint32_t from_reg, uint3
+       Prologues &prologue, Epilogues &epilogue, air::FunctionSignatureBuilder &func_signature, io_binding_map &resource
+@@ -278,6 +279,7 @@ struct SignatureContext {
+       unorm_output_reg_mask(0),
+       uint_output_reg_mask(0),
+       sint_output_reg_mask(0),
++      alpha_to_red_output_reg_mask(0),
+       pso_sample_mask(0xffffffff) {
+     memset(pixel_formats, 0, sizeof(pixel_formats));
    };
- }
- 
-+std::function<IRValue(pvalue)> pop_output_reg_alpha_to_red(uint32_t from_reg, bool fix_unorm, uint32_t to_element, bool solid) {
-+  return [=](pvalue ret) {
-+    return make_irvalue_bind([=](context ctx) -> IRValue {
-+      if (solid) {
-+        /* UTM_A8_SOLID diagnostic: write coverage 1.0 */
-+        co_return ctx.builder.CreateInsertValue(ret, co_yield get_float4_splat(1.0f), {to_element});
-+      }
-+      auto const_index = llvm::ConstantInt::get(ctx.llvm, llvm::APInt{32, from_reg, false});
-+      llvm::Value *fvec4 = co_yield load_from_array_at(ctx.resource.output.ptr_float4, const_index);
-+      if (fix_unorm)
-+        fvec4 = ctx.builder.CreateFSub(fvec4, co_yield get_float4_splat(1.0f / 127500.0f));
-+      auto splat_alpha = ctx.builder.CreateShuffleVector(fvec4, fvec4, llvm::ArrayRef<int>{3, 3, 3, 3});
-+      co_return ctx.builder.CreateInsertValue(ret, splat_alpha, {to_element});
-+    });
-+  };
-+}
-+
- std::function<IRValue(pvalue)> pop_output_reg_sanitize_pos(uint32_t from_reg, uint32_t mask, uint32_t to_element) {
-   return [=](pvalue ret) {
-     return make_irvalue_bind([=](context ctx) -> IRValue {
 diff --git a/src/airconv/dxbc_signature.cpp b/src/airconv/dxbc_signature.cpp
-index b366ae3..d40dd8d 100644
+index 1446edf..e6188ed 100644
 --- a/src/airconv/dxbc_signature.cpp
 +++ b/src/airconv/dxbc_signature.cpp
-@@ -637,6 +637,11 @@ void handle_signature_ps(
+@@ -620,7 +620,13 @@ void handle_signature_ps(
+             .type = to_msl_type(declared_type),
            });
          }
-         if (declared_type == RegisterComponentType::Float &&
-+            ctx.alpha_to_red_output_reg_mask & (1 << reg))
-+          ctx.epilogue >> pop_output_reg_alpha_to_red(
-+                              reg, ctx.unorm_output_reg_mask & (1 << reg), assigned_index,
-+                              (ctx.alpha_to_red_output_reg_mask & 0x80000000u) != 0);
-+        else if (declared_type == RegisterComponentType::Float &&
-             ctx.unorm_output_reg_mask & (1 << reg))
-           ctx.epilogue >> pop_output_reg_fix_unorm(reg, mask, assigned_index);
-         else
+-        if (declared_type == RegisterComponentType::Float && ctx.unorm_output_reg_mask & (1 << reg))
++        if (declared_type == RegisterComponentType::Float && ctx.alpha_to_red_output_reg_mask & (1 << reg)) {
++          bool fix_unorm = ctx.unorm_output_reg_mask & (1 << reg);
++          bool solid = (ctx.alpha_to_red_output_reg_mask & 0x80000000u) != 0;
++          ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
++            return io.PopulateOutputAlphaToRed(reg, fix_unorm, ret, assigned_index, solid);
++          });
++        } else if (declared_type == RegisterComponentType::Float && ctx.unorm_output_reg_mask & (1 << reg))
+           ctx.epilogue.Add([=](llvm::Value *ret, IOHelper &io) -> llvm::Expected<llvm::Value *> {
+             return io.PopulateOutputFixUnorm(reg, mask, ret, assigned_index);
+           });
+diff --git a/src/airconv/nt/dxbc_io_helper.cpp b/src/airconv/nt/dxbc_io_helper.cpp
+index 624cba4..012db50 100644
+--- a/src/airconv/nt/dxbc_io_helper.cpp
++++ b/src/airconv/nt/dxbc_io_helper.cpp
+@@ -335,6 +335,19 @@ IOHelper::PopulateOutputFixUnorm(uint32_t from_reg, uint32_t mask, llvm::Value *
+   return ir.CreateInsertValue(StructRet, fixed, {to_element});
+ }
+ 
++llvm::Value *
++IOHelper::PopulateOutputAlphaToRed(
++    uint32_t from_reg, bool fix_unorm, llvm::Value *StructRet, uint32_t to_element, bool solid
++) {
++  if (solid)
++    return ir.CreateInsertValue(StructRet, GetFloat4Splat(1.0f), {to_element});
++  llvm::Value *fvec4 = LoadFromArrayAt(io.output.ptr_float4, air.getInt(from_reg));
++  if (fix_unorm)
++    fvec4 = ir.CreateFSub(fvec4, GetFloat4Splat(1.0f / 127500.0f));
++  auto splat_alpha = ir.CreateShuffleVector(fvec4, fvec4, llvm::ArrayRef<int>{3, 3, 3, 3});
++  return ir.CreateInsertValue(StructRet, splat_alpha, {to_element});
++}
++
+ llvm::Value *
+ IOHelper::PopulateOutputSanitizePosition(
+     uint32_t from_reg, uint32_t mask, llvm::Value *StructRet, uint32_t to_element
+diff --git a/src/airconv/nt/dxbc_io_helper.hpp b/src/airconv/nt/dxbc_io_helper.hpp
+index deeb400..2ae8a5d 100644
+--- a/src/airconv/nt/dxbc_io_helper.hpp
++++ b/src/airconv/nt/dxbc_io_helper.hpp
+@@ -51,6 +51,11 @@ public:
+   llvm::Value *
+   PopulateOutputFixUnorm(uint32_t FromRegister, uint32_t Mask, llvm::Value *StructRet, uint32_t AtElement);
+ 
++  /* A8Unorm RTV rendered through an R8Unorm view: write alpha to red.
++   * `Solid` is the UTM_A8_SOLID diagnostic (coverage 1.0). */
++  llvm::Value *
++  PopulateOutputAlphaToRed(uint32_t FromRegister, bool FixUnorm, llvm::Value *StructRet, uint32_t AtElement, bool Solid);
++
+   llvm::Value *
+   PopulateOutputSanitizePosition(uint32_t FromRegister, uint32_t Mask, llvm::Value *StructRet, uint32_t AtElement);
+ 
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index fe5fa16..e5c7b18 100644
+index 0dde018..6306145 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1029,6 +1029,9 @@ public:
+@@ -1050,6 +1050,9 @@ public:
              dst_level = DstSubresource % Dst.Texture2DDesc.MipLevels,
              dst_slice = DstSubresource / Dst.Texture2DDesc.MipLevels, SrcSubresource,
              format = format_desc.PixelFormat](ArgumentEncodingContext &enc) mutable {
@@ -167,7 +182,7 @@ index fe5fa16..e5c7b18 100644
        TextureViewDescriptor src_desc;
        src_desc.format = format;
        src_desc.type = src->textureType();
-@@ -4743,7 +4746,13 @@ public:
+@@ -4760,7 +4763,13 @@ public:
  
      EmitOP([texture = pRenderTargetView->texture(), view = pRenderTargetView->viewId(),
            clear_color = std::move(clear_color), array_length = props.RenderTargetArrayLength](ArgumentEncodingContext &enc) mutable {
@@ -182,7 +197,7 @@ index fe5fa16..e5c7b18 100644
      });
    }
  
-@@ -4883,11 +4892,18 @@ public:
+@@ -4900,11 +4909,18 @@ public:
              continue;
            }
            auto &color = info.colors[rtv.RenderTargetIndex];
@@ -204,10 +219,10 @@ index fe5fa16..e5c7b18 100644
  
          if (dsv.Texture.ptr()) {
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index 445838d..c1a48cc 100644
+index 100f363..d804ede 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
-@@ -871,6 +871,9 @@ public:
+@@ -877,6 +877,9 @@ public:
      // seems some pixel format doesn't support MSAA
      // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
  
@@ -218,7 +233,7 @@ index 445838d..c1a48cc 100644
        *pNumQualityLevels = 1; // always 1: in metal there is no concept of
                                // Quality Level (so is it in vulkan iirc)
 diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
-index ef1d783..6ab8e47 100644
+index 744331e..da3fed5 100644
 --- a/src/d3d11/d3d11_pipeline.cpp
 +++ b/src/d3d11/d3d11_pipeline.cpp
 @@ -43,7 +43,8 @@ public:
@@ -229,8 +244,8 @@ index ef1d783..6ab8e47 100644
 +          sint_output_reg_mask,
 +          A8RenderTargetMask(pDesc->ColorAttachmentFormats, num_rtvs)});
        ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
-       ps_uint_output_registers = pDesc->PixelShader->reflection().PSUintOutputRegisterMask;
-       ps_sint_output_registers = pDesc->PixelShader->reflection().PSSintOutputRegisterMask;
+       ps_uint_output_registers = pDesc->PixelShader->reflection().PixelShader.UintOutputRegisterMask;
+       ps_sint_output_registers = pDesc->PixelShader->reflection().PixelShader.SintOutputRegisterMask;
 @@ -99,6 +100,7 @@ public:
      if (pBlendState) {
        pBlendState->SetupMetalPipelineDescriptor((WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
@@ -324,7 +339,7 @@ index 73f3e63..0e45448 100644
   * component types mismatch; Metal instead fails pipeline creation.
   * Drop only writes a mismatch can actually reach: float-declared
 diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
-index 43ef039..3bc45fa 100644
+index f5250e9..ba68239 100644
 --- a/src/d3d11/d3d11_pipeline_gs.cpp
 +++ b/src/d3d11/d3d11_pipeline_gs.cpp
 @@ -61,7 +61,8 @@ public:
@@ -335,8 +350,8 @@ index 43ef039..3bc45fa 100644
 +          sint_output_reg_mask,
 +          A8RenderTargetMask(pDesc->ColorAttachmentFormats, num_rtvs)});
        ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
-       ps_uint_output_registers = pDesc->PixelShader->reflection().PSUintOutputRegisterMask;
-       ps_sint_output_registers = pDesc->PixelShader->reflection().PSSintOutputRegisterMask;
+       ps_uint_output_registers = pDesc->PixelShader->reflection().PixelShader.UintOutputRegisterMask;
+       ps_sint_output_registers = pDesc->PixelShader->reflection().PixelShader.SintOutputRegisterMask;
 @@ -139,6 +140,7 @@ public:
      if (pBlendState) {
        pBlendState->SetupMetalPipelineDescriptor((WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
@@ -346,10 +361,10 @@ index 43ef039..3bc45fa 100644
      info.raster_sample_count = SampleCount;
  
 diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
-index bcf4b2d..0ca6ca2 100644
+index 1045b85..ce0285e 100644
 --- a/src/d3d11/d3d11_pipeline_ts.cpp
 +++ b/src/d3d11/d3d11_pipeline_ts.cpp
-@@ -81,7 +81,8 @@ public:
+@@ -89,7 +89,8 @@ public:
            pDesc->SampleMask, pDesc->BlendState->IsDualSourceBlending(),
            depth_stencil_format == WMTPixelFormatInvalid,
            unorm_output_reg_mask, uint_output_reg_mask,
@@ -357,9 +372,9 @@ index bcf4b2d..0ca6ca2 100644
 +          sint_output_reg_mask,
 +          A8RenderTargetMask(pDesc->ColorAttachmentFormats, num_rtvs)});
        ps_valid_render_targets = pDesc->PixelShader->reflection().PSValidRenderTargets;
-       ps_uint_output_registers = pDesc->PixelShader->reflection().PSUintOutputRegisterMask;
-       ps_sint_output_registers = pDesc->PixelShader->reflection().PSSintOutputRegisterMask;
-@@ -166,6 +167,7 @@ public:
+       ps_uint_output_registers = pDesc->PixelShader->reflection().PixelShader.UintOutputRegisterMask;
+       ps_sint_output_registers = pDesc->PixelShader->reflection().PixelShader.SintOutputRegisterMask;
+@@ -174,6 +175,7 @@ public:
        pBlendState->SetupMetalPipelineDescriptor(
            (WMTRenderPipelineBlendInfo *)&info, num_rtvs, ps_valid_render_targets);
      }
@@ -395,7 +410,7 @@ index 09413da..30cbc93 100644
            ERR("CreateMTLTextureDescriptorInternal: sample count ", SampleCount,
                " is not supported.");
 diff --git a/src/d3d11/d3d11_shader.cpp b/src/d3d11/d3d11_shader.cpp
-index 631c2c8..c2b0d64 100644
+index b75ddb1..997302a 100644
 --- a/src/d3d11/d3d11_shader.cpp
 +++ b/src/d3d11/d3d11_shader.cpp
 @@ -172,6 +172,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
@@ -406,8 +421,8 @@ index 631c2c8..c2b0d64 100644
    h.update(variant.dual_source_blending);
    h.update(variant.disable_depth_output);
    auto variant_digest = h.final();
-@@ -187,6 +188,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
-     data.unorm_output_reg_mask = variant.unorm_output_reg_mask;
+@@ -188,6 +189,7 @@ CreateVariantShader(MTLD3D11Device *pDevice, ManagedShader shader,
+     memset(data.pixel_formats, 0, sizeof(data.pixel_formats));
      data.uint_output_reg_mask = variant.uint_output_reg_mask;
      data.sint_output_reg_mask = variant.sint_output_reg_mask;
 +    data.alpha_to_red_output_reg_mask = variant.alpha_to_red_output_reg_mask;
@@ -429,52 +444,49 @@ index 40e6353..c2f01af 100644
             dual_source_blending == rhs.dual_source_blending &&
             disable_depth_output == rhs.disable_depth_output &&
             unorm_output_reg_mask == rhs.unorm_output_reg_mask &&
-diff --git a/src/dxmt/dxmt_command.cpp b/src/dxmt/dxmt_command.cpp
-index 937bcd1..08a3dae 100644
---- a/src/dxmt/dxmt_command.cpp
-+++ b/src/dxmt/dxmt_command.cpp
-@@ -144,6 +144,13 @@ ClearRenderTargetContext::begin(Rc<Texture> texture, TextureViewKey view) {
-   // enforce array render target for now
-   view = texture->checkViewUseArray(view, true);
+diff --git a/src/dxmt/dxmt_command_clear.hpp b/src/dxmt/dxmt_command_clear.hpp
+index 87e8174..1ac4845 100644
+--- a/src/dxmt/dxmt_command_clear.hpp
++++ b/src/dxmt/dxmt_command_clear.hpp
+@@ -394,6 +394,13 @@ public:
  
-+  // A8Unorm is not color-renderable on Apple GPUs: clear alpha through an R8Unorm view
-+  clearing_alpha_to_red_ = format == WMTPixelFormatA8Unorm;
-+  if (clearing_alpha_to_red_) {
-+    view = texture->checkViewUseFormat(view, WMTPixelFormatR8Unorm);
-+    format = WMTPixelFormatR8Unorm;
-+  }
+     auto format = texture->pixelFormat(view);
+ 
++    // A8Unorm is not color-renderable on Apple GPUs: clear alpha through an R8Unorm view
++    clearing_alpha_to_red_ = !dsv_flag && format == WMTPixelFormatA8Unorm;
++    if (clearing_alpha_to_red_) {
++      view = texture->checkViewUseFormat(view, WMTPixelFormatR8Unorm);
++      format = WMTPixelFormatR8Unorm;
++    }
 +
-   if (!pso_cache_.contains(format)) {
-     WMTRenderPipelineInfo pipeline_info;
-     WMT::InitializeRenderPipelineInfo(pipeline_info);
-@@ -231,7 +238,12 @@ ClearRenderTargetContext::clear(
-   auto &setcolor = ctx_.encodeRenderCommand<wmtcmd_render_setbytes>();
-   setcolor.type = WMTRenderCommandSetFragmentBytes;
-   void *temp = ctx_.allocate_cpu_heap(sizeof(color), 16);
--  memcpy(temp, color.data(), sizeof(color));
-+  if (clearing_alpha_to_red_) {
-+    const std::array<float, 4> red = {color[3], 0.0f, 0.0f, 0.0f};
-+    memcpy(temp, red.data(), sizeof(red));
-+  } else {
-+    memcpy(temp, color.data(), sizeof(color));
-+  }
-   setcolor.bytes.set(temp);
-   setcolor.length = sizeof(color);
-   setcolor.index = kCustomBufferArgumentIndex0;
-diff --git a/src/dxmt/dxmt_command.hpp b/src/dxmt/dxmt_command.hpp
-index 1d3b828..ee31b05 100644
---- a/src/dxmt/dxmt_command.hpp
-+++ b/src/dxmt/dxmt_command.hpp
-@@ -227,6 +227,7 @@ private:
-   std::unordered_map<WMTPixelFormat, WMT::Reference<WMT::RenderPipelineState>> pso_cache_;
+     union {
+       uint64_t u64;
+       struct {
+@@ -477,7 +484,12 @@ public:
+       return;
+     ctx_.setScissorRect({offset_x, offset_y, width, height});
+     auto temp = ctx_.setFragmentBytes(kCustomBufferArgumentIndex0, sizeof(color));
+-    memcpy(temp, color.data(), sizeof(color));
++    if (clearing_alpha_to_red_) {
++      const std::array<float, 4> red = {color[3], 0.0f, 0.0f, 0.0f};
++      memcpy(temp, red.data(), sizeof(red));
++    } else {
++      memcpy(temp, color.data(), sizeof(color));
++    }
+     ctx_.draw(WMTPrimitiveTypeTriangle, 0, 3, 0, std::max(array_length, 1u));
+   }
+ 
+@@ -516,6 +528,7 @@ public:
+   std::unordered_map<uint64_t, WMT::Reference<WMT::RenderPipelineState>> pso_cache_;
    Rc<Texture> clearing_texture_;
    TextureViewKey clearing_texture_view_;
 +  bool clearing_alpha_to_red_ = false;
  };
  
- /* One subresource rectangle drawn onto another with a sampler: what a blit
+ } // namespace dxmt
+\ No newline at end of file
 diff --git a/src/dxmt/dxmt_format.cpp b/src/dxmt/dxmt_format.cpp
-index 94fb6ee..d69c670 100644
+index 3540c7f..2f96c7c 100644
 --- a/src/dxmt/dxmt_format.cpp
 +++ b/src/dxmt/dxmt_format.cpp
 @@ -39,7 +39,11 @@ void
@@ -490,6 +502,3 @@ index 94fb6ee..d69c670 100644
      APPEND_CAP(WMTPixelFormatR8Unorm, ALL_CAP | TEXTURE_BUFFER_ALL_CAP)
      APPEND_CAP(WMTPixelFormatR8Unorm_sRGB, ALL_CAP)
      APPEND_CAP(WMTPixelFormatR8Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
--- 
-2.47.3
-

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Fectxd <Fectxd@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 14:12:53 +0800
-Subject: [PATCH 10/12] dxmt: compact and ASTC storage for emulated BC textures
+Subject: [PATCH] dxmt: compact and ASTC storage for emulated BC textures
 
 UTM fork (memory).  Where BC is emulated, decompressed textures cost 4-8x
 the memory.  Two opt-out stand-ins:
@@ -21,21 +21,20 @@ Unused when native BC is active (see the winemetal patch).
 In UTM builds since 1decc86 / 1a8a21c (2026-12-21); ASTC on by default
 since 3c4accd.
 ---
- src/d3d11/d3d11_context_impl.cpp       |  14 +-
+ src/d3d11/d3d11_context_impl.cpp       |  14 ++-
  src/d3d11/d3d11_texture.cpp            |   6 +-
- src/dxmt/dxmt_bc_emulation.cpp         | 152 +++++++++++++++++-
+ src/dxmt/dxmt_bc_emulation.cpp         | 152 ++++++++++++++++++++++--
  src/dxmt/dxmt_bc_emulation.hpp         |  17 +++
- src/dxmt/dxmt_format.cpp               |  42 +++++
+ src/dxmt/dxmt_format.cpp               |  42 +++++++
  src/dxmt/dxmt_resource_initializer.cpp |  11 +-
- src/dxmt/utm_astc.h                    | 203 +++++++++++++++++++++++++
+ src/dxmt/utm_astc.h                    | 203 +++++++++++++++++++++++++++++++++
  7 files changed, 426 insertions(+), 19 deletions(-)
- create mode 100644 src/dxmt/utm_astc.h
 
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index 7149ee9..d253f7e 100644
+index 7d91a46..805173c 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -3995,9 +3995,10 @@ public:
+@@ -4012,9 +4012,10 @@ public:
      UseCopySource(staging_src);
      EmitOP([staging = std::move(staging_src), dst_ = std::move(dst), cmd = std::move(cmd), bc_format, block_x,
              block_y, block_bytes, size](ArgumentEncodingContext &enc) {
@@ -49,7 +48,7 @@ index 7149ee9..d253f7e 100644
        auto [src, src_sub_offset] = enc.access(staging->buffer(), 0, staging->length, ResourceAccess::Read);
        auto [upload, upload_offset] = enc.queue().AllocateStagingBuffer((uint64_t)bytes_per_image * size.depth, 16);
        const uint8_t *src_cpu = reinterpret_cast<const uint8_t *>(src->mappedMemory(0)) + src_sub_offset;
-@@ -4520,9 +4521,10 @@ public:
+@@ -4537,9 +4538,10 @@ public:
        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
          /* pSrcData is BC blocks (SrcRowPitch = bytes per block row); the
           * Metal texture is uncompressed, so decompress on the way in */
@@ -311,7 +310,7 @@ index 27c0275..6162422 100644
  uint32_t BCEmulatedTexelSize(WMTPixelFormat bc_format);
  
 diff --git a/src/dxmt/dxmt_format.cpp b/src/dxmt/dxmt_format.cpp
-index d69c670..ac895b9 100644
+index 2f96c7c..f169f1d 100644
 --- a/src/dxmt/dxmt_format.cpp
 +++ b/src/dxmt/dxmt_format.cpp
 @@ -1,5 +1,6 @@
@@ -331,7 +330,7 @@ index d69c670..ac895b9 100644
      APPEND_CAP(WMTPixelFormatR8Unorm_sRGB, ALL_CAP)
      APPEND_CAP(WMTPixelFormatR8Snorm, ALL_CAP | TEXTURE_BUFFER_READ_OR_WRITE)
      APPEND_CAP(WMTPixelFormatR8Uint, APPLE_INT_FORMAT_CAP | TEXTURE_BUFFER_ALL_CAP)
-@@ -1103,8 +1107,38 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
+@@ -1112,8 +1116,38 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
      }
      description.EmulatedBC = description.PixelFormat;
      description.Flag |= MTL_DXGI_FORMAT_EMULATED_BC;
@@ -370,7 +369,7 @@ index d69c670..ac895b9 100644
      case WMTPixelFormatBC2_RGBA:
      case WMTPixelFormatBC3_RGBA:
      case WMTPixelFormatBC7_RGBAUnorm:
-@@ -1129,6 +1163,14 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
+@@ -1138,6 +1172,14 @@ MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &de
        description.PixelFormat = WMTPixelFormatRG8Snorm;
        break;
      case WMTPixelFormatBC6H_RGBUfloat:
@@ -623,6 +622,3 @@ index 0000000..f573d6a
 +    }
 +  }
 +}
--- 
-2.47.3
-

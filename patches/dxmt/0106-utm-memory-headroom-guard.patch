@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Fectxd <Fectxd@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 14:12:53 +0800
-Subject: [PATCH 07/12] d3d11: refuse large allocations when iOS memory
+Subject: [PATCH] d3d11: refuse large allocations when iOS memory
  headroom is low
 
 UTM fork (iOS).  iOS kills the whole VM (jetsam) when UTM crosses its
@@ -13,8 +13,8 @@ PC running out of VRAM + RAM.  Shared textures are exempt.
 
 In UTM builds since 9219610 / ed7cf14 (2026-12-20/21).
 ---
- src/d3d11/d3d11_buffer.cpp         | 40 +++++++++++++++++++++++
- src/d3d11/d3d11_texture_device.cpp | 52 ++++++++++++++++++++++++++++++
+ src/d3d11/d3d11_buffer.cpp         | 40 +++++++++++++++++++++++++++++
+ src/d3d11/d3d11_texture_device.cpp | 52 ++++++++++++++++++++++++++++++++++++++
  2 files changed, 92 insertions(+)
 
 diff --git a/src/d3d11/d3d11_buffer.cpp b/src/d3d11/d3d11_buffer.cpp
@@ -76,7 +76,7 @@ index 39efb1e..529efbc 100644
    return S_OK;
  }
 diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
-index b4cf588..c320787 100644
+index f20bae9..f98407e 100644
 --- a/src/d3d11/d3d11_texture_device.cpp
 +++ b/src/d3d11/d3d11_texture_device.cpp
 @@ -17,8 +17,46 @@
@@ -126,7 +126,7 @@ index b4cf588..c320787 100644
  #include "d3d11_enumerable.hpp"
  #include "d3d11_view.hpp"
  #include "dxmt_dynamic.hpp"
-@@ -418,6 +456,20 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+@@ -429,6 +467,20 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
  
    auto shared_flag =
        D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
@@ -147,6 +147,3 @@ index b4cf588..c320787 100644
  #ifndef _WIN32
    if (finalDesc.MiscFlags & shared_flag) {
      /* Native: no D3DKMT/NT handles; share as a linear texture over
--- 
-2.47.3
-

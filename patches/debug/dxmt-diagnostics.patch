@@ -1,7 +1,7 @@
 Subject: DXMT diagnostics (debug builds only)
 
 Restores the instrumentation removed in 0eaa143, on top of the full
-patches/dxmt series.  Logs (WARN, in the VM's debug log):
+patches/dxmt series (3Shain/dxmt f9bff57 + UTM port + ours).  Logs (WARN, in the VM's debug log):
   utm-ft      per-second frame timing: present interval, encode, GPU wait,
               GPU execution (GPUEndTime - GPUStartTime) per command chunk
   utm-gpu     GPU busy / idle split, passes per second, chunks with and
@@ -15,14 +15,14 @@ patches/dxmt series.  Logs (WARN, in the VM's debug log):
   utm-tess    skipped tessellation draws, once a second (normal builds: once)
   utm-gsdraw  geometry-shader draw details
   utm-a8up    A8 texture uploads
-Last built in c3126f3 (2026-12-28) without 0111-utm-elide-load; re-derived
-against the series, applies cleanly, merged with elide by 3-way apply.
+Re-derived on 2027-01-01 for the 3Shain-based series: the utm-live
+hooks in BufferAllocation also cover upstream's heap-backed constructor.
 
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index 54f2bc1..521885c 100644
+index 910b13c..1d202bc 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1598,6 +1598,15 @@ public:
+@@ -1621,6 +1621,15 @@ public:
  
        auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
        auto warp_count = (VertexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
@@ -38,7 +38,7 @@ index 54f2bc1..521885c 100644
  
        if (warp_count * InstanceCount > max_object_threadgroups) {
          WARN("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
-@@ -1634,6 +1643,13 @@ public:
+@@ -1657,6 +1666,13 @@ public:
        auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
        auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
        auto warp_count = (IndexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
@@ -52,7 +52,7 @@ index 54f2bc1..521885c 100644
  
        if (warp_count * InstanceCount > max_object_threadgroups) {
          WARN("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
-@@ -4518,6 +4534,15 @@ public:
+@@ -4535,6 +4551,15 @@ public:
      std::lock_guard<mutex_t> lock(mutex);
  
      if (auto dst = GetTexture(cmd.pDst)) {
@@ -68,7 +68,7 @@ index 54f2bc1..521885c 100644
        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
          /* pSrcData is BC blocks (SrcRowPitch = bytes per block row); the
           * Metal texture is uncompressed, so decompress on the way in */
-@@ -5229,11 +5254,8 @@ public:
+@@ -5246,11 +5271,8 @@ public:
      }
      if (state_.ShaderStages[PipelineStage::Hull].Shader) {
        if (skip_tess) {
@@ -83,7 +83,7 @@ index 54f2bc1..521885c 100644
        }
        return FinalizeTessellationRenderPipeline<IndexedDraw>();
 diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
-index c320787..7c82ebf 100644
+index f98407e..17a604d 100644
 --- a/src/d3d11/d3d11_texture_device.cpp
 +++ b/src/d3d11/d3d11_texture_device.cpp
 @@ -69,6 +69,21 @@ bool UtmMemoryTooLow(uint64_t bytes) {
@@ -108,7 +108,7 @@ index c320787..7c82ebf 100644
  namespace dxmt {
  
  #pragma region DeviceTexture
-@@ -198,6 +213,7 @@ public:
+@@ -208,6 +223,7 @@ public:
    ) :
        TResourceBase<tag_texture, IMTLMinLODClampable>(*pDesc, pDevice),
        shm_pod_(pod) {
@@ -116,7 +116,7 @@ index c320787..7c82ebf 100644
          this->texture_ = std::move(u_texture);
        }
  #endif
-@@ -206,6 +222,8 @@ public:
+@@ -216,6 +232,8 @@ public:
  #ifndef _WIN32
      if (shm_pod_.magic == DXN_SHARED_TEXTURE_MAGIC && shm_pod_.fd >= 0)
        close(shm_pod_.fd);
@@ -125,7 +125,7 @@ index c320787..7c82ebf 100644
  #endif
      if (local_kmt_) {
        D3DKMT_DESTROYALLOCATION destroy = {};
-@@ -435,6 +453,21 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
+@@ -446,6 +464,21 @@ HRESULT CreateDeviceTextureInternal(MTLD3D11Device *pDevice,
    MTL_DXGI_FORMAT_DESC format_desc;
    MTLQueryDXGIFormat(pDevice->GetMTLDevice(), finalDesc.Format, format_desc);
  
@@ -148,7 +148,7 @@ index c320787..7c82ebf 100644
  
    auto initialize = [&](Rc<TextureAllocation> &&allocation) {
 diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
-index 6dba220..177d958 100644
+index b2798cd..af1c562 100644
 --- a/src/dxmt/dxmt_buffer.cpp
 +++ b/src/dxmt/dxmt_buffer.cpp
 @@ -42,6 +42,8 @@ ExternalBufferBacking::~ExternalBufferBacking() {
@@ -160,12 +160,20 @@ index 6dba220..177d958 100644
  BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info, Flags<BufferAllocationFlag> flags) :
      info_(info),
      flags_(flags) {
-@@ -61,10 +63,12 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
+@@ -61,6 +63,7 @@ BufferAllocation::BufferAllocation(WMT::Device device, const WMTBufferInfo &info
    obj_ = device.newBuffer(info_);
    gpuAddress_ = info_.gpu_address;
    mappedMemory_ = info_.memory.get_accessible_or_null();
 +  UtmLiveBuffer(1, (int64_t)info_.length);
  };
+ 
+ BufferAllocation::BufferAllocation(
+@@ -81,10 +84,12 @@ BufferAllocation::BufferAllocation(
+   obj_ = heap.newBuffer(info_, heap_offset);
+   gpuAddress_ = info_.gpu_address;
+   mappedMemory_ = info_.memory.get_accessible_or_null();
++  UtmLiveBuffer(1, (int64_t)info_.length);
+ }
  
  void
  BufferAllocation::free() {
@@ -365,10 +373,10 @@ index d20436b..13c5c98 100644
  
    void SetMaxLatency(uint32_t value) { max_latency_ = value; };
 diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
-index d7b5b51..1251de4 100644
+index e70fff1..4d01262 100644
 --- a/src/dxmt/dxmt_context.cpp
 +++ b/src/dxmt/dxmt_context.cpp
-@@ -862,6 +862,136 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id
+@@ -863,6 +863,136 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id
  
  constexpr unsigned kEncoderOptimizerThreshold = 64;
  
@@ -505,7 +513,7 @@ index d7b5b51..1251de4 100644
  QueryReadbacks
  ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
    assert(!encoder_current);
-@@ -918,8 +1048,41 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+@@ -919,8 +1049,41 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
  
    readbacks.timestamp = timestamp_state_.flush(cmdbuf);
  
@@ -547,7 +555,7 @@ index d7b5b51..1251de4 100644
      switch (current->type) {
      case EncoderType::Render: {
        auto data = static_cast<RenderEncoderData *>(current);
-@@ -1019,6 +1182,24 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+@@ -1020,6 +1183,24 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
          assert(readbacks.visibility);
          render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
        }
@@ -573,10 +581,10 @@ index d7b5b51..1251de4 100644
        auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
        data->fence_wait.forEach(
 diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
-index 3733388..efbb9c0 100644
+index f5a69c0..ab4b735 100644
 --- a/src/dxmt/dxmt_context.hpp
 +++ b/src/dxmt/dxmt_context.hpp
-@@ -355,6 +355,19 @@ public:
+@@ -357,6 +357,19 @@ public:
     * forever on them, times the GPU out and gets the process blacklisted. */
    std::vector<std::pair<WMT::Reference<WMT::Event>, uint64_t>> utm_signals_;
  
@@ -597,7 +605,7 @@ index 3733388..efbb9c0 100644
    void
    trackBuffer(BufferAllocation *allocation, int flags) {
 diff --git a/src/dxmt/dxmt_texture.cpp b/src/dxmt/dxmt_texture.cpp
-index c83b01f..79378f3 100644
+index 8a9bc15..7499d4b 100644
 --- a/src/dxmt/dxmt_texture.cpp
 +++ b/src/dxmt/dxmt_texture.cpp
 @@ -22,6 +22,65 @@

@@ -52,12 +52,10 @@ MESA_COMMIT="eed3e1d9bff9eb38890e0f241e87846cdd729fdf"
 MOLTENVK_REPO="https://github.com/utmapp/MoltenVK.git"
 MOLTENVK_COMMIT="b5680e33d7dca891667adea0b4c35ffe905d1a66"
 LLVM15_SRC="https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.7/llvm-project-15.0.7.src.tar.xz"
-DXMT_REPO="https://github.com/utmapp/dxmt.git"
-DXMT_COMMIT="0df22f61837f39c701f025aac1eb9783ec95a963"
-# DXMT_NEXT=1: 3Shain/dxmt main with UTM's iOS port as a patch series
-# (patches/dxmt-next/README.md)
-DXMT_NEXT_REPO="https://github.com/3Shain/dxmt.git"
-DXMT_NEXT_COMMIT="f9bff574266e135291e00099de2268738b1f72ce"
+# 3Shain/dxmt main; UTM's iOS port and ours are the patch series in
+# patches/dxmt (README.md there)
+DXMT_REPO="https://github.com/3Shain/dxmt.git"
+DXMT_COMMIT="f9bff574266e135291e00099de2268738b1f72ce"
 D3DMETAL_REPO="https://github.com/utmapp/d3dmetal-native.git"
 D3DMETAL_COMMIT="af1ee1710711fadff41dead87960d0f1336c1047"
 

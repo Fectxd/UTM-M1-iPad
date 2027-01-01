@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Fectxd <Fectxd@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 14:12:54 +0800
-Subject: [PATCH 12/12] dxmt: skip reloads of render targets a lone fullscreen
+Subject: [PATCH] dxmt: skip reloads of render targets a lone fullscreen
  draw overwrites
 
 UTM fork (tile memory bandwidth), opt-in with UTM_ELIDE_LOAD=1.  When the
@@ -17,18 +17,18 @@ Added in 0eaa143 (2026-12-28).  M1 iPad, GFXBench Aztec with
 UTM_ELIDE_LOAD=1: no artefacts, no measurable fps change (the scene is
 shader-bound).
 ---
- src/d3d11/d3d11_context_impl.cpp   | 71 ++++++++++++++++++++++++++++++
- src/d3d11/d3d11_pipeline_cache.cpp | 52 ++++++++++++++++++++++
+ src/d3d11/d3d11_context_impl.cpp   | 71 ++++++++++++++++++++++++++++++++++++++
+ src/d3d11/d3d11_pipeline_cache.cpp | 52 ++++++++++++++++++++++++++++
  src/d3d11/d3d11_shader.hpp         |  3 ++
- src/dxmt/dxmt_context.cpp          | 47 ++++++++++++++++++++
+ src/dxmt/dxmt_context.cpp          | 47 +++++++++++++++++++++++++
  src/dxmt/dxmt_context.hpp          |  5 +++
  5 files changed, 178 insertions(+)
 
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index d253f7e..54f2bc1 100644
+index 805173c..910b13c 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -4957,6 +4957,7 @@ public:
+@@ -4974,6 +4974,7 @@ public:
          info.render_target_array_length = render_target_array;
          info.tile_barrier_pso_key.raster_sample_count = sample_count;
        });
@@ -36,7 +36,7 @@ index d253f7e..54f2bc1 100644
      }
  
      cmdbuf_state = CommandBufferState::RenderEncoderActive;
-@@ -5288,6 +5289,69 @@ public:
+@@ -5305,6 +5306,69 @@ public:
      return DrawCallStatus::Ordinary;
    }
  
@@ -106,7 +106,7 @@ index d253f7e..54f2bc1 100644
    template <bool IndexedDraw>
    DrawCallStatus
    PreDraw() {
-@@ -5299,6 +5363,12 @@ public:
+@@ -5316,6 +5380,12 @@ public:
      if (status = FinalizeCurrentRenderPipeline<IndexedDraw>(); status == DrawCallStatus::Invalid) {
        return status;
      }
@@ -119,7 +119,7 @@ index d253f7e..54f2bc1 100644
      UpdateVertexBuffer();
      UpdateSOTargets();
      if (dirty_state.any(DirtyState::DepthStencilState)) {
-@@ -5562,6 +5632,7 @@ public:
+@@ -5579,6 +5649,7 @@ public:
  protected:
    MTLD3D11Device *device;
    CommandBufferState cmdbuf_state = CommandBufferState::Idle;
@@ -219,7 +219,7 @@ index c2f01af..0eafbe2 100644
    virtual WMT::Reference<WMT::DispatchData> find_cached_variant(Sha1Digest &key) = 0;
    virtual void update_cached_variant(Sha1Digest &key, WMT::DispatchData data) = 0;
 diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
-index fef90ce..d7b5b51 100644
+index e789e7c..e70fff1 100644
 --- a/src/dxmt/dxmt_context.cpp
 +++ b/src/dxmt/dxmt_context.cpp
 @@ -26,6 +26,8 @@
@@ -231,7 +231,7 @@ index fef90ce..d7b5b51 100644
  
  namespace dxmt {
  
-@@ -921,6 +923,51 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+@@ -922,6 +924,51 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
      switch (current->type) {
      case EncoderType::Render: {
        auto data = static_cast<RenderEncoderData *>(current);
@@ -284,10 +284,10 @@ index fef90ce..d7b5b51 100644
        WMT::InitializeRenderPassInfo(render_pass_info);
        {
 diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
-index 7564a8e..3733388 100644
+index e53d60d..f5a69c0 100644
 --- a/src/dxmt/dxmt_context.hpp
 +++ b/src/dxmt/dxmt_context.hpp
-@@ -33,6 +33,7 @@
+@@ -34,6 +34,7 @@
  #include "log/log.hpp"
  #include "rc/util_rc_ptr.hpp"
  #include "airconv_public.h"
@@ -295,7 +295,7 @@ index 7564a8e..3733388 100644
  #include <cassert>
  
  #define DXMT_IMPLEMENT_ME __builtin_unreachable();
-@@ -217,6 +218,10 @@ struct RenderEncoderData : EncoderData {
+@@ -218,6 +219,10 @@ struct RenderEncoderData : EncoderData {
     * stale while the app pipeline is invalid.  Encoding a draw with no
     * pipeline bound segfaults inside the Metal driver. */
    bool pipeline_invalid = 0;
@@ -306,6 +306,3 @@ index 7564a8e..3733388 100644
  };
  
  struct ComputeEncoderData : EncoderData {
--- 
-2.47.3
-

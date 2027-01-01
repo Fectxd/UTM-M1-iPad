@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Fectxd <Fectxd@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 14:12:53 +0800
-Subject: [PATCH 04/12] winemetal: report BC support when UTM enabled native BC
+Subject: [PATCH] winemetal: report BC support when UTM enabled native BC
  on iPadOS < 16.4
 
 UTM fork.  UTM installs the iPadOS 16.4 AGX BC format records and Metal
@@ -17,7 +17,7 @@ log shows "utm-bc-native: enabled" and no BC-emulation initialisation.
  1 file changed, 8 insertions(+), 2 deletions(-)
 
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 278f52e..3de447e 100644
+index 8792008..4e452c9 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -8,6 +8,7 @@
@@ -28,7 +28,7 @@ index 278f52e..3de447e 100644
  #if TARGET_OS_OSX
  #import <Cocoa/Cocoa.h>
  #else
-@@ -1368,8 +1369,13 @@ _MTLDevice_supportsBCTextureCompression(void *obj) {
+@@ -1426,8 +1427,13 @@ _MTLDevice_supportsBCTextureCompression(void *obj) {
     * report. */
    if (@available(ios 16.4, tvos 16.4, visionos 1.0, *))
      params->ret = [(id<MTLDevice>)params->handle supportsBCTextureCompression];
@@ -44,6 +44,3 @@ index 278f52e..3de447e 100644
  #endif
    return STATUS_SUCCESS;
  }
--- 
-2.47.3
-

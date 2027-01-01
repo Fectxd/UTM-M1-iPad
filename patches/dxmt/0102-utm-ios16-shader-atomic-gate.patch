@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Fectxd <Fectxd@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 14:12:53 +0800
-Subject: [PATCH 03/12] dxmt: request MTLTextureUsageShaderAtomic only on
+Subject: [PATCH] dxmt: request MTLTextureUsageShaderAtomic only on
  Apple9+ GPUs
 
 UTM fork (iPadOS 16).  ShaderAtomic (0x20) is iOS 17 API; iPadOS 16 Metal
@@ -34,10 +34,10 @@ index 6624ed6..bff5cdc 100644
      }
      // decoder not supported: D3D11_BIND_DECODER, D3D11_BIND_VIDEO_ENCODER
 diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
-index 84c94aa..6dba220 100644
+index 205d9be..b2798cd 100644
 --- a/src/dxmt/dxmt_buffer.cpp
 +++ b/src/dxmt/dxmt_buffer.cpp
-@@ -134,7 +134,9 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
+@@ -154,7 +154,9 @@ Buffer::prepareAllocationViews(BufferAllocation *allocation) {
        usage |= WMTTextureUsageShaderWrite;
        if (format == WMTPixelFormatR32Uint || format == WMTPixelFormatR32Sint ||
            (format == WMTPixelFormatRG32Uint && device_.supportsFamily(WMTGPUFamilyApple8))) {
@@ -48,6 +48,3 @@ index 84c94aa..6dba220 100644
        }
      }
      info.usage = usage;
--- 
-2.47.3
-

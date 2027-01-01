@@ -12,7 +12,6 @@ component files below after each series) and applies
 | File | Applies after | What it logs |
 |---|---|---|
 | `dxmt-diagnostics.patch` | `patches/dxmt` | utm-ft, utm-gpu, utm-pass (`UTM_PASS_DUMP=1`), utm-pace (`UTM_FPS_LIMIT`), utm-live, utm-shm, utm-tess, utm-gsdraw, utm-a8up |
-| `dxmt-next-diagnostics.patch` | `patches/dxmt-next` (`dxmt_next: true`) | the same as `dxmt-diagnostics.patch`, re-derived on the next series |
 | `qemu-diagnostics.patch` | `patches/qemu` | utm-vgpu virtio-gpu stats |
 | `virglrenderer-diagnostics.patch` | `patches/virglrenderer` | utm-zc, utm-qos |
 | `utm-app-diagnostics.patch` | app sources | Neptune profiler (`NPT_DEBUG=profile`), MEM / MEM regions |

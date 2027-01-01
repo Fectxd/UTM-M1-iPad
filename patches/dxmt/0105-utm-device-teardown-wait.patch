@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Fectxd <Fectxd@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 14:12:53 +0800
-Subject: [PATCH 06/12] d3d11: wait for in-flight chunks before destroying a
+Subject: [PATCH] d3d11: wait for in-flight chunks before destroying a
  device
 
 UTM fork (Neptune).  The command queue belongs to the container and
@@ -17,7 +17,7 @@ In UTM builds since 39bd535 (2026-12-22).
  1 file changed, 16 insertions(+)
 
 diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
-index 8530373..445838d 100644
+index bc9f802..100f363 100644
 --- a/src/d3d11/d3d11_device.cpp
 +++ b/src/d3d11/d3d11_device.cpp
 @@ -44,6 +44,22 @@ const GUID kGpaUUID = {0xccffef16,
@@ -43,6 +43,3 @@ index 8530373..445838d 100644
    MTLD3D11DeviceImpl(
        MTLDXGIObject<IMTLDXGIDevice> *container, IMTLDXGIAdapter *pAdapter, D3D_FEATURE_LEVEL FeatureLevel,
        UINT FeatureFlags, Device &device
--- 
-2.47.3
-
