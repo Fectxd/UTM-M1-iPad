@@ -4,18 +4,20 @@ Date: Fri, 1 Jan 2027 12:36:59 +0800
 Subject: [PATCH] winemetal: iOS fixes for call sites upstream added after the
  port
 
-Two call sites 3Shain added after utmapp/dxmt's base (73d42c5), so the
-UTM port's changes did not cover them:
+Call sites 3Shain added after utmapp/dxmt's base (73d42c5), which the
+UTM port's changes therefore did not cover:
 
 - newLibraryWithSource still passed &error.handle instead of
   error.out_handle(), leaking a previous error.
-- the mesh pipeline descriptor set supportIndirectCommandBuffers
-  unguarded; the setter exists only from iOS 17 (unrecognized selector
-  on iPadOS 16).
+- iOS 17-only API used unguarded (unrecognized selector or rejected
+  value on iPadOS 16): the mesh descriptor's supportIndirectCommandBuffers,
+  the indirect command buffer descriptor's supportDynamicAttributeStride,
+  and MTLLanguageVersion3_1 for newLibraryWithSource (3.0 below iOS 17).
+  All three are D3D12 paths except the mesh descriptor.
 ---
- src/winemetal/Metal.hpp             | 2 +-
- src/winemetal/unix/winemetal_unix.c | 4 +++-
- 2 files changed, 4 insertions(+), 2 deletions(-)
+ src/winemetal/Metal.hpp             |  2 +-
+ src/winemetal/unix/winemetal_unix.c | 12 +++++++++---
+ 2 files changed, 10 insertions(+), 4 deletions(-)
 
 diff --git a/src/winemetal/Metal.hpp b/src/winemetal/Metal.hpp
 index 8633c48..43ee781 100644
@@ -31,7 +33,7 @@ index 8633c48..43ee781 100644
  
    Reference<ComputePipelineState>
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 4e029df..3f61d84 100644
+index 4e029df..252a18d 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
 @@ -714,7 +714,9 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
@@ -45,3 +47,25 @@ index 4e029df..3f61d84 100644
  
    MTLPipelineOption options = MTLPipelineOptionNone;
  #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+@@ -3485,7 +3487,8 @@ _MTLDevice_newIndirectCommandBuffer(void *obj) {
+ 
+   desc.inheritBuffers = info->inherit_buffers;
+   desc.inheritPipelineState = info->inherit_pso;
+-  desc.supportDynamicAttributeStride = info->support_dynamic_attribute_stride;
++  if (@available(macOS 14, iOS 17, tvOS 17, visionOS 1.0, *))
++    desc.supportDynamicAttributeStride = info->support_dynamic_attribute_stride;
+   desc.supportRayTracing = info->support_ray_tracing;
+ 
+ #if 0 // needs macOS 26 SDK, and we don't really use it at the moment
+@@ -3516,7 +3519,10 @@ _MTLDevice_newLibraryWithSource(void *obj) {
+       [[NSString alloc] initWithBytes:params->source.ptr length:params->length encoding:NSASCIIStringEncoding];
+   NSError *err = NULL;
+   MTLCompileOptions * options = [[MTLCompileOptions alloc] init];
+-  options.languageVersion = MTLLanguageVersion3_1;
++  if (@available(macOS 14, iOS 17, tvOS 17, visionOS 1.0, *))
++    options.languageVersion = MTLLanguageVersion3_1;
++  else
++    options.languageVersion = MTLLanguageVersion3_0;
+   params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
+   params->ret_error = (obj_handle_t)[err retain];
+   [source release];

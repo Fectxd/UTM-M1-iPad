@@ -46,7 +46,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  .gitignore                                |   5 +-
  meson.build                               |   6 +
- src/d3d11/d3d11_context_imm.cpp           |   8 +
+ src/d3d11/d3d11_context_imm.cpp           |   9 +-
  src/d3d11/d3d11_fence.cpp                 |   7 +
  src/d3d11/d3d11_fence.hpp                 |   6 +
  src/d3d11/d3d11_texture_device.cpp        |  28 +-
@@ -67,7 +67,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  src/winemetal/winemetal_thunks.h          |   6 +
  subprojects/directx-native.wrap           |   7 +
  tests/native/d3d11_test.cpp               |  61 +++++
- 23 files changed, 367 insertions(+), 518 deletions(-)
+ 23 files changed, 367 insertions(+), 519 deletions(-)
  delete mode 100644 src/winemetal/unix/dxmt_native_event.c
  delete mode 100644 src/winemetal/unix/dxmt_native_event.h
  create mode 100644 subprojects/directx-native.wrap
@@ -104,11 +104,14 @@ index f2794f8..2dba719 100644
  
  if get_option('enable_tests')
 diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
-index 9e37c6b..9b4105b 100644
+index 9e37c6b..d8cd0df 100644
 --- a/src/d3d11/d3d11_context_imm.cpp
 +++ b/src/d3d11/d3d11_context_imm.cpp
-@@ -621,11 +621,19 @@ public:
-     std::lock_guard<d3d11_device_mutex> lock(mutex);
+@@ -618,14 +618,21 @@ public:
+   };
+ 
+   HRESULT STDMETHODCALLTYPE Signal(ID3D11Fence *pFence, UINT64 Value) override {
+-    std::lock_guard<d3d11_device_mutex> lock(mutex);
      auto fence = static_cast<MTLD3D11Fence *>(pFence);
  
 +    /* One hold of the (recursive) device lock over the signal, its flush and
