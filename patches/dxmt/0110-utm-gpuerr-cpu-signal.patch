@@ -12,23 +12,41 @@ Record each chunk's signals (queue event, SignalEvent encoders, the
 resource-initializer value it waited on) and, when its command buffer ends
 in error, signal them from the CPU without ever moving an event backwards.
 
+In the background every command buffer fails, tens per second: only the
+first four errors are described, then the failures are counted (a
+summary every 1024).  UTM crashed in CoreFoundation while describing the
+~2300th within 25 s of going to the background (2027-01-01).
+
 In UTM builds since f671296 (2026-12-27); fixed the Edge freeze after
 UTM went to the background.
 ---
- src/dxmt/dxmt_command_queue.cpp | 19 +++++++++++++++++++
+ src/dxmt/dxmt_command_queue.cpp | 32 +++++++++++++++++++++++++++++++-
  src/dxmt/dxmt_command_queue.hpp |  4 ++++
  src/dxmt/dxmt_context.cpp       |  6 ++++++
  src/dxmt/dxmt_context.hpp       |  7 +++++++
- 4 files changed, 36 insertions(+)
+ 4 files changed, 48 insertions(+), 1 deletion(-)
 
 diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
-index 89ffc37..e9fb012 100644
+index 89ffc37..cca99d2 100644
 --- a/src/dxmt/dxmt_command_queue.cpp
 +++ b/src/dxmt/dxmt_command_queue.cpp
-@@ -199,6 +199,25 @@ CommandQueue::WaitForFinishThread() {
+@@ -198,7 +198,37 @@ CommandQueue::WaitForFinishThread() {
+       chunk.attached_cmdbuf.waitUntilCompleted();
      }
      if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
-       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+-      ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
++      /* UTM fork (utm-gpuerr): in the background iOS refuses every command
++       * buffer ("Insufficient Permission (to submit GPU work from
++       * background)"), tens per second.  Describing each error builds a new
++       * autoreleased CFString on this pool-less thread, and UTM crashed in
++       * CoreFoundation inside that description after ~2300 of them in 25 s.
++       * Describe the first few, then only count. */
++      static std::atomic<uint32_t> utm_cmdbuf_errors{0};
++      const uint32_t utm_nerr = utm_cmdbuf_errors.fetch_add(1) + 1;
++      if (utm_nerr <= 4)
++        ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
++      else if ((utm_nerr & 1023) == 0)
++        ERR("Device error: ", utm_nerr, " failed command buffers so far (frame ", chunk.frame_, ")");
 +      /* UTM fork (utm-gpuerr): a failed command buffer never sends the
 +       * signals encoded in it.  Send them from the CPU (never moving an
 +       * event backwards), and the resource-initializer value this chunk

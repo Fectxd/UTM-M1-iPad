@@ -19,10 +19,10 @@ Last built in c3126f3 (2026-12-28) without 0111-utm-elide-load; re-derived
 against the series, applies cleanly, merged with elide by 3-way apply.
 
 diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
-index 35cfb92..f8ba9f8 100644
+index 54f2bc1..521885c 100644
 --- a/src/d3d11/d3d11_context_impl.cpp
 +++ b/src/d3d11/d3d11_context_impl.cpp
-@@ -1576,6 +1576,15 @@ public:
+@@ -1598,6 +1598,15 @@ public:
  
        auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
        auto warp_count = (VertexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
@@ -38,7 +38,7 @@ index 35cfb92..f8ba9f8 100644
  
        if (warp_count * InstanceCount > max_object_threadgroups) {
          WARN("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
-@@ -1612,6 +1621,13 @@ public:
+@@ -1634,6 +1643,13 @@ public:
        auto [index_buffer, index_sub_offset] = enc.currentIndexBuffer();
        auto [vertex_per_warp, vertex_increment_per_wrap] = get_gs_vertex_count(topo);
        auto warp_count = (IndexCountPerInstance - 1) / vertex_increment_per_wrap + 1;
@@ -52,7 +52,7 @@ index 35cfb92..f8ba9f8 100644
  
        if (warp_count * InstanceCount > max_object_threadgroups) {
          WARN("Omitted mesh draw (GS) because of too many object threadgroups(", warp_count, "x", InstanceCount, ")");
-@@ -4496,6 +4512,15 @@ public:
+@@ -4518,6 +4534,15 @@ public:
      std::lock_guard<mutex_t> lock(mutex);
  
      if (auto dst = GetTexture(cmd.pDst)) {
@@ -68,7 +68,7 @@ index 35cfb92..f8ba9f8 100644
        if (cmd.DstFormat.Flag & MTL_DXGI_FORMAT_EMULATED_BC) {
          /* pSrcData is BC blocks (SrcRowPitch = bytes per block row); the
           * Metal texture is uncompressed, so decompress on the way in */
-@@ -5207,11 +5232,8 @@ public:
+@@ -5229,11 +5254,8 @@ public:
      }
      if (state_.ShaderStages[PipelineStage::Hull].Shader) {
        if (skip_tess) {
@@ -148,7 +148,7 @@ index c320787..7c82ebf 100644
  
    auto initialize = [&](Rc<TextureAllocation> &&allocation) {
 diff --git a/src/dxmt/dxmt_buffer.cpp b/src/dxmt/dxmt_buffer.cpp
-index 10d5ee5..fb361d9 100644
+index 6dba220..177d958 100644
 --- a/src/dxmt/dxmt_buffer.cpp
 +++ b/src/dxmt/dxmt_buffer.cpp
 @@ -42,6 +42,8 @@ ExternalBufferBacking::~ExternalBufferBacking() {
@@ -174,7 +174,7 @@ index 10d5ee5..fb361d9 100644
      wsi::aligned_free(placed_buffer);
      placed_buffer = nullptr;
 diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
-index e9fb012..2c546cb 100644
+index cca99d2..de3c05f 100644
 --- a/src/dxmt/dxmt_command_queue.cpp
 +++ b/src/dxmt/dxmt_command_queue.cpp
 @@ -109,6 +109,7 @@ CommandQueue::CommitCurrentChunk() {
@@ -235,7 +235,7 @@ index e9fb012..2c546cb 100644
 +      }
      }
      if (chunk.attached_cmdbuf.status() == WMTCommandBufferStatusError) {
-       ERR("Device error at frame ", chunk.frame_, ": ", chunk.attached_cmdbuf.error().description().getUTF8String());
+       /* UTM fork (utm-gpuerr): in the background iOS refuses every command
 diff --git a/src/dxmt/dxmt_command_queue.hpp b/src/dxmt/dxmt_command_queue.hpp
 index d20436b..13c5c98 100644
 --- a/src/dxmt/dxmt_command_queue.hpp
@@ -365,10 +365,10 @@ index d20436b..13c5c98 100644
  
    void SetMaxLatency(uint32_t value) { max_latency_ = value; };
 diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
-index 7898a90..2400eb8 100644
+index d7b5b51..1251de4 100644
 --- a/src/dxmt/dxmt_context.cpp
 +++ b/src/dxmt/dxmt_context.cpp
-@@ -861,6 +861,136 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id
+@@ -862,6 +862,136 @@ ArgumentEncodingContext::$$setEncodingContext(uint64_t seq_id, uint64_t frame_id
  
  constexpr unsigned kEncoderOptimizerThreshold = 64;
  
@@ -505,7 +505,7 @@ index 7898a90..2400eb8 100644
  QueryReadbacks
  ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId, uint64_t event_seq_id) {
    assert(!encoder_current);
-@@ -917,8 +1047,41 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+@@ -918,8 +1048,41 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
  
    readbacks.timestamp = timestamp_state_.flush(cmdbuf);
  
@@ -547,7 +547,7 @@ index 7898a90..2400eb8 100644
      switch (current->type) {
      case EncoderType::Render: {
        auto data = static_cast<RenderEncoderData *>(current);
-@@ -1018,6 +1181,24 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
+@@ -1019,6 +1182,24 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
          assert(readbacks.visibility);
          render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
        }
@@ -573,7 +573,7 @@ index 7898a90..2400eb8 100644
        auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
        data->fence_wait.forEach(
 diff --git a/src/dxmt/dxmt_context.hpp b/src/dxmt/dxmt_context.hpp
-index 968698f..3b9f2e5 100644
+index 3733388..efbb9c0 100644
 --- a/src/dxmt/dxmt_context.hpp
 +++ b/src/dxmt/dxmt_context.hpp
 @@ -355,6 +355,19 @@ public:
