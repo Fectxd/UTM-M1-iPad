@@ -194,7 +194,7 @@ private func utmRaiseFileLimit() {
 /// Running out of descriptors kills the Neptune proxy and blanks the guest's
 /// display after hours of use.  Once a minute, count this process's
 /// descriptors by kind with a single proc_pidinfo(PROC_PIDLISTFDS) call; log
-/// when the total moved by 64 or more since the last line (and every 30
+/// when the total moved by 64 or more since the last line (and every 5
 /// minutes), and every minute while above 75 % of the limit, so a long
 /// session shows which kind grows.
 private var utmFdLimit = 0
@@ -295,7 +295,7 @@ private func startFdMonitor() {
         let now = DispatchTime.now().uptimeNanoseconds
         let high = utmFdLimit > 0 && census.total * 4 > utmFdLimit * 3
         guard high || fdLastLogged < 0 || abs(census.total - fdLastLogged) >= 64 ||
-              now &- fdLastLogTime >= 1_800_000_000_000 else { return }
+              now &- fdLastLogTime >= 300_000_000_000 else { return }
         fdLastLogged = census.total
         fdLastLogTime = now
         let parts = census.byType.sorted { $0.value > $1.value }
