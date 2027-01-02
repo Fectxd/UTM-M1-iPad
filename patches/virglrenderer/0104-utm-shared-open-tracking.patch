@@ -1,0 +1,254 @@
+Subject: neptune: follow every opened shared texture (utm-shared diagnostics)
+
+UTM fork diagnostics.  The FD shm census (UTM 102cc71/d8570ab) found
+shared surfaces that stay alive held by exactly one fd after their
+exporter and their virtio resource are gone: on a 20-minute desktop +
+3DMark 11 run, one per surface dwm (ctx 7) opened from another process
+(steamwebhelper popups, Windows Terminal, Edge), 10 -> 102 objects /
+230 MiB, while dwm's own exports were freed.  The one fd left is the
+opened texture's.
+
+Track each OPEN_RES (context, res_id, minted id) and log:
+  - when the guest releases the opened id, with what the host library's
+    Release returned ("host refs left");
+  - when the virtio resource behind an open leaves the context while the
+    opened texture is still registered (the guest let go of the
+    allocation but never released the texture);
+  - every 16 events, how many opens each context still holds;
+  - at context teardown, how many it still held.
+A no-op (one relaxed atomic load) on the hot release path while nothing
+is tracked.
+
+In UTM builds since 2027-01-02.
+
+diff --git a/src/neptune/npt_context.c b/src/neptune/npt_context.c
+index ef51413..1c155f7 100644
+--- a/src/neptune/npt_context.c
++++ b/src/neptune/npt_context.c
+@@ -921,7 +921,8 @@ npt_context_release_object(struct npt_context *ctx, uint64_t guest_id)
+    if (!obj)
+       return;
+ 
+-   npt_com_release(obj);
++   const uint32_t refs_left = npt_com_release(obj);
++   npt_shared_track_released(ctx, guest_id, refs_left);
+ 
+    /* Only after the host library dropped the heap, and with it the
+     * import: releasing the pin can complete a deferred munmap. */
+@@ -1257,6 +1258,7 @@ void
+ npt_context_destroy(struct npt_context *ctx)
+ {
+    npt_log("destroying Neptune context %u", ctx->ctx_id);
++   npt_shared_track_context_gone(ctx);
+ 
+    /* Stop the ring monitor before the rings so it can't touch a ring
+     * mid-teardown. */
+@@ -1942,6 +1944,8 @@ npt_context_destroy_resource(struct npt_context *ctx, uint32_t res_id)
+    if (!res)
+       return;
+ 
++   npt_shared_track_resource_gone(ctx, res_id);
++
+    /* Mark fatal if the resource is the active stream of the encoder
+     * or any ring. */
+    if (!npt_cs_encoder_check_stream(&ctx->encoder, res))
+diff --git a/src/neptune/npt_shared.c b/src/neptune/npt_shared.c
+index d185cb3..fff2e16 100644
+--- a/src/neptune/npt_shared.c
++++ b/src/neptune/npt_shared.c
+@@ -15,7 +15,11 @@
+ #include "npt_shared.h"
+ 
+ #include <assert.h>
++#include <stdatomic.h>
++#include <stdbool.h>
+ #include <stddef.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -247,6 +251,151 @@ npt_shared_export_blob(struct npt_context *ctx, uint64_t texture_id,
+    return hr;
+ }
+ 
++/* ---------------------------------------------------------------------- */
++/* UTM fork diagnostics (utm-shared): opened-texture lifetimes             */
++/* ---------------------------------------------------------------------- */
++
++struct npt_shared_open_rec {
++   const struct npt_context *ctx;
++   uint32_t ctx_id;
++   uint32_t res_id;
++   uint64_t id;
++   bool res_gone;
++};
++
++static once_flag npt_shared_track_once = ONCE_FLAG_INIT;
++static mtx_t npt_shared_track_mutex;
++static struct npt_shared_open_rec *npt_shared_recs;
++static uint32_t npt_shared_rec_count, npt_shared_rec_cap;
++static _Atomic uint32_t npt_shared_rec_live;
++static uint32_t npt_shared_track_events;
++
++static void
++npt_shared_track_init(void)
++{
++   mtx_init(&npt_shared_track_mutex, mtx_plain);
++}
++
++/* Caller holds the mutex.  Every 16 events: how many opens each context
++ * still holds, and how many of those outlived their virtio resource. */
++static void
++npt_shared_track_summary_locked(void)
++{
++   if ((++npt_shared_track_events & 15) != 0)
++      return;
++   uint32_t ids[8] = {0}, held[8] = {0}, gone[8] = {0}, n = 0;
++   for (uint32_t i = 0; i < npt_shared_rec_count; i++) {
++      const struct npt_shared_open_rec *r = &npt_shared_recs[i];
++      uint32_t k = 0;
++      while (k < n && ids[k] != r->ctx_id)
++         k++;
++      if (k == n) {
++         if (n == 8)
++            continue;
++         ids[n++] = r->ctx_id;
++      }
++      held[k]++;
++      if (r->res_gone)
++         gone[k]++;
++   }
++   char line[256];
++   int len = 0;
++   for (uint32_t k = 0; k < n && len < (int)sizeof(line) - 48; k++)
++      len += snprintf(line + len, sizeof(line) - len, " ctx %u: %u (%u res gone)",
++                      ids[k], held[k], gone[k]);
++   npt_log("utm-shared: opened textures still registered:%s",
++           n ? line : " none");
++}
++
++static void
++npt_shared_track_open(struct npt_context *ctx, uint32_t res_id, uint64_t id)
++{
++   call_once(&npt_shared_track_once, npt_shared_track_init);
++   mtx_lock(&npt_shared_track_mutex);
++   if (npt_shared_rec_count == npt_shared_rec_cap) {
++      uint32_t cap = npt_shared_rec_cap ? npt_shared_rec_cap * 2 : 64;
++      void *p = realloc(npt_shared_recs, cap * sizeof(*npt_shared_recs));
++      if (!p) {
++         mtx_unlock(&npt_shared_track_mutex);
++         return;
++      }
++      npt_shared_recs = p;
++      npt_shared_rec_cap = cap;
++   }
++   npt_shared_recs[npt_shared_rec_count++] = (struct npt_shared_open_rec){
++      .ctx = ctx, .ctx_id = ctx->ctx_id, .res_id = res_id, .id = id,
++   };
++   atomic_store(&npt_shared_rec_live, npt_shared_rec_count);
++   npt_shared_track_summary_locked();
++   mtx_unlock(&npt_shared_track_mutex);
++}
++
++static void
++npt_shared_track_remove_locked(uint32_t i)
++{
++   npt_shared_recs[i] = npt_shared_recs[--npt_shared_rec_count];
++   atomic_store(&npt_shared_rec_live, npt_shared_rec_count);
++}
++
++void
++npt_shared_track_released(struct npt_context *ctx, uint64_t id,
++                          uint32_t refs_left)
++{
++   if (!atomic_load_explicit(&npt_shared_rec_live, memory_order_relaxed))
++      return;
++   mtx_lock(&npt_shared_track_mutex);
++   for (uint32_t i = 0; i < npt_shared_rec_count; i++) {
++      struct npt_shared_open_rec *r = &npt_shared_recs[i];
++      if (r->ctx != ctx || r->id != id)
++         continue;
++      npt_log("utm-shared: ctx %u released opened res %u%s; host refs left %u",
++              r->ctx_id, r->res_id, r->res_gone ? " (after its resource)" : "",
++              refs_left);
++      npt_shared_track_remove_locked(i);
++      npt_shared_track_summary_locked();
++      break;
++   }
++   mtx_unlock(&npt_shared_track_mutex);
++}
++
++void
++npt_shared_track_resource_gone(struct npt_context *ctx, uint32_t res_id)
++{
++   if (!atomic_load_explicit(&npt_shared_rec_live, memory_order_relaxed))
++      return;
++   mtx_lock(&npt_shared_track_mutex);
++   for (uint32_t i = 0; i < npt_shared_rec_count; i++) {
++      struct npt_shared_open_rec *r = &npt_shared_recs[i];
++      if (r->ctx != ctx || r->res_id != res_id || r->res_gone)
++         continue;
++      r->res_gone = true;
++      npt_log("utm-shared: ctx %u: res %u left the context while its opened "
++              "texture is still registered", r->ctx_id, res_id);
++   }
++   mtx_unlock(&npt_shared_track_mutex);
++}
++
++void
++npt_shared_track_context_gone(struct npt_context *ctx)
++{
++   if (!atomic_load_explicit(&npt_shared_rec_live, memory_order_relaxed))
++      return;
++   mtx_lock(&npt_shared_track_mutex);
++   uint32_t dropped = 0;
++   for (uint32_t i = 0; i < npt_shared_rec_count;) {
++      if (npt_shared_recs[i].ctx == ctx) {
++         npt_shared_track_remove_locked(i);
++         dropped++;
++      } else {
++         i++;
++      }
++   }
++   if (dropped)
++      npt_log("utm-shared: ctx %u torn down holding %u opened texture(s)",
++              ctx->ctx_id, dropped);
++   mtx_unlock(&npt_shared_track_mutex);
++}
++
+ HRESULT
+ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
+                     const struct npt_cmd_shared_open_res *cmd)
+@@ -360,5 +509,6 @@ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
+ 
+    npt_log("shared: opened res_id=%u -> id 0x%016" PRIx64 " (ctx %u)",
+            cmd->res_id, cmd->mint_object_id, ctx->ctx_id);
++   npt_shared_track_open(ctx, cmd->res_id, cmd->mint_object_id);
+    return NPT_S_OK;
+ }
+diff --git a/src/neptune/npt_shared.h b/src/neptune/npt_shared.h
+index d8c7be4..b7f56a9 100644
+--- a/src/neptune/npt_shared.h
++++ b/src/neptune/npt_shared.h
+@@ -54,4 +54,20 @@ HRESULT
+ npt_shared_open_res(struct npt_context *ctx, uint64_t device_id,
+                     const struct npt_cmd_shared_open_res *cmd);
+ 
++/* UTM fork diagnostics (utm-shared): follow every texture a context
++ * opened with OPEN_RES until the guest releases it, to find the opener
++ * reference that keeps a shared surface's fd alive after every other
++ * holder let go (the "held by one fd" objects of the FD shm census).
++ * _released runs on the final release of an id (refs_left: what the
++ * host library's Release returned), _resource_gone when the virtio
++ * resource behind an open leaves the context, _context_gone at teardown.
++ * Each is a no-op while nothing is tracked. */
++void
++npt_shared_track_released(struct npt_context *ctx, uint64_t id,
++                          uint32_t refs_left);
++void
++npt_shared_track_resource_gone(struct npt_context *ctx, uint32_t res_id);
++void
++npt_shared_track_context_gone(struct npt_context *ctx);
++
+ #endif /* NPT_SHARED_H */

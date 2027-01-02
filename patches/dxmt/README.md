@@ -50,7 +50,7 @@ for utmapp/dxmt to rebase.  The combination was tested on the iPad as
 | `0100-winemetal-ios-fixes-for-call-sites-upstream-added-af` | ours | call sites upstream added after the port's base: `out_handle()` in newLibraryWithSource, iOS 17 guards (mesh descriptor `supportIndirectCommandBuffers`, ICB `supportDynamicAttributeStride` and bind counts; `MTLLanguageVersion3_1`) |
 
 
-### Ours (0100–0112)
+### Ours (0100–0113)
 
 0100 is listed above.  0107 was ported to upstream's `IOHelper` epilogue and
 `ClearRTV`; 0108 was rebased onto upstream's `d3d11.maxTessFactor`.
@@ -69,6 +69,7 @@ for utmapp/dxmt to rebase.  The combination was tested on the iPad as
 | 0110-utm-gpuerr-cpu-signal | — | — |
 | 0111-utm-elide-load | `UTM_ELIDE_LOAD` (opt-in) | — |
 | 0112-utm-native-tessellation | `UTM_MESH_MODE=8` (Settings > UTM > Tessellation) | M1 mesh pipelines are safe |
+| 0113-utm-shm-opened-count | — (logs `utm-shm:` every 16 changes) | the opened-surface fd leak is fixed |
 
 Skipped: utmapp/dxmt `92850a6` (R32Sint caps on Mac2) is already upstream.
 The former `0001-upstream-3shain-4cab557` (identity swizzle) is upstream.

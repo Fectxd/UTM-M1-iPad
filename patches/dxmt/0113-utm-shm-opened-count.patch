@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Fectxd <Fectxd@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 17:00:00 +0800
+Subject: [PATCH] d3d11: count live textures opened from shared surfaces
+
+UTM fork diagnostics (utm-shm).  The FD shm census found shared
+surfaces that stay alive held by exactly one fd after the exporter and
+the virtio resource are gone: one per window surface dwm opened from
+another process.  An opened texture holds exactly one fd (its POD's
+dup) plus a mapping, so count the live ones and log the count every 16
+opens/frees.  Paired with virglrenderer 0104 (utm-shared), which says
+whether the guest released the opened texture's id.
+---
+ src/d3d11/d3d11_texture_device.cpp | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/src/d3d11/d3d11_texture_device.cpp b/src/d3d11/d3d11_texture_device.cpp
+index f98407e..f4999b2 100644
+--- a/src/d3d11/d3d11_texture_device.cpp
++++ b/src/d3d11/d3d11_texture_device.cpp
+@@ -73,6 +73,31 @@ namespace dxmt {
+ 
+ #pragma region DeviceTexture
+ 
++#ifndef _WIN32
++/* UTM fork diagnostics (utm-shm): live textures opened from another
++ * process's shared surface.  Each holds an fd and a mapping of the
++ * exporter's memory, so one the opener never frees is what the FD shm
++ * census counts as an object "held by one fd".  Logged every 16 changes. */
++static std::atomic<int64_t> utm_imported_live{0};
++static std::atomic<uint64_t> utm_imported_total{0};
++static std::atomic<unsigned> utm_imported_tick{0};
++static void
++utm_imported_changed(int d) {
++  const int64_t now = utm_imported_live += d;
++  if (d > 0)
++    utm_imported_total++;
++  if ((utm_imported_tick.fetch_add(1) & 15) == 15)
++    WARN("utm-shm: opened shared textures alive ", now, " (opened ", utm_imported_total.load(), ")");
++}
++struct UtmImportedCount {
++  bool counted = false;
++  ~UtmImportedCount() {
++    if (counted)
++      utm_imported_changed(-1);
++  }
++};
++#endif
++
+ template <typename tag_texture>
+ class DeviceTexture : public TResourceBase<tag_texture, IMTLMinLODClampable> {
+ private:
+@@ -84,6 +109,7 @@ private:
+   /* Native shm sharing: legacy-handle POD returned by GetSharedHandle;
+    * owns its fd.  magic == 0 when this texture is not shared. */
+   shm_texture_pod shm_pod_ = {};
++  UtmImportedCount utm_imported_;
+ #endif
+ 
+   using SRVBase =
+@@ -212,6 +238,13 @@ public:
+       }
+ #endif
+ 
++#ifndef _WIN32
++  void UtmCountImported() {
++    utm_imported_.counted = true;
++    utm_imported_changed(+1);
++  }
++#endif
++
+   ~DeviceTexture() {
+ #ifndef _WIN32
+     if (shm_pod_.magic == DXN_SHARED_TEXTURE_MAGIC && shm_pod_.fd >= 0)
+@@ -706,6 +739,7 @@ ImportSharedTexture(MTLD3D11Device *pDevice, HANDLE hResource, REFIID riid, void
+ 
+   Com<DeviceTexture<tag_texture_2d>> device_texture =
+       ref(new DeviceTexture<tag_texture_2d>(&finalDesc, std::move(texture), own_pod, pDevice));
++  device_texture->UtmCountImported();
+   return device_texture->QueryInterface(riid, ppTexture);
+ }
+ 

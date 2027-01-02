@@ -16,6 +16,7 @@ Pin: `VIRGLRENDERER_REPO` / `VIRGLRENDERER_COMMIT` in `../sources`
 | 0101-utm-release-straggler-objects | ours | — | — |
 | 0102-utm-update-subresource-pad | ours | — | — |
 | 0103-utm-ring-qos-interactive | ours | `NPT_RING_QOS=interactive` (Settings) | — |
+| 0104-utm-shared-open-tracking | ours (diagnostics, logs `utm-shared:`) | — | the opened-surface fd leak is fixed |
 
 SteamAC is Apache-2.0; its patches are taken as published, split per file
 into the two patches above.
@@ -25,3 +26,9 @@ into the two patches above.
 lifetime fixes and running deferred COM releases at context teardown,
 taken while hunting an fd exhaustion after hours of use.  When the pin
 moves to a commit of that branch, drop them.
+
+0104 (2027-01-02) follows each texture a context opens from another
+process's shared surface: the FD shm census showed every surface dwm opened
+from another process still held by one fd after its exporter and virtio
+resource were gone.  Its log says whether the guest ever released the
+opened texture, and DXMT 0113 counts the opened textures still alive.
