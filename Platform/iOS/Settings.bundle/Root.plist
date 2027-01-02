@@ -281,6 +281,32 @@
 			<key>Type</key>
 			<string>PSMultiValueSpecifier</string>
 			<key>Title</key>
+			<string>Tessellation Diagnostic</string>
+			<key>Key</key>
+			<string>DXMTTessNativeDiag</string>
+			<key>DefaultValue</key>
+			<integer>0</integer>
+			<key>Titles</key>
+			<array>
+				<string>Off</string>
+				<string>1: VS+HS Only, No Drawing</string>
+				<string>2: One Empty Mesh Group</string>
+			</array>
+			<key>Values</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+			</array>
+			<key>ExcludeTargets</key>
+			<array>
+				<string>iOS-Remote</string>
+			</array>
+		</dict>
+		<dict>
+			<key>Type</key>
+			<string>PSMultiValueSpecifier</string>
+			<key>Title</key>
 			<string>Tessellation Probe (Runs Once, May Reboot the iPad)</string>
 			<key>Key</key>
 			<string>TessProbe</string>
@@ -292,6 +318,8 @@
 				<string>1: Native Tessellation</string>
 				<string>2: Old DXMT Style (Mesh Writes, Native Draws)</string>
 				<string>3: Mesh Control</string>
+				<string>4: Object Stage, No Mesh Groups</string>
+				<string>5: Object Stage, One Mesh Group</string>
 			</array>
 			<key>Values</key>
 			<array>
@@ -299,6 +327,8 @@
 				<integer>1</integer>
 				<integer>2</integer>
 				<integer>3</integer>
+				<integer>4</integer>
+				<integer>5</integer>
 			</array>
 			<key>ExcludeTargets</key>
 			<array>

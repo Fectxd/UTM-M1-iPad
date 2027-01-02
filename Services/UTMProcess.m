@@ -73,6 +73,17 @@ static void *startProcess(void *args) {
     } else {
         unsetenv("UTM_MESH_MODE");
     }
+    /* UTM fork: native tessellation diagnostic (Settings > UTM > Tessellation
+     * Diagnostic): 1 VS+HS only without drawPatches, 2 one empty mesh
+     * threadgroup per VS+HS threadgroup.  Only acts with Tessellation on. */
+    {
+        NSInteger diag = [NSUserDefaults.standardUserDefaults integerForKey:@"DXMTTessNativeDiag"];
+        if (diag > 0) {
+            setenv("UTM_TESS_NATIVE_DIAG", [NSString stringWithFormat:@"%ld", (long)diag].UTF8String, 1);
+        } else {
+            unsetenv("UTM_TESS_NATIVE_DIAG");
+        }
+    }
     /* UTM fork: experimental scheduling switches (Settings > UTM). */
     if ([NSUserDefaults.standardUserDefaults boolForKey:@"NPTRingInteractive"]) {
         setenv("NPT_RING_QOS", "interactive", 1);

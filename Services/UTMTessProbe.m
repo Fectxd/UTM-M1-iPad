@@ -16,6 +16,11 @@
 //                     DXMT tessellated before August 2025)
 //   3  mesh control:  an object/mesh pipeline emitting many triangles (the
 //                     kind of work DXMT's current tessellation produces)
+//   4  object stage, 0 mesh groups: an object function (4 x 8 threads, a
+//                     threadgroup barrier) writes the factors and control
+//                     points, launches no mesh threadgroup, then drawPatches
+//                     -- DXMT's native tessellation layout (UTM_MESH_MODE=8)
+//   5  as 4 with one empty mesh threadgroup per object threadgroup
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -88,6 +93,31 @@ static NSString *const kShaders = @"#include <metal_stdlib>\n"
 "  cp[p * 3 + 2] = float4(c + float2(0.0, s), 0.5, 1.0);\n"
 "  if (tid == 0) m.set_primitive_count(0);\n"
 "}\n"
+"\n"
+"/* object-stage hull writer: 8 patches per threadgroup, 4 threads each */\n"
+"struct HPay { uint base; };\n"
+"[[object]] void obj_hull_writer(object_data HPay &pay [[payload]], mesh_grid_properties g,\n"
+"                                uint tg [[threadgroup_position_in_grid]],\n"
+"                                uint2 tid [[thread_position_in_threadgroup]],\n"
+"                                device half *tf [[buffer(0)]], device float4 *cp [[buffer(1)]],\n"
+"                                constant float &t [[buffer(2)]], constant uint &groups [[buffer(3)]]) {\n"
+"  threadgroup float scratch[8];\n"
+"  uint p = tg * 8 + tid.y;\n"
+"  if (tid.x == 0) scratch[tid.y] = 1.0 + 63.0 * fract(sin(float(p) * 12.9898 + t) * 43758.5453);\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  if (tid.x == 0) {\n"
+"    half f = half(scratch[tid.y]);\n"
+"    tf[p * 4 + 0] = f; tf[p * 4 + 1] = f; tf[p * 4 + 2] = f; tf[p * 4 + 3] = f;\n"
+"  }\n"
+"  if (tid.x < 3) {\n"
+"    float2 c = float2(fract(float(p) * 0.618034), fract(float(p) * 0.754877)) * 2.0 - 1.0;\n"
+"    float2 o = tid.x == 0 ? float2(-0.06, -0.06) : tid.x == 1 ? float2(0.06, -0.06) : float2(0.0, 0.06);\n"
+"    cp[p * 3 + tid.x] = float4(c + o, 0.5, 1.0);\n"
+"  }\n"
+"  if (tid.x == 0 && tid.y == 0) { pay.base = tg; g.set_threadgroups_per_grid(uint3(groups, 1, 1)); }\n"
+"}\n"
+"using ME = metal::mesh<VOut, void, 1, 1, topology::triangle>;\n"
+"[[mesh]] void empty_mesh(ME m, const object_data HPay &pay [[payload]]) {}\n"
 "\n"
 "/* mesh control: each object threadgroup launches 64 mesh threadgroups,\n"
 "   each emitting an 8x8 vertex grid = 98 triangles. */\n"
@@ -291,6 +321,59 @@ static NSString *run_probe(NSInteger mode) {
             });
             return ok ? @"legacy-style (mesh writes, native draws): 20 s, no error"
                       : @"legacy-style: command buffer error (see log)";
+        }
+        if (mode == 4 || mode == 5) {
+            uint32_t groups = mode == 5 ? 1 : 0;
+            MTLMeshRenderPipelineDescriptor *md = [MTLMeshRenderPipelineDescriptor new];
+            md.objectFunction = [lib newFunctionWithName:@"obj_hull_writer"];
+            md.meshFunction = [lib newFunctionWithName:@"empty_mesh"];
+            md.rasterizationEnabled = NO;
+            md.payloadMemoryLength = 16;
+            md.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            id<MTLRenderPipelineState> writer =
+                [dev newRenderPipelineStateWithMeshDescriptor:md options:MTLPipelineOptionNone reflection:nil error:&err];
+            if (!writer)
+                return [NSString stringWithFormat:@"object writer PSO failed: %@", err.localizedDescription];
+            id<MTLRenderPipelineState> pso = tess_pso(dev, lib, @"tess_tri", &err);
+            if (!pso)
+                return [NSString stringWithFormat:@"native PSO failed: %@", err.localizedDescription];
+            id<MTLBuffer> cpw = [dev newBufferWithLength:kPatches * 3 * sizeof(float) * 4 options:MTLResourceStorageModePrivate];
+            id<MTLBuffer> tfw = [dev newBufferWithLength:kPatches * 4 * sizeof(__fp16) options:MTLResourceStorageModePrivate];
+            SEL barrier_sel = @selector(memoryBarrierWithScope:afterStages:beforeStages:);
+            NSString *name = groups ? @"object-stage-1-mesh-group" : @"object-stage-0-mesh-groups";
+            BOOL ok = run_phase(q, name, ^(id<MTLCommandBuffer> cb, float t) {
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass_for(target)];
+                BOOL has_barrier = [enc respondsToSelector:barrier_sel];
+                for (int i = 0; i < 4; i++) {
+                    [enc setRenderPipelineState:writer];
+                    [enc setObjectBuffer:tfw offset:0 atIndex:0];
+                    [enc setObjectBuffer:cpw offset:0 atIndex:1];
+                    [enc setObjectBytes:&t length:sizeof(t) atIndex:2];
+                    [enc setObjectBytes:&groups length:sizeof(groups) atIndex:3];
+                    [enc drawMeshThreadgroups:MTLSizeMake(kPatches / 8, 1, 1)
+                        threadsPerObjectThreadgroup:MTLSizeMake(4, 8, 1)
+                          threadsPerMeshThreadgroup:MTLSizeMake(1, 1, 1)];
+                    if (has_barrier) {
+                        /* MTLRenderStageObject (8) -> MTLRenderStageVertex (1) */
+                        ((void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger))objc_msgSend)(
+                            enc, barrier_sel, MTLBarrierScopeBuffers, 8, 1);
+                    } else {
+                        [enc endEncoding];
+                        MTLRenderPassDescriptor *rp = pass_for(target);
+                        rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+                        enc = [cb renderCommandEncoderWithDescriptor:rp];
+                    }
+                    [enc setRenderPipelineState:pso];
+                    [enc setVertexBuffer:cpw offset:0 atIndex:0];
+                    [enc setVertexBytes:&t length:sizeof(t) atIndex:1];
+                    [enc setTessellationFactorBuffer:tfw offset:0 instanceStride:0];
+                    [enc drawPatches:0 patchStart:0 patchCount:kPatches patchIndexBuffer:nil
+                        patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+                }
+                [enc endEncoding];
+            });
+            return ok ? [NSString stringWithFormat:@"%@: 20 s, no error", name]
+                      : [NSString stringWithFormat:@"%@: command buffer error (see log)", name];
         }
         if (mode == 3) {
             MTLMeshRenderPipelineDescriptor *md = [MTLMeshRenderPipelineDescriptor new];

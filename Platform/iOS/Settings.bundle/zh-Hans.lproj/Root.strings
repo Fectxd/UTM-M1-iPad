@@ -211,6 +211,11 @@
 "1: Native Tessellation" = "1：原生细分";
 "2: Old DXMT Style (Mesh Writes, Native Draws)" = "2：旧版 DXMT 方式（mesh 写数据，原生细分绘制）";
 "3: Mesh Control" = "3：mesh 对照组";
+"4: Object Stage, No Mesh Groups" = "4：object 阶段写数据，不启动 mesh 组";
+"5: Object Stage, One Mesh Group" = "5：object 阶段写数据，启动 1 个空 mesh 组";
+"Tessellation Diagnostic" = "曲面细分诊断";
+"1: VS+HS Only, No Drawing" = "1：只跑 VS+HS，不画";
+"2: One Empty Mesh Group" = "2：每组启动 1 个空 mesh 组";
 "Neptune Rings on Performance Cores (Experimental)" = "Neptune 解码线程留在性能核（实验）";
 "vCPU Idle Polling (Experimental)" = "vCPU 空闲时短暂轮询（实验）";
 "Off" = "关闭";
