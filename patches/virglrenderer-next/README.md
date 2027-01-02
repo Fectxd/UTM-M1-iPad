@@ -25,10 +25,12 @@ Dropped from `patches/virglrenderer`: 0002 (SteamAC 0031 = upstream
 a1dad337), 0003-0006 (these very commits), 0007 (our adaptation of
 e2507308, now upstream in its original form).
 
-Guest side: Triton stays on utmapp/mesa `neptune` 68b837c (2026-11-17).
-The host's new features are advertised in the capset, so an older guest
-should not use them; if the VM does not render with this host, that is the
-first suspect (utmapp/mesa `dev/neptune-next` carries the matching guest).
+Guest side: does NOT work with the Triton we ship (utmapp/mesa `neptune`
+68b837c).  Tested 2027-01-02: every Neptune context fails at once with
+`failed to suballocate <huge> bytes from the temp pool` / `dispatch error
+for cmd_type=0x02000000` -- the wire changed incompatibly.  Usable only with
+a Triton from utmapp/mesa `dev/neptune-next` (see `../triton-next`, which does
+not build with our MSVC workflow yet).
 
 Checked: the series applied in order to a clean `8cb12bb` gives exactly the
 rebased tree, and `../debug/virglrenderer-diagnostics.patch` still applies.
